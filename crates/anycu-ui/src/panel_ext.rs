@@ -69,8 +69,15 @@ fn current_gen(map: &Mutex<HashMap<usize, u64>>, key: usize) -> u64 {
 /// Configures the floating HUD Tauri WebviewWindow as an always-on-top non-activating panel
 /// so clicking the capsule/preview never steals keyboard focus from the user's active app.
 pub fn configure_nonactivating_floating_panel(window: &WebviewWindow) {
-    let win = window.clone();
-    let _ = window.run_on_main_thread(move || {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
         #[cfg(target_os = "macos")]
         unsafe {
             use objc2::runtime::AnyObject;
@@ -127,7 +134,8 @@ pub fn configure_nonactivating_floating_panel(window: &WebviewWindow) {
                 );
             }
         }
-    });
+        });
+    }
 }
 
 /// Configures the full-screen L1 Leave Privacy Curtain Tauri WebviewWindow (`NSWindow`, not `NSPanel`)
