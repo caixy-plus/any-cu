@@ -115,7 +115,7 @@ pub fn list_x11_windows(
             .unwrap_or_default();
         let wm_class = read_prop_string(&conn, wid, AtomEnum::WM_CLASS.into())
             .unwrap_or_else(|| format!("x11:{wid}"));
-        let app_name = wm_class.split('\0').last().unwrap_or(&wm_class).to_string();
+        let app_name = wm_class.split('\0').next_back().unwrap_or(&wm_class).to_string();
 
         if let Some(ref f) = filter_lc
             && !app_name.to_ascii_lowercase().contains(f)
@@ -200,12 +200,14 @@ pub fn window_bounds(display_name: Option<&str>, window_id: u64) -> Option<Rect>
     })
 }
 
+pub type X11CaptureOutput = (Vec<u8>, Option<Vec<u8>>, u32, u32);
+
 pub fn capture_x11_window(
     display_name: Option<&str>,
     window_id: u64,
     crop: Option<Rect>,
     include_raw_rgba: bool,
-) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32), PlatformError> {
+) -> Result<X11CaptureOutput, PlatformError> {
     let wid = u32::try_from(window_id)
         .map_err(|_| PlatformError::NotFound(format!("invalid X11 window id {window_id}")))?;
     let (conn, _) = x11rb::connect(display_name)

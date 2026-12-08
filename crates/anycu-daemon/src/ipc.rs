@@ -80,10 +80,26 @@ pub fn acquire_single_instance_lock() -> Result<Option<SingleInstanceGuard>, Ipc
 
 pub fn resolve_socket_name(custom_path: Option<&Path>) -> Result<Name<'static>, IpcError> {
     if let Some(p) = custom_path {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        #[cfg(windows)]
+        {
+            let s = p.to_string_lossy();
+            if s.starts_with(r"\\.\pipe\") {
+                return Ok(p.to_path_buf().to_fs_name::<GenericFilePath>()?);
+            }
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in s.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            return Ok(format!("anycu-ipc-{h:016x}").to_ns_name::<GenericNamespaced>()?);
         }
-        return Ok(p.to_path_buf().to_fs_name::<GenericFilePath>()?);
+        #[cfg(not(windows))]
+        {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return Ok(p.to_path_buf().to_fs_name::<GenericFilePath>()?);
+        }
     }
 
     #[cfg(windows)]
