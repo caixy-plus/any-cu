@@ -32,15 +32,10 @@ fn main() {
     if let Ok(out_dir) = std::env::var("OUT_DIR") {
         let manifest_path = std::path::Path::new(&out_dir).join("anycu.exe.manifest");
         let _ = std::fs::write(&manifest_path, manifest);
-        println!("cargo:rustc-env=ANYCU_WINDOWS_MANIFEST_PATH={}", manifest_path.display());
+        println!(
+            "cargo:rustc-env=ANYCU_WINDOWS_MANIFEST_PATH={}",
+            manifest_path.display()
+        );
         println!("cargo:rustc-env=ANYCU_WINDOWS_UIACCESS_ENABLED={ui_access_str}");
-
-        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-            println!(
-                "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
-                manifest_path.display()
-            );
-        }
     }
 }

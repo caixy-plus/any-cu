@@ -425,6 +425,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
         mode: ObservationMode,
         crop: Option<Rect>,
     ) -> Result<DesktopObserveData, PlatformError> {
+        let _ = &mode;
         let (_backend, _display, _pids) = {
             let guard = self.workspaces.lock().unwrap();
             let ws = guard

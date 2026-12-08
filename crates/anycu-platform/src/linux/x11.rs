@@ -404,7 +404,7 @@ pub fn send_x11_drag(
         let (lx, ly) = x11_local_xy(&conn, root, wid, pt);
         let motion = MotionNotifyEvent {
             response_type: xproto::MOTION_NOTIFY_EVENT,
-            detail: 0,
+            detail: 0u8.into(),
             sequence: 0,
             time: 0,
             root,
