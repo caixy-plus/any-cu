@@ -1,0 +1,1102 @@
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::path::Path;
+use std::ptr::null_mut;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use anycu_core::{
+    AppInfo, MouseButton, Point, Rect, TargetId, UiNode, UiTree, WindowInfo,
+};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW, HGDIOBJ,
+    ScreenToClient, SelectObject,
+};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CreateDesktopW, DESKTOP_ACCESS_FLAGS, EnumDesktopWindows,
+    GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, UOI_NAME,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, GetForegroundWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SW_SHOWNOACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+
+use crate::windows_logic::{
+    SECURITY_MANDATORY_MEDIUM_RID, evaluate_uipi_access, integrity_label, is_iddcx_virtual_adapter,
+};
+use crate::{DesktopObserveData, DesktopObserveOptions, PlatformError};
+
+const DESKTOP_READOBJECTS_U32: u32 = 0x0001;
+const DESKTOP_CREATEWINDOW_U32: u32 = 0x0002;
+const DESKTOP_ENUMERATE_U32: u32 = 0x0040;
+const DESKTOP_WRITEOBJECTS_U32: u32 = 0x0080;
+const DESKTOP_SWITCHDESKTOP_U32: u32 = 0x0100;
+
+const CF_UNICODETEXT_U32: u32 = 13;
+const MK_LBUTTON_U16: usize = 0x0001;
+const PW_RENDERFULLCONTENT_VAL: u32 = 2;
+
+pub struct OwnedDesktop {
+    pub name: String,
+    raw: isize,
+}
+
+impl OwnedDesktop {
+    #[allow(dead_code)]
+    pub fn hdesk(&self) -> HDESK {
+        HDESK(self.raw as *mut c_void)
+    }
+}
+
+impl Drop for OwnedDesktop {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            // SAFETY: Closes owned HDESK created/opened via CreateDesktopW / OpenDesktopW.
+            unsafe {
+                let _ = CloseDesktop(HDESK(self.raw as *mut c_void));
+            }
+            self.raw = 0;
+        }
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+pub fn hwnd_from_u64(raw: u64) -> Result<HWND, PlatformError> {
+    if raw == 0 {
+        return Err(PlatformError::NotFound("invalid null HWND".into()));
+    }
+    let hwnd = HWND(raw as usize as *mut c_void);
+    // SAFETY: Standard Win32 handle validity check.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(PlatformError::NotFound(format!("HWND {raw} no longer exists")));
+    }
+    Ok(hwnd)
+}
+
+fn process_image_name(pid: u32) -> (String, String) {
+    if pid == 0 {
+        return ("win32".into(), "Windows App".into());
+    }
+    // SAFETY: Queries executable image name read-only for `pid`.
+    unsafe {
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (format!("pid:{pid}"), format!("PID {pid}"));
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            Default::default(),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return (format!("pid:{pid}"), format!("PID {pid}"));
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app")
+            .to_string();
+        (stem.clone(), stem)
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    // SAFETY: Standard Win32 read-only caption query.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 2];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+pub fn window_bounds_by_hwnd(hwnd_u64: u64) -> Option<Rect> {
+    let hwnd = hwnd_from_u64(hwnd_u64).ok()?;
+    let mut rc = RECT::default();
+    // SAFETY: Standard Win32 `GetWindowRect`.
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    Some(Rect {
+        x: rc.left as f64,
+        y: rc.top as f64,
+        width: (rc.right - rc.left).max(0) as f64,
+        height: (rc.bottom - rc.top).max(0) as f64,
+    })
+}
+
+pub fn is_workstation_locked() -> bool {
+    // SAFETY: Opens active input desktop read-only and reads its desktop name (`Default` vs `Winlogon`).
+    unsafe {
+        let Ok(hdesk) = OpenInputDesktop(
+            Default::default(),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS_U32),
+        )
+        else {
+            return true;
+        };
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let res = GetUserObjectInformationW(
+            windows::Win32::Foundation::HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        );
+        let _ = CloseDesktop(hdesk);
+        if res.is_err() {
+            return true;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..nul]);
+        !name.eq_ignore_ascii_case("Default")
+    }
+}
+
+pub fn create_isolated_desktop(name: &str) -> Result<OwnedDesktop, PlatformError> {
+    let wide = to_wide(name);
+    let access: u32 = DESKTOP_CREATEWINDOW_U32
+        | DESKTOP_ENUMERATE_U32
+        | DESKTOP_READOBJECTS_U32
+        | DESKTOP_WRITEOBJECTS_U32
+        | DESKTOP_SWITCHDESKTOP_U32;
+    // SAFETY: Creates an off-screen Win32 desktop object without switching the active user desktop.
+    let hdesk = unsafe { CreateDesktopW(PCWSTR(wide.as_ptr()), None, None, Default::default(), access, None) }
+        .map_err(|e| PlatformError::Internal(format!("CreateDesktopW failed: {e}")))?;
+    Ok(OwnedDesktop {
+        name: name.to_string(),
+        raw: hdesk.0 as isize,
+    })
+}
+
+pub fn launch_app_no_activate(
+    app_id: &str,
+    desktop_name: Option<&str>,
+) -> Result<Option<u32>, PlatformError> {
+    let mut cmd_wide = to_wide(app_id);
+    let desk_wide = desktop_name.map(to_wide);
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_SHOWNOACTIVATE.0 as u16,
+        lpDesktop: desk_wide
+            .as_ref()
+            .map(|dw| PWSTR(dw.as_ptr() as *mut u16))
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    // SAFETY: Spawns target process with `SW_SHOWNOACTIVATE` (optional isolated `lpDesktop`).
+    let ok = unsafe {
+        CreateProcessW(
+            None,
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            if desktop_name.is_some() {
+                CREATE_NO_WINDOW
+            } else {
+                Default::default()
+            },
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+    };
+    match ok {
+        Ok(()) => {
+            let pid = pi.dwProcessId;
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            Ok(Some(pid))
+        }
+        Err(_) if desktop_name.is_none() => {
+            let child = std::process::Command::new(app_id)
+                .spawn()
+                .map_err(|e| PlatformError::Internal(format!("failed to launch {app_id}: {e}")))?;
+            Ok(Some(child.id()))
+        }
+        Err(e) => Err(PlatformError::Internal(format!("CreateProcessW failed: {e}"))),
+    }
+}
+
+struct EnumState {
+    own_pid: u32,
+    fg_hwnd: usize,
+    filter_lc: Option<String>,
+    workspace_id: Option<String>,
+    out: Vec<WindowInfo>,
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumState) };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == state.own_pid {
+        return BOOL(1);
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return BOOL(1);
+    }
+    let w = (rc.right - rc.left) as f64;
+    let h = (rc.bottom - rc.top) as f64;
+    if w < 20.0 || h < 20.0 {
+        return BOOL(1);
+    }
+    let title = window_title(hwnd);
+    if title.is_empty() {
+        return BOOL(1);
+    }
+    let (app_id, app_name) = process_image_name(pid);
+    if let Some(ref f) = state.filter_lc
+        && !app_id.to_ascii_lowercase().contains(f)
+        && !app_name.to_ascii_lowercase().contains(f)
+        && !title.to_ascii_lowercase().contains(f)
+    {
+        return BOOL(1);
+    }
+
+    let wid = hwnd.0 as usize as u64;
+    let target = match &state.workspace_id {
+        Some(ws_id) => TargetId::WorkspaceWindow {
+            workspace_id: ws_id.clone(),
+            window_id: wid,
+        },
+        None => TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id: wid,
+        },
+    };
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    state.out.push(WindowInfo {
+        target,
+        app_name,
+        title,
+        bounds: Rect {
+            x: rc.left as f64,
+            y: rc.top as f64,
+            width: w,
+            height: h,
+        },
+        is_minimized: minimized,
+        is_focused: (hwnd.0 as usize) == state.fg_hwnd,
+    });
+    BOOL(1)
+}
+
+pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut state = EnumState {
+        own_pid: std::process::id(),
+        fg_hwnd: fg.0 as usize,
+        filter_lc: app_filter.map(|s| s.to_ascii_lowercase()),
+        workspace_id: None,
+        out: Vec::new(),
+    };
+    let ptr = &mut state as *mut EnumState as isize;
+    unsafe { EnumWindows(Some(enum_window_proc), LPARAM(ptr)) }
+        .map_err(|e| PlatformError::Internal(format!("EnumWindows failed: {e}")))?;
+    Ok(state.out)
+}
+
+pub fn list_windows_on_desktop(
+    desktop_name: &str,
+    workspace_id: &str,
+) -> Result<Vec<WindowInfo>, PlatformError> {
+    let wide = to_wide(desktop_name);
+    let hdesk = unsafe {
+        OpenDesktopW(
+            PCWSTR(wide.as_ptr()),
+            Default::default(),
+            false,
+            DESKTOP_ENUMERATE_U32 | DESKTOP_READOBJECTS_U32,
+        )
+    }
+    .map_err(|e| PlatformError::Internal(format!("OpenDesktopW failed: {e}")))?;
+
+    let mut state = EnumState {
+        own_pid: std::process::id(),
+        fg_hwnd: 0,
+        filter_lc: None,
+        workspace_id: Some(workspace_id.to_string()),
+        out: Vec::new(),
+    };
+    let ptr = &mut state as *mut EnumState as isize;
+    let res = unsafe { EnumDesktopWindows(Some(hdesk), Some(enum_window_proc), LPARAM(ptr)) };
+    unsafe {
+        let _ = CloseDesktop(hdesk);
+    }
+    res.map_err(|e| PlatformError::Internal(format!("EnumDesktopWindows failed: {e}")))?;
+    Ok(state.out)
+}
+
+pub fn list_apps() -> Result<Vec<AppInfo>, PlatformError> {
+    let wins = list_windows(None)?;
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for w in wins {
+        if let TargetId::DesktopWindow { app_id, pid, .. } = w.target
+            && seen.insert(pid)
+        {
+            apps.push(AppInfo {
+                app_id,
+                name: w.app_name,
+                pid,
+                is_running: true,
+            });
+        }
+    }
+    Ok(apps)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessTokenInfo {
+    pub integrity_rid: u32,
+    pub integrity_label: &'static str,
+    pub ui_access: bool,
+}
+
+fn read_process_token_info(process: HANDLE) -> Result<ProcessTokenInfo, PlatformError> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }
+        .map_err(|e| PlatformError::Internal(format!("OpenProcessToken failed: {e}")))?;
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+    let mut integrity_rid = SECURITY_MANDATORY_MEDIUM_RID;
+    if needed > 0 {
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .is_ok()
+        {
+            let tml = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+            let sid = tml.Label.Sid;
+            if !sid.0.is_null() {
+                let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+                if !count_ptr.is_null() {
+                    let count = unsafe { *count_ptr };
+                    if count > 0 {
+                        let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+                        if !rid_ptr.is_null() {
+                            integrity_rid = unsafe { *rid_ptr };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ui_access_val = 0u32;
+    let mut ui_len = std::mem::size_of::<u32>() as u32;
+    let ui_access = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut ui_access_val as *mut u32).cast()),
+            ui_len,
+            &mut ui_len,
+        )
+    }
+    .is_ok()
+        && ui_access_val != 0;
+
+    let _ = unsafe { CloseHandle(token) };
+    Ok(ProcessTokenInfo {
+        integrity_rid,
+        integrity_label: integrity_label(integrity_rid),
+        ui_access,
+    })
+}
+
+pub fn current_process_token_info() -> ProcessTokenInfo {
+    let cur = unsafe { GetCurrentProcess() };
+    read_process_token_info(cur).unwrap_or(ProcessTokenInfo {
+        integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+        integrity_label: integrity_label(SECURITY_MANDATORY_MEDIUM_RID),
+        ui_access: false,
+    })
+}
+
+/// Pre-flight UIPI check so high-integrity targets fail explicitly instead of silently dropping `PostMessageW`.
+pub fn check_uipi_access(hwnd_u64: u64) -> Result<(), PlatformError> {
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return Ok(());
+    }
+    let Ok(proc_h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return Ok(());
+    };
+    let target_info = read_process_token_info(proc_h);
+    let _ = unsafe { CloseHandle(proc_h) };
+    let Ok(target) = target_info else {
+        return Ok(());
+    };
+    let caller = current_process_token_info();
+    evaluate_uipi_access(caller.integrity_rid, caller.ui_access, target.integrity_rid)
+        .map_err(PlatformError::BackgroundDeliveryUnsupported)
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowsDisplayReport {
+    pub active_displays: usize,
+    pub iddcx_virtual_detected: bool,
+    pub adapters: Vec<String>,
+}
+
+pub fn probe_display_topology() -> WindowsDisplayReport {
+    let mut active_displays = 0usize;
+    let mut iddcx_virtual_detected = false;
+    let mut adapters = Vec::new();
+    let mut dev_num = 0u32;
+
+    loop {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR::null(),
+                dev_num,
+                &mut dd,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !ok.as_bool() {
+            break;
+        }
+        let dev_str_len = dd
+            .DeviceString
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dd.DeviceString.len());
+        let dev_id_len = dd
+            .DeviceID
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dd.DeviceID.len());
+        let dev_str = String::from_utf16_lossy(&dd.DeviceString[..dev_str_len]);
+        let dev_id = String::from_utf16_lossy(&dd.DeviceID[..dev_id_len]);
+        if (dd.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0) != 0 {
+            active_displays += 1;
+        }
+        if is_iddcx_virtual_adapter(&dev_str, &dev_id) {
+            iddcx_virtual_detected = true;
+        }
+        if !dev_str.is_empty() && !adapters.contains(&dev_str) {
+            adapters.push(dev_str);
+        }
+        dev_num = dev_num.saturating_add(1);
+        if dev_num > 64 {
+            break;
+        }
+    }
+
+    WindowsDisplayReport {
+        active_displays,
+        iddcx_virtual_detected,
+        adapters,
+    }
+}
+
+pub fn capture_window_print_window_rgba(hwnd_u64: u64) -> Result<(Vec<u8>, u32, u32), PlatformError> {
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err(PlatformError::WindowMinimized);
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }
+        .map_err(|e| PlatformError::Internal(format!("GetWindowRect failed: {e}")))?;
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
+    if w < 2 || h < 2 {
+        return Err(PlatformError::WindowMinimized);
+    }
+
+    // SAFETY: Creates off-screen 32bpp DIB section and renders full window contents via `PrintWindow`.
+    let raw_rgba = unsafe {
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.0.is_null() {
+            return Err(PlatformError::Internal("CreateCompatibleDC failed".into()));
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            return Err(PlatformError::Internal("CreateDIBSection failed".into()));
+        };
+        let prev = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+        let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT_VAL));
+        let len = (w as usize) * (h as usize) * 4;
+        let mut rgba = Vec::new();
+        if printed.as_bool() && !bits.is_null() {
+            let src = std::slice::from_raw_parts(bits as *const u8, len);
+            rgba.resize(len, 0);
+            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = if src_px[3] == 0 { 255 } else { src_px[3] };
+            }
+        }
+        SelectObject(mem_dc, prev);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem_dc);
+        if rgba.is_empty() {
+            return Err(PlatformError::Internal("PrintWindow returned empty frame".into()));
+        }
+        rgba
+    };
+
+    Ok((raw_rgba, w, h))
+}
+
+pub fn capture_window_print_window(
+    hwnd_u64: u64,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+) -> Result<super::wgc::EncodedCapture, PlatformError> {
+    let (raw_rgba, w, h) = capture_window_print_window_rgba(hwnd_u64)?;
+    super::wgc::encode_rgba_with_options(
+        Arc::new(raw_rgba),
+        w,
+        h,
+        crop,
+        include_raw_rgba,
+        false,
+    )
+}
+
+fn screen_to_client_lparam(hwnd: HWND, pt: Point) -> LPARAM {
+    let mut p = POINT {
+        x: pt.x.round() as i32,
+        y: pt.y.round() as i32,
+    };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut p);
+    }
+    let packed = ((p.x as i16 as u16) as isize) | (((p.y as i16 as u16) as isize) << 16);
+    LPARAM(packed)
+}
+
+pub fn post_click(
+    hwnd_u64: u64,
+    pt: Point,
+    button: MouseButton,
+    count: u8,
+    hold_ms: u64,
+) -> Result<(), PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let lp = screen_to_client_lparam(hwnd, pt);
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
+
+    let (down_msg, up_msg, dbl_msg, btn_flag) = match button {
+        MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(WM_LBUTTONDBLCLK), 0x0001usize),
+        MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, None, 0x0002usize),
+        MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, None, 0x0010usize),
+    };
+
+    for idx in 1..=count.clamp(1, 3) {
+        let msg = if idx == 2
+            && let Some(dbl) = dbl_msg
+        {
+            dbl
+        } else {
+            down_msg
+        };
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(btn_flag), lp) }
+            .map_err(|e| PlatformError::Internal(format!("PostMessageW down failed: {e}")))?;
+        thread::sleep(Duration::from_millis(hold_ms.clamp(15, 300)));
+        unsafe { PostMessageW(Some(hwnd), up_msg, WPARAM(0), lp) }
+            .map_err(|e| PlatformError::Internal(format!("PostMessageW up failed: {e}")))?;
+    }
+    Ok(())
+}
+
+pub fn post_drag(
+    hwnd_u64: u64,
+    from: Point,
+    to: Point,
+    steps: u16,
+) -> Result<(), PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let lp_start = screen_to_client_lparam(hwnd, from);
+    unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp_start) }
+        .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    unsafe { PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON_U16), lp_start) }
+        .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    thread::sleep(Duration::from_millis(16));
+
+    let n = steps.clamp(4, 60) as usize;
+    for i in 1..=n {
+        let t = (i as f64) / (n as f64);
+        let e = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        let pt = Point {
+            x: from.x + (to.x - from.x) * e,
+            y: from.y + (to.y - from.y) * e,
+        };
+        let lp = screen_to_client_lparam(hwnd, pt);
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(MK_LBUTTON_U16), lp) };
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    let lp_end = screen_to_client_lparam(hwnd, to);
+    unsafe { PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lp_end) }
+        .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+pub fn post_text(hwnd_u64: u64, text: &str) -> Result<(), PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    for unit in text.encode_utf16() {
+        unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
+            .map_err(|e| PlatformError::Internal(format!("WM_CHAR PostMessageW failed: {e}")))?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    for token in keys.split_whitespace() {
+        let parts: Vec<&str> = token.split('+').collect();
+        let main_key = parts.last().copied().unwrap_or("");
+        let mut mods = Vec::new();
+        for m in &parts[..parts.len().saturating_sub(1)] {
+            match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mods.push(VK_CONTROL.0 as usize),
+                "alt" | "option" => mods.push(VK_MENU.0 as usize),
+                "shift" => mods.push(VK_SHIFT.0 as usize),
+                _ => {}
+            }
+        }
+        let vk = map_vk(main_key)
+            .ok_or_else(|| PlatformError::Internal(format!("unsupported Win32 key `{main_key}`")))?;
+        for &m in &mods {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(m), LPARAM(0)) };
+        }
+        unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk), LPARAM(1)) }
+            .map_err(|e| PlatformError::Internal(e.to_string()))?;
+        thread::sleep(Duration::from_millis(10));
+        unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk), LPARAM(0)) }
+            .map_err(|e| PlatformError::Internal(e.to_string()))?;
+        for &m in mods.iter().rev() {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(m), LPARAM(0)) };
+        }
+    }
+    Ok(())
+}
+
+pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<(), PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let lp = LPARAM(((pt.x.round() as i16 as u16) as isize) | (((pt.y.round() as i16 as u16) as isize) << 16));
+    if dy != 0 {
+        let delta = (dy.clamp(-3200, 3200) as i16 as u16) as usize;
+        unsafe { PostMessageW(Some(hwnd), WM_MOUSEWHEEL, WPARAM(delta << 16), lp) }
+            .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    }
+    if dx != 0 {
+        let delta = (dx.clamp(-3200, 3200) as i16 as u16) as usize;
+        unsafe { PostMessageW(Some(hwnd), WM_MOUSEHWHEEL, WPARAM(delta << 16), lp) }
+            .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn clipboard_safe_paste(hwnd_u64: u64, text: &str) -> Result<bool, PlatformError> {
+    check_uipi_access(hwnd_u64)?;
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let wide = to_wide(text);
+    // SAFETY: Snapshots CF_UNICODETEXT, posts WM_PASTE, and restores if clipboard sequence unchanged.
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return Err(PlatformError::Internal("OpenClipboard failed".into()));
+        }
+        let prev_text = GetClipboardData(CF_UNICODETEXT_U32).ok().and_then(|h| {
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 1_000_000 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(HGLOBAL(h.0));
+            Some(s)
+        });
+
+        let _ = EmptyClipboard();
+        let bytes = wide.len() * 2;
+        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let dst = GlobalLock(hg) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hg);
+                let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(windows::Win32::Foundation::HANDLE(hg.0)));
+            }
+        }
+        let _ = CloseClipboard();
+        let seq_after_write = GetClipboardSequenceNumber();
+
+        PostMessageW(Some(hwnd), WM_PASTE, WPARAM(0), LPARAM(0))
+            .map_err(|e| PlatformError::Internal(format!("WM_PASTE failed: {e}")))?;
+        thread::sleep(Duration::from_millis(80));
+
+        if GetClipboardSequenceNumber() == seq_after_write && OpenClipboard(Some(hwnd)).is_ok() {
+            let _ = EmptyClipboard();
+            if let Some(old) = prev_text {
+                let old_wide = to_wide(&old);
+                if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, old_wide.len() * 2) {
+                    let dst = GlobalLock(hg) as *mut u16;
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(old_wide.as_ptr(), dst, old_wide.len());
+                        let _ = GlobalUnlock(hg);
+                        let _ = SetClipboardData(
+                            CF_UNICODETEXT_U32,
+                            Some(windows::Win32::Foundation::HANDLE(hg.0)),
+                        );
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn count_interactive_uia_nodes(nodes: &[UiNode], depth: usize) -> usize {
+    let mut count = 0usize;
+    for node in nodes {
+        if depth >= 1
+            && (node.is_interactive()
+                || node.name.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        {
+            count += 1;
+        }
+        count += count_interactive_uia_nodes(&node.children, depth + 1);
+    }
+    count
+}
+
+fn max_ref_num(nodes: &[UiNode]) -> u32 {
+    let mut max_n = 0u32;
+    for n in nodes {
+        if let Some(rest) = n.ref_id.strip_prefix('e')
+            && let Ok(num) = rest.parse::<u32>()
+        {
+            max_n = max_n.max(num);
+        }
+        max_n = max_n.max(max_ref_num(&n.children));
+    }
+    max_n
+}
+
+fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>) {
+    let mut next_id = max_ref_num(&tree.roots) + 1;
+    let group_ref = format!("e{next_id}");
+    next_id += 1;
+    for node in &mut ocr_nodes {
+        node.ref_id = format!("e{next_id}");
+        next_id += 1;
+    }
+    let group = UiNode {
+        ref_id: group_ref,
+        role: "Group".into(),
+        name: Some("OCR_TEXT".into()),
+        value: None,
+        description: Some("Windows.Media.Ocr offline text nodes".into()),
+        url: None,
+        identifier: Some("anycu.ocr".into()),
+        placeholder: None,
+        bounds: None,
+        enabled: true,
+        focused: false,
+        checked: None,
+        actions: Vec::new(),
+        children: ocr_nodes,
+        backend_key: Some("ocr".into()),
+    };
+    if let Some(root) = tree.roots.first_mut() {
+        root.children.push(group);
+    } else {
+        tree.roots.push(group);
+    }
+}
+
+pub fn observe_window_with_options_sync(
+    hwnd_u64: u64,
+    mode: anycu_core::ObservationMode,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+    options: DesktopObserveOptions,
+    allow_wgc: bool,
+) -> Result<DesktopObserveData, PlatformError> {
+    let locked = is_workstation_locked();
+    let mut tree = if matches!(
+        mode,
+        anycu_core::ObservationMode::Tree | anycu_core::ObservationMode::Full
+    ) {
+        Some(super::uia::observe_uia_tree(hwnd_u64)?)
+    } else {
+        None
+    };
+
+    let want_auto_ocr = !locked
+        && tree.is_some()
+        && match (mode, options.include_ocr) {
+            (anycu_core::ObservationMode::Tree, Some(true)) => true,
+            (anycu_core::ObservationMode::Full, Some(false)) => false,
+            (anycu_core::ObservationMode::Full, _) => true,
+            _ => false,
+        };
+    let need_rgba = include_raw_rgba || want_auto_ocr;
+    let max_width = if crop.is_none() && options.fast_jpeg {
+        Some(1280)
+    } else if crop.is_none() {
+        Some(1600)
+    } else {
+        None
+    };
+
+    let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
+        anycu_core::ObservationMode::Tree => {
+            if want_auto_ocr
+                && let Ok((rgba_arc, w, h)) =
+                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1280), allow_wgc)
+            {
+                let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
+                (None, None, Some(buf), w, h)
+            } else {
+                (None, None, None, 0, 0)
+            }
+        }
+        anycu_core::ObservationMode::Full => {
+            if locked {
+                (None, None, None, 0, 0)
+            } else {
+                match super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)
+                    .and_then(|(rgba_arc, w, h)| {
+                        super::wgc::encode_rgba_with_options(
+                            rgba_arc,
+                            w,
+                            h,
+                            crop,
+                            need_rgba,
+                            options.fast_jpeg,
+                        )
+                    }) {
+                    Ok(cap) => (
+                        Some(cap.bytes),
+                        Some(cap.mime.to_string()),
+                        cap.raw_rgba,
+                        cap.width,
+                        cap.height,
+                    ),
+                    Err(e) if tree.is_some() => {
+                        tracing::debug!("WGC/PrintWindow fallback during full observe: {e}");
+                        (None, None, None, 0, 0)
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        anycu_core::ObservationMode::Image => {
+            let (rgba_arc, w, h) =
+                super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
+            let cap = super::wgc::encode_rgba_with_options(
+                rgba_arc,
+                w,
+                h,
+                crop,
+                include_raw_rgba,
+                options.fast_jpeg,
+            )?;
+            (
+                Some(cap.bytes),
+                Some(cap.mime.to_string()),
+                cap.raw_rgba,
+                cap.width,
+                cap.height,
+            )
+        }
+    };
+
+    if want_auto_ocr
+        && let (Some(t), Some(rgba)) = (tree.as_mut(), rgba_bytes.as_deref())
+        && width > 0
+        && height > 0
+    {
+        let force_ocr = options.include_ocr == Some(true);
+        let interactive_count = count_interactive_uia_nodes(&t.roots, 0);
+        if force_ocr || interactive_count < 6 {
+            let base = window_bounds_by_hwnd(hwnd_u64).unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(width),
+                height: f64::from(height),
+            });
+            let ocr_bounds = match crop {
+                Some(c) => Rect {
+                    x: base.x + c.x,
+                    y: base.y + c.y,
+                    width: c.width.max(4.0),
+                    height: c.height.max(4.0),
+                },
+                None => base,
+            };
+            if let Ok(ocr_nodes) =
+                super::ocr::recognize_window_text_nodes(rgba, width, height, ocr_bounds)
+                && !ocr_nodes.is_empty()
+            {
+                append_ocr_group(t, ocr_nodes);
+            }
+        }
+    }
+
+    if !include_raw_rgba {
+        rgba_bytes = None;
+        if matches!(mode, anycu_core::ObservationMode::Tree) {
+            width = 0;
+            height = 0;
+        }
+    }
+
+    Ok(DesktopObserveData {
+        tree,
+        png_bytes,
+        image_mime,
+        rgba_bytes,
+        width,
+        height,
+        screen_locked: locked,
+        window_minimized: false,
+    })
+}
+
+pub fn observe_window_sync(
+    hwnd_u64: u64,
+    mode: anycu_core::ObservationMode,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+) -> Result<DesktopObserveData, PlatformError> {
+    observe_window_with_options_sync(
+        hwnd_u64,
+        mode,
+        crop,
+        include_raw_rgba,
+        DesktopObserveOptions::default(),
+        true,
+    )
+}
+
+fn map_vk(key: &str) -> Option<usize> {
+    let lc = key.to_ascii_lowercase();
+    let code = match lc.as_str() {
+        "return" | "enter" => VK_RETURN.0 as usize,
+        "tab" => VK_TAB.0 as usize,
+        "space" => VK_SPACE.0 as usize,
+        "backspace" => VK_BACK.0 as usize,
+        "delete" => VK_DELETE.0 as usize,
+        "esc" | "escape" => VK_ESCAPE.0 as usize,
+        "left" | "arrowleft" => VK_LEFT.0 as usize,
+        "right" | "arrowright" => VK_RIGHT.0 as usize,
+        "up" | "arrowup" => VK_UP.0 as usize,
+        "down" | "arrowdown" => VK_DOWN.0 as usize,
+        _ if lc.len() == 1 => {
+            let ch = lc.bytes().next().unwrap();
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase() as usize
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(code)
+}

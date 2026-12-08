@@ -1,0 +1,40 @@
+pub mod anchor_cache;
+pub mod permissions;
+pub mod playbook;
+pub mod policy;
+pub mod protocol;
+pub mod snapshot;
+pub mod som;
+pub mod tree;
+pub mod types;
+pub mod vision_hash;
+
+pub use anchor_cache::{AnchorCache, AnchorKey, CachedAnchor, MAX_PATCH_HAMMING_DISTANCE};
+pub use permissions::{
+    PermissionHandoffAction, PermissionHandoffFlow, PermissionKind, PermissionReminderTracker,
+    PermissionStatus, SystemPermissionsReport,
+};
+pub use playbook::{
+    PlaybookSpec, default_playbooks_dir, load_playbook_from, save_playbook_to,
+    substitute_playbook_params,
+};
+pub use policy::{AppPolicyStore, PermissionRule, PolicyDecision};
+pub use protocol::{
+    ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, BrowserTabAction,
+    DaemonEvent, DaemonRequest, DaemonResponse, HudEvent, HudStateKind, MouseButton, ObserveResult,
+    PasteFormat, PreviewFrame, ScriptMeta, ScriptReceipt, TargetLocator, WorkspaceAction,
+};
+pub use snapshot::{SnapshotError, SnapshotStore};
+pub use som::render_som_annotated_jpeg;
+pub use tree::{
+    NodeMatch, NodeQuery, ObservationOutput, TreeDiff, UiNode, UiTree, diff_trees, find_nodes,
+    render_tree,
+};
+pub use types::{
+    AppInfo, ChannelKind, ObservationMode, ObservationView, Point, Rect, ScreenshotId, SnapshotId,
+    TargetId, TargetSummary, WindowInfo,
+};
+pub use vision_hash::{
+    GridSignature, compute_grid_signature, diff_dirty_roi, diff_dirty_roi_with_ratio,
+    hamming_distance_64, patch_signature_8x8,
+};

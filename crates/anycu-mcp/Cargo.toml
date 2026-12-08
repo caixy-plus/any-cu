@@ -1,0 +1,17 @@
+[package]
+name = "anycu-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anycu-core.workspace = true
+anycu-daemon.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+schemars = "1"

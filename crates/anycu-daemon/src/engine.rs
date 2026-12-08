@@ -1,0 +1,1706 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use anycu_browser::{BrowserDiscovery, BrowserManager};
+use anycu_core::{
+    ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache, AppPolicyStore, BrowserTabAction,
+    ChannelKind, DaemonRequest, DaemonResponse, GridSignature, HudEvent, HudStateKind, NodeQuery,
+    ObservationMode, ObservationView, ObserveResult, PermissionKind, PermissionReminderTracker,
+    PermissionStatus, PlaybookSpec, PolicyDecision, Rect, SnapshotError, SnapshotStore,
+    SystemPermissionsReport, TargetId, TargetLocator, TargetSummary, WorkspaceAction,
+    compute_grid_signature, default_playbooks_dir, diff_dirty_roi, find_nodes, load_playbook_from,
+    render_som_annotated_jpeg, render_tree, save_playbook_to, substitute_playbook_params,
+};
+use anycu_platform::{
+    DesktopBackend, DesktopObserveOptions, IsolatedWorkspaceProvider, PlatformError,
+    WakeAssertionGuard,
+};
+use anycu_script::{ScriptHost, ScriptKernel, ScriptScope};
+use async_trait::async_trait;
+use base64::Engine as _;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::preview::PreviewHub;
+
+#[derive(Debug, Clone)]
+pub struct DetectedBrowserSummary {
+    pub name: String,
+    pub executable: String,
+    pub native_ws_endpoint: Option<String>,
+}
+
+pub struct AnyCuEngine {
+    desktop: Arc<dyn DesktopBackend>,
+    browser: Arc<BrowserManager>,
+    workspaces: Arc<dyn IsolatedWorkspaceProvider>,
+    snapshots: Mutex<SnapshotStore>,
+    anchors: std::sync::Mutex<AnchorCache>,
+    grid_sigs: std::sync::Mutex<HashMap<String, GridSignature>>,
+    policy: Mutex<AppPolicyStore>,
+    reminders: Mutex<PermissionReminderTracker>,
+    target_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    script_kernel: Mutex<Option<ScriptKernel>>,
+    paused: AtomicBool,
+    privacy_curtain: AtomicBool,
+    privacy_curtain_wake: std::sync::Mutex<Option<WakeAssertionGuard>>,
+    hud_tx: broadcast::Sender<HudEvent>,
+    preview: Arc<PreviewHub>,
+    tokio_handle: std::sync::Mutex<Option<tokio::runtime::Handle>>,
+}
+
+impl AnyCuEngine {
+    pub fn new(
+        desktop: Arc<dyn DesktopBackend>,
+        browser: Arc<BrowserManager>,
+        workspaces: Arc<dyn IsolatedWorkspaceProvider>,
+    ) -> Arc<Self> {
+        let (hud_tx, _) = broadcast::channel(256);
+        Arc::new(Self {
+            desktop,
+            browser,
+            workspaces,
+            snapshots: Mutex::new(SnapshotStore::default()),
+            anchors: std::sync::Mutex::new(AnchorCache::default()),
+            grid_sigs: std::sync::Mutex::new(HashMap::new()),
+            policy: Mutex::new(AppPolicyStore::load_default()),
+            reminders: Mutex::new(PermissionReminderTracker::default()),
+            target_locks: Mutex::new(HashMap::new()),
+            script_kernel: Mutex::new(None),
+            paused: AtomicBool::new(false),
+            privacy_curtain: AtomicBool::new(false),
+            privacy_curtain_wake: std::sync::Mutex::new(None),
+            hud_tx,
+            preview: Arc::new(PreviewHub::new()),
+            tokio_handle: std::sync::Mutex::new(tokio::runtime::Handle::try_current().ok()),
+        })
+    }
+
+    pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        *self.tokio_handle.lock().unwrap() = Some(handle.clone());
+        let preview = Arc::clone(&self.preview);
+        handle.clone().spawn(async move {
+            preview.set_runtime_handle(handle).await;
+        });
+    }
+
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.tokio_handle
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    /// Dispatches a `DaemonRequest` onto the Tokio runtime safely from non-Tokio threads (e.g. GPUI UI).
+    pub fn spawn_dispatch(self: &Arc<Self>, req: DaemonRequest) {
+        let handle_opt = self
+            .tokio_handle
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle_opt {
+            let eng = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = eng.dispatch(req).await;
+            });
+        }
+    }
+
+    pub fn new_default() -> Arc<Self> {
+        Self::new(
+            Arc::from(anycu_platform::create_desktop_backend()),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        )
+    }
+
+    pub fn subscribe_hud(&self) -> broadcast::Receiver<HudEvent> {
+        self.hud_tx.subscribe()
+    }
+
+    pub fn emit_hud(&self, event: HudEvent) {
+        let _ = self.hud_tx.send(event);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_privacy_curtain_active(&self) -> bool {
+        self.privacy_curtain.load(Ordering::Relaxed)
+    }
+
+    pub fn preview_hub(&self) -> &Arc<PreviewHub> {
+        &self.preview
+    }
+
+    pub fn desktop_backend(&self) -> &Arc<dyn DesktopBackend> {
+        &self.desktop
+    }
+
+    pub fn check_permissions(&self) -> SystemPermissionsReport {
+        let mut report = self.desktop.check_permissions();
+        let chrome_ws = BrowserDiscovery::discover_native_devtools_ws();
+        let chrome_ready = chrome_ws.is_some();
+        report.items.push(PermissionStatus {
+            kind: PermissionKind::ChromeRemoteDebugging,
+            granted: chrome_ready,
+            detail: if let Some(ref ws) = chrome_ws {
+                format!("检测到本机调试端口 ({ws})；anyCu 仅在执行浏览器操作或点「连接并保持」时连接 1 次并常驻复用，不会后台重复弹窗")
+            } else {
+                "当前未开启原生调试端口（无需额外授权，执行浏览器任务时会自动启动免弹窗无端口隐身管道）".into()
+            },
+            settings_uri: Some("chrome://inspect/#remote-debugging".into()),
+            inherited_from: None,
+            evidence: chrome_ws.or_else(|| Some("TCP 探测无活跃端口".into())),
+        });
+        report
+    }
+
+    pub fn detect_browsers(&self) -> Vec<DetectedBrowserSummary> {
+        BrowserDiscovery::detect_installed_browsers()
+            .into_iter()
+            .map(|b| DetectedBrowserSummary {
+                name: b.name,
+                executable: b.executable.display().to_string(),
+                native_ws_endpoint: b.native_ws_endpoint,
+            })
+            .collect()
+    }
+
+    pub async fn connect_native_browser(&self) -> Result<(String, usize), String> {
+        let session = self
+            .browser
+            .connect_native_chrome()
+            .await
+            .map_err(|e| e.to_string())?;
+        let tabs = self.browser.list_tabs().await;
+        Ok((session.browser_id, tabs.len()))
+    }
+
+    pub async fn launch_stealth_browser(&self) -> Result<(String, usize), String> {
+        let session = self
+            .browser
+            .launch_stealth_zero_prompt()
+            .await
+            .map_err(|e| e.to_string())?;
+        let tabs = self.browser.list_tabs().await;
+        Ok((session.browser_id, tabs.len()))
+    }
+
+    pub async fn probe_permission_live(&self, kind: PermissionKind) -> (bool, String) {
+        if kind == PermissionKind::ChromeRemoteDebugging {
+            let t0 = Instant::now();
+            if self.browser.connected_count().await > 0 {
+                let tabs = self.browser.list_tabs().await;
+                let ms = t0.elapsed().as_millis();
+                return (
+                    true,
+                    format!("已复用现有长连接（{ms}ms，不再弹窗）：当前共 {} 个标签页", tabs.len()),
+                );
+            }
+            if BrowserDiscovery::discover_native_devtools_ws().is_none() {
+                return (
+                    false,
+                    "未检测到原生 Chrome 调试端口；点左侧「启动免弹窗浏览器」可永久免确认".into(),
+                );
+            }
+            return match self.browser.connect_native_chrome().await {
+                Ok(_) => {
+                    let tabs = self.browser.list_tabs().await;
+                    let ms = t0.elapsed().as_millis();
+                    (
+                        true,
+                        format!(
+                            "已建立持久长连接（{ms}ms，共 {} 个标签页；保持 daemon 运行期间不再重复弹窗）",
+                            tabs.len()
+                        ),
+                    )
+                }
+                Err(e) => (
+                    false,
+                    format!("未连接原生 Chrome（{e}）；可点「启动免弹窗浏览器」永久免确认"),
+                ),
+            };
+        }
+        self.desktop.probe_permission_live(kind).await
+    }
+
+    async fn lock_for_target(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.target_locks.lock().await;
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn notify_missing_permission(&self, kind: PermissionKind, action_label: &str) {
+        if self.reminders.lock().await.should_notify(kind) {
+            let _ = self.hud_tx.send(HudEvent::PermissionRequired {
+                kind,
+                action_label: action_label.to_string(),
+            });
+            let _ = self.hud_tx.send(HudEvent::StatusChanged {
+                state: HudStateKind::PermissionAlert,
+                target_label: None,
+                channel: None,
+                summary: format!("缺少{}，点击授权", kind.display_name()),
+                elapsed_ms: None,
+                highlight_norm: None,
+            });
+        }
+    }
+
+    pub async fn dispatch(self: &Arc<Self>, req: DaemonRequest) -> DaemonResponse {
+        match req {
+            DaemonRequest::Ping => DaemonResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            DaemonRequest::ServiceInfo => {
+                let connected_browsers = self.browser.connected_count().await;
+                DaemonResponse::ServiceInfo {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    os: std::env::consts::OS.to_string(),
+                    paused: self.is_paused(),
+                    permissions: self.check_permissions(),
+                    connected_browsers,
+                    zero_hijack_enforced: true,
+                }
+            }
+            DaemonRequest::CheckPermissions => {
+                let perms = self.check_permissions();
+                let _ = self.hud_tx.send(HudEvent::PermissionsUpdated(perms.clone()));
+                DaemonResponse::Permissions(perms)
+            }
+            DaemonRequest::OpenPermissionSettings { kind } => {
+                match self.desktop.open_permission_settings(kind) {
+                    Ok(()) => DaemonResponse::Ack {
+                        ok: true,
+                        message: None,
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        code: ActionErrorCode::InternalError,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    },
+                }
+            }
+            DaemonRequest::ShowDashboard => {
+                let _ = self.hud_tx.send(HudEvent::OpenDashboard);
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: None,
+                }
+            }
+            DaemonRequest::SetPaused { paused } => {
+                self.paused.store(paused, Ordering::Relaxed);
+                let _ = self.hud_tx.send(HudEvent::PausedChanged(paused));
+                let _ = self.hud_tx.send(HudEvent::StatusChanged {
+                    state: if paused {
+                        HudStateKind::Paused
+                    } else {
+                        HudStateKind::Idle
+                    },
+                    target_label: None,
+                    channel: None,
+                    summary: if paused {
+                        "已由用户暂停".into()
+                    } else {
+                        "空闲待命中".into()
+                    },
+                    elapsed_ms: None,
+                    highlight_norm: None,
+                });
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: None,
+                }
+            }
+            DaemonRequest::SetPrivacyCurtain { enabled } => {
+                self.privacy_curtain.store(enabled, Ordering::Relaxed);
+                {
+                    let mut wake_guard = self
+                        .privacy_curtain_wake
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if enabled {
+                        if wake_guard.is_none() {
+                            *wake_guard =
+                                Some(WakeAssertionGuard::acquire("anyCu privacy curtain active"));
+                        }
+                    } else {
+                        *wake_guard = None;
+                    }
+                }
+                let _ = self.hud_tx.send(HudEvent::PrivacyCurtainChanged(enabled));
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: None,
+                }
+            }
+            DaemonRequest::EmergencyStop => {
+                self.paused.store(true, Ordering::Relaxed);
+                if let Some(k) = self.script_kernel.lock().await.as_mut() {
+                    let _ = k.reset().await;
+                }
+                let _ = self.hud_tx.send(HudEvent::PausedChanged(true));
+                let _ = self.hud_tx.send(HudEvent::StatusChanged {
+                    state: HudStateKind::Paused,
+                    target_label: None,
+                    channel: None,
+                    summary: "已紧急停止全部任务".into(),
+                    elapsed_ms: None,
+                    highlight_norm: None,
+                });
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: Some("emergency stopped".into()),
+                }
+            }
+            DaemonRequest::SetPreviewSubscription { target, enabled } => {
+                self.preview
+                    .set_subscription(
+                        target,
+                        enabled,
+                        self.desktop.clone(),
+                        self.browser.clone(),
+                        self.hud_tx.clone(),
+                    )
+                    .await;
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: None,
+                }
+            }
+            DaemonRequest::ListTargets { running_only } => self.handle_list_targets(running_only).await,
+            DaemonRequest::LaunchApp { app_id, isolated } => {
+                self.handle_launch_app(&app_id, isolated).await
+            }
+            DaemonRequest::Observe {
+                target,
+                mode,
+                view,
+                filter,
+                rect,
+                disable_diff,
+                offset,
+                limit,
+                fast_jpeg,
+                include_ocr,
+                som,
+            } => {
+                self.handle_observe(
+                    target,
+                    mode,
+                    view,
+                    filter,
+                    rect,
+                    disable_diff,
+                    offset,
+                    limit,
+                    fast_jpeg,
+                    include_ocr,
+                    som,
+                )
+                .await
+            }
+            DaemonRequest::WaitSettled {
+                target,
+                min_quiet_ms,
+                timeout_ms,
+            } => self.handle_wait_settled(target, min_quiet_ms, timeout_ms).await,
+            DaemonRequest::ExecuteAction { request } => self.handle_action(request).await,
+            DaemonRequest::RunScript {
+                code,
+                scope,
+                timeout_ms,
+            } => self.handle_run_script(&code, scope.as_deref(), timeout_ms).await,
+            DaemonRequest::ResetScript => {
+                if let Some(k) = self.script_kernel.lock().await.as_mut() {
+                    let _ = k.reset().await;
+                }
+                DaemonResponse::Ack {
+                    ok: true,
+                    message: Some("script kernel reset".into()),
+                }
+            }
+        }
+    }
+
+    async fn handle_list_targets(&self, running_only: bool) -> DaemonResponse {
+        let apps = self.desktop.list_apps(running_only).await.unwrap_or_default();
+        let windows = self.desktop.list_windows(None).await.unwrap_or_default();
+        let tabs = self.browser.list_tabs().await;
+        let workspaces = self.workspaces.list_workspaces().await;
+
+        let mut targets = Vec::with_capacity(windows.len() + tabs.len() + workspaces.len());
+        targets.extend(tabs);
+        for w in windows {
+            targets.push(TargetSummary {
+                target: w.target,
+                label: w.app_name,
+                title: w.title,
+                channel: ChannelKind::Ax,
+                url: None,
+                bounds: Some(w.bounds),
+                is_minimized: w.is_minimized,
+            });
+        }
+        for ws in workspaces {
+            let ws_windows = self
+                .workspaces
+                .list_workspace_windows(&ws.id)
+                .await
+                .unwrap_or_default();
+            if ws_windows.is_empty() {
+                targets.push(TargetSummary {
+                    target: TargetId::WorkspaceWindow {
+                        workspace_id: ws.id.clone(),
+                        window_id: 0,
+                    },
+                    label: format!("Workspace: {}", ws.id),
+                    title: ws.backend,
+                    channel: ChannelKind::Isolated,
+                    url: None,
+                    bounds: None,
+                    is_minimized: false,
+                });
+            } else {
+                for w in ws_windows {
+                    let window_id = match w.target {
+                        TargetId::DesktopWindow { window_id, .. }
+                        | TargetId::WorkspaceWindow { window_id, .. } => window_id,
+                        _ => 0,
+                    };
+                    targets.push(TargetSummary {
+                        target: TargetId::WorkspaceWindow {
+                            workspace_id: ws.id.clone(),
+                            window_id,
+                        },
+                        label: format!("[{}] {}", ws.id, w.app_name),
+                        title: w.title,
+                        channel: ChannelKind::Isolated,
+                        url: None,
+                        bounds: Some(w.bounds),
+                        is_minimized: w.is_minimized,
+                    });
+                }
+            }
+        }
+
+        DaemonResponse::Targets { apps, targets }
+    }
+
+    async fn handle_launch_app(&self, app_id: &str, isolated: bool) -> DaemonResponse {
+        if self.is_paused() {
+            return DaemonResponse::Error {
+                code: ActionErrorCode::PausedByUser,
+                message: "anyCu 已被用户暂停".into(),
+                missing_permission: None,
+                suggested_action: None,
+            };
+        }
+        if isolated {
+            match self.workspaces.create_workspace(None).await {
+                Ok(ws) => match self.workspaces.launch_in_workspace(&ws.id, app_id, &[]).await {
+                    Ok(()) => DaemonResponse::Launched {
+                        ok: true,
+                        message: format!("launched in isolated workspace `{}`", ws.id),
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    },
+                },
+                Err(e) => DaemonResponse::Error {
+                    code: ActionErrorCode::InternalError,
+                    message: e.to_string(),
+                    missing_permission: None,
+                    suggested_action: None,
+                },
+            }
+        } else {
+            match self.desktop.launch_app_background(app_id).await {
+                Ok(()) => DaemonResponse::Launched {
+                    ok: true,
+                    message: format!("launched `{app_id}` in background"),
+                },
+                Err(e) => DaemonResponse::Error {
+                    code: ActionErrorCode::TargetNotFound,
+                    message: e.to_string(),
+                    missing_permission: None,
+                    suggested_action: None,
+                },
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_observe(
+        &self,
+        target: TargetId,
+        mode: ObservationMode,
+        view: ObservationView,
+        filter: Option<String>,
+        rect: Option<Rect>,
+        disable_diff: bool,
+        offset: usize,
+        limit: usize,
+        fast_jpeg: bool,
+        include_ocr: Option<bool>,
+        som: bool,
+    ) -> DaemonResponse {
+        let t0 = Instant::now();
+        let _wake_guard = WakeAssertionGuard::acquire("anyCu observe");
+        let lock = self.lock_for_target(&target.key()).await;
+        let _guard = lock.lock().await;
+
+        let (
+            channel,
+            tree,
+            mut png_bytes,
+            mut image_mime,
+            rgba_bytes,
+            width,
+            height,
+            screen_locked,
+            window_minimized,
+        ) = match &target {
+            TargetId::BrowserTab { browser_id, tab_id } => {
+                match self.browser.observe_tab(browser_id, tab_id, mode).await {
+                    Ok(data) => {
+                        let mime = data.png_bytes.as_ref().map(|_| "image/png".to_string());
+                        (
+                            ChannelKind::Dom,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            None,
+                            data.width.unwrap_or(0),
+                            data.height.unwrap_or(0),
+                            false,
+                            false,
+                        )
+                    }
+                    Err(e) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: e.to_string(),
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                }
+            }
+            TargetId::DesktopWindow { pid, window_id, .. } => {
+                let want_rgba = matches!(mode, ObservationMode::Image | ObservationMode::Full);
+                let opts = DesktopObserveOptions {
+                    fast_jpeg: fast_jpeg || som,
+                    include_ocr,
+                };
+                match self
+                    .desktop
+                    .observe_window_with_options(*pid, *window_id, mode, rect, want_rgba, opts)
+                    .await
+                {
+                    Ok(data) => {
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        (
+                            ChannelKind::Ax,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            data.rgba_bytes,
+                            data.width,
+                            data.height,
+                            data.screen_locked,
+                            data.window_minimized,
+                        )
+                    }
+                    Err(PlatformError::PermissionRequired(kind)) => {
+                        self.notify_missing_permission(kind, "观测桌面窗口").await;
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::PermissionRequired,
+                            message: format!("缺少系统权限：{}", kind.display_name()),
+                            missing_permission: Some(kind),
+                            suggested_action: Some("open_permission_guide".into()),
+                        };
+                    }
+                    Err(PlatformError::ScreenLocked) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::ScreenLocked,
+                            message: "屏幕处于锁定状态，仅图像模式无法截屏；请改用 mode='full'/'tree' 获取 AX 语义树、Stealth CDP 或 await anycu.waitUntilUnlocked()".into(),
+                            missing_permission: None,
+                            suggested_action: Some("wait_until_unlocked".into()),
+                        };
+                    }
+                    Err(PlatformError::WindowMinimized) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::WindowMinimized,
+                            message: "目标窗口处于最小化状态".into(),
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                    Err(e) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::InternalError,
+                            message: e.to_string(),
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                }
+            }
+            TargetId::WorkspaceWindow {
+                workspace_id,
+                window_id,
+            } => {
+                match self
+                    .workspaces
+                    .observe_workspace_window(workspace_id, *window_id, mode, rect)
+                    .await
+                {
+                    Ok(data) => {
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        (
+                            ChannelKind::Isolated,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            data.rgba_bytes,
+                            data.width,
+                            data.height,
+                            false,
+                            data.window_minimized,
+                        )
+                    }
+                    Err(PlatformError::BackgroundDeliveryUnsupported(msg)) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                    Err(PlatformError::NotFound(msg)) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                    Err(e) => {
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::InternalError,
+                            message: e.to_string(),
+                            missing_permission: None,
+                            suggested_action: None,
+                        };
+                    }
+                }
+            }
+        };
+
+        let dirty_roi_norm = if let Some(ref rgba) = rgba_bytes
+            && let Some(sig) = compute_grid_signature(rgba, width, height)
+        {
+            let mut sigs = self.grid_sigs.lock().unwrap_or_else(|e| e.into_inner());
+            let roi = sigs
+                .get(&target.key())
+                .and_then(|prev| diff_dirty_roi(prev, &sig, 8));
+            sigs.insert(target.key(), sig);
+            roi
+        } else {
+            None
+        };
+
+        if som
+            && let (Some(rgba), Some(t)) = (rgba_bytes.as_deref(), tree.as_ref())
+            && width > 0
+            && height > 0
+        {
+            let base_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
+                self.desktop.window_bounds(*window_id)
+            } else {
+                None
+            }
+            .unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(width),
+                height: f64::from(height),
+            });
+            let view_bounds = match rect {
+                Some(c) => Rect {
+                    x: base_bounds.x + c.x,
+                    y: base_bounds.y + c.y,
+                    width: c.width.max(1.0),
+                    height: c.height.max(1.0),
+                },
+                None => base_bounds,
+            };
+            let sx = f64::from(width) / view_bounds.width.max(1.0);
+            let sy = f64::from(height) / view_bounds.height.max(1.0);
+            let mut candidates = Vec::new();
+            for node in t.flatten() {
+                if candidates.len() >= 60 {
+                    break;
+                }
+                if !(node.role == "AXOcrText" || node.is_interactive()) {
+                    continue;
+                }
+                let Some(b) = node.bounds else {
+                    continue;
+                };
+                if b.width < 4.0 || b.height < 4.0 {
+                    continue;
+                }
+                let Some(num) = node
+                    .ref_id
+                    .strip_prefix('e')
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                candidates.push((
+                    num,
+                    Rect {
+                        x: (b.x - view_bounds.x) * sx,
+                        y: (b.y - view_bounds.y) * sy,
+                        width: b.width * sx,
+                        height: b.height * sy,
+                    },
+                ));
+            }
+            if !candidates.is_empty()
+                && let Ok(som_jpeg) = render_som_annotated_jpeg(rgba, width, height, &candidates)
+            {
+                png_bytes = Some(som_jpeg);
+                image_mime = Some("image/jpeg".to_string());
+            }
+        }
+
+        let mut snapshots = self.snapshots.lock().await;
+        let mut observation = tree.as_ref().map(|t| {
+            let base = if disable_diff {
+                None
+            } else {
+                snapshots
+                    .latest_snapshot(&target)
+                    .map(|rec| (rec.id.clone(), rec.tree.clone()))
+            };
+            render_tree(
+                t,
+                view,
+                filter.as_deref(),
+                offset,
+                limit,
+                base.as_ref().map(|(id, tr)| (id, tr)),
+            )
+        });
+
+        if screen_locked
+            && let Some(ref mut obs) = observation
+        {
+            obs.tree_text = format!(
+                "[screen_locked=true: screenshot unavailable, AX semantic refs active]\n{}",
+                obs.tree_text
+            );
+        }
+
+        let snapshot_id = tree
+            .clone()
+            .map(|t| snapshots.insert_snapshot(target.clone(), t));
+
+        let image_png_base64 = png_bytes
+            .as_ref()
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+        let screenshot_id = png_bytes
+            .as_ref()
+            .map(|_| snapshots.insert_screenshot(target.clone(), width, height, 1.0, rect));
+
+        if matches!(
+            target,
+            TargetId::DesktopWindow { .. } | TargetId::BrowserTab { .. }
+        ) {
+            self.preview
+                .set_active_target(
+                    target.clone(),
+                    self.desktop.clone(),
+                    self.browser.clone(),
+                    self.hud_tx.clone(),
+                )
+                .await;
+        }
+
+        let _ = self.hud_tx.send(HudEvent::StatusChanged {
+            state: if channel == ChannelKind::Dom {
+                HudStateKind::ActiveBrowser
+            } else {
+                HudStateKind::ActiveDesktop
+            },
+            target_label: Some(target.app_identifier().to_string()),
+            channel: Some(channel),
+            summary: if screen_locked {
+                "锁屏直通 AX 语义观测".into()
+            } else {
+                "已观测界面状态".into()
+            },
+            elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+            highlight_norm: None,
+        });
+
+        DaemonResponse::Observed(Box::new(ObserveResult {
+            target,
+            channel,
+            snapshot_id,
+            screenshot_id,
+            observation,
+            tree,
+            image_png_base64,
+            image_mime,
+            image_width: if width > 0 { Some(width) } else { None },
+            image_height: if height > 0 { Some(height) } else { None },
+            dirty_roi_norm,
+            screen_locked,
+            window_minimized,
+        }))
+    }
+
+    async fn handle_action(&self, req: ActionRequest) -> DaemonResponse {
+        if self.is_paused() {
+            return DaemonResponse::Error {
+                code: ActionErrorCode::PausedByUser,
+                message: "anyCu 已被用户暂停，请在浮窗或托盘点击恢复".into(),
+                missing_permission: None,
+                suggested_action: None,
+            };
+        }
+
+        let _wake_guard = WakeAssertionGuard::acquire("anyCu action");
+
+        match self.policy.lock().await.evaluate(&req) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::PromptUser { reason } | PolicyDecision::Deny { reason } => {
+                return DaemonResponse::Error {
+                    code: ActionErrorCode::PolicyDenied,
+                    message: reason,
+                    missing_permission: None,
+                    suggested_action: None,
+                };
+            }
+        }
+
+        if let ActionRequest::Workspace { workspace_action } = &req {
+            return self.handle_workspace_action(workspace_action).await;
+        }
+
+        if let ActionRequest::BrowserTab { .. } = &req {
+            let receipt = self.browser.execute_action(&req, None, None).await;
+            return DaemonResponse::Action(receipt);
+        }
+
+        let Some(target) = action_target(&req).cloned() else {
+            return DaemonResponse::Error {
+                code: ActionErrorCode::InternalError,
+                message: "missing target".into(),
+                missing_permission: None,
+                suggested_action: None,
+            };
+        };
+
+        let lock = self.lock_for_target(&target.key()).await;
+        let _guard = lock.lock().await;
+
+        let (backend_key, resolved_rect) = match self.ground_action(&target, &req).await {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+
+        let receipt = match &target {
+            TargetId::BrowserTab { .. } => {
+                let backend_node_id = backend_key.as_deref().and_then(|k| k.parse::<i64>().ok());
+                self.browser
+                    .execute_action(&req, backend_node_id, resolved_rect)
+                    .await
+            }
+            TargetId::DesktopWindow { .. } => {
+                self.desktop
+                    .execute_action(&req, backend_key.as_deref(), resolved_rect)
+                    .await
+            }
+            TargetId::WorkspaceWindow { workspace_id, .. } => {
+                self.workspaces
+                    .execute_workspace_action(
+                        workspace_id,
+                        &req,
+                        backend_key.as_deref(),
+                        resolved_rect,
+                    )
+                    .await
+            }
+        };
+
+        if let Some(kind) = receipt.missing_permission {
+            self.notify_missing_permission(kind, "执行后台动作").await;
+        } else if receipt.ok {
+            if matches!(
+                target,
+                TargetId::DesktopWindow { .. } | TargetId::BrowserTab { .. }
+            ) {
+                self.preview
+                    .set_active_target(
+                        target.clone(),
+                        self.desktop.clone(),
+                        self.browser.clone(),
+                        self.hud_tx.clone(),
+                    )
+                    .await;
+            }
+            let highlight_norm = if let TargetId::DesktopWindow { window_id, .. } = &target
+                && let Some(win_bounds) = self.desktop.window_bounds(*window_id)
+            {
+                let act_rect = resolved_rect.or_else(|| match &req {
+                    ActionRequest::Click {
+                        locator: TargetLocator::Coords { x, y, .. },
+                        ..
+                    } => Some(Rect {
+                        x: x - 14.0,
+                        y: y - 14.0,
+                        width: 28.0,
+                        height: 28.0,
+                    }),
+                    ActionRequest::Drag { from, to, .. } => Some(Rect {
+                        x: from.x.min(to.x),
+                        y: from.y.min(to.y),
+                        width: (from.x - to.x).abs().max(8.0),
+                        height: (from.y - to.y).abs().max(8.0),
+                    }),
+                    _ => None,
+                });
+                act_rect.and_then(|r| compute_highlight_norm(win_bounds, r))
+            } else {
+                None
+            };
+            let _ = self.hud_tx.send(HudEvent::StatusChanged {
+                state: if receipt.channel == ChannelKind::Dom {
+                    HudStateKind::ActiveBrowser
+                } else {
+                    HudStateKind::ActiveDesktop
+                },
+                target_label: Some(target.app_identifier().to_string()),
+                channel: Some(receipt.channel),
+                summary: action_summary(&req),
+                elapsed_ms: Some(receipt.elapsed_ms),
+                highlight_norm,
+            });
+        }
+
+        DaemonResponse::Action(receipt)
+    }
+
+    async fn handle_wait_settled(
+        &self,
+        target: TargetId,
+        min_quiet_ms: u64,
+        timeout_ms: u64,
+    ) -> DaemonResponse {
+        let started = Instant::now();
+        let quiet_ms = min_quiet_ms.clamp(16, 2_000);
+        let max_ms = timeout_ms.clamp(quiet_ms, 10_000);
+        let no_change_cap_ms = (quiet_ms * 3).min(max_ms);
+        let key = target.key();
+
+        match &target {
+            TargetId::DesktopWindow { window_id, .. } => {
+                let mut changed = false;
+                let mut dirty_roi = None;
+                let mut last_change_at = Instant::now();
+
+                let Some(mut last_sig) = self.desktop.sample_window_luma_signature(*window_id).await
+                else {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let mut r = ActionReceipt::success(ChannelKind::Ax, elapsed, false);
+                    r.data = Some(json!({
+                        "settled": false,
+                        "changed": false,
+                        "elapsed_ms": elapsed,
+                        "dirty_roi_norm": Value::Null,
+                    }));
+                    return DaemonResponse::Action(r);
+                };
+
+                {
+                    let mut sigs = self.grid_sigs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(prev) = sigs.get(&key)
+                        && let Some(roi) = diff_dirty_roi(prev, &last_sig, 6)
+                    {
+                        changed = true;
+                        dirty_roi = Some(roi);
+                        last_change_at = Instant::now();
+                    }
+                    sigs.insert(key.clone(), last_sig.clone());
+                }
+
+                let mut settled = false;
+                loop {
+                    let elapsed_total = started.elapsed().as_millis() as u64;
+                    if changed && (last_change_at.elapsed().as_millis() as u64) >= quiet_ms {
+                        settled = true;
+                        break;
+                    }
+                    if !changed && elapsed_total >= no_change_cap_ms {
+                        settled = true;
+                        break;
+                    }
+                    if elapsed_total >= max_ms {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    if let Some(curr) = self.desktop.sample_window_luma_signature(*window_id).await {
+                        if let Some(roi) = diff_dirty_roi(&last_sig, &curr, 6) {
+                            changed = true;
+                            dirty_roi = Some(roi);
+                            last_change_at = Instant::now();
+                        }
+                        last_sig = curr;
+                    }
+                }
+
+                self.grid_sigs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, last_sig);
+
+                let elapsed = started.elapsed().as_millis() as u64;
+                let mut r = ActionReceipt::success(ChannelKind::Ax, elapsed, settled);
+                r.delivery_note = Some(if changed {
+                    format!("settled after change in {elapsed}ms")
+                } else {
+                    format!("quiet steady in {elapsed}ms")
+                });
+                r.data = Some(json!({
+                    "settled": settled,
+                    "changed": changed,
+                    "elapsed_ms": elapsed,
+                    "dirty_roi_norm": dirty_roi,
+                }));
+                DaemonResponse::Action(r)
+            }
+            TargetId::BrowserTab { .. } => {
+                let probe_js = "JSON.stringify({ready:document.readyState,len:(document.body&&document.body.innerText?document.body.innerText.length:0),nodes:document.getElementsByTagName('*').length})";
+                let mut last_state: Option<String> = None;
+                let mut changed = false;
+                let mut last_change_at = Instant::now();
+                let settled: bool;
+
+                loop {
+                    let elapsed_total = started.elapsed().as_millis() as u64;
+                    let receipt = self
+                        .browser
+                        .execute_action(
+                            &ActionRequest::BrowserEval {
+                                target: target.clone(),
+                                code: probe_js.into(),
+                            },
+                            None,
+                            None,
+                        )
+                        .await;
+                    let curr_str = receipt
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("result"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    let ready_complete = curr_str.contains("\"complete\"");
+                    if let Some(ref prev) = last_state
+                        && *prev != curr_str
+                    {
+                        changed = true;
+                        last_change_at = Instant::now();
+                    }
+                    last_state = Some(curr_str);
+
+                    if ready_complete
+                        && ((changed && (last_change_at.elapsed().as_millis() as u64) >= quiet_ms)
+                            || (!changed && elapsed_total >= no_change_cap_ms))
+                    {
+                        settled = true;
+                        break;
+                    }
+                    if elapsed_total >= max_ms {
+                        settled = ready_complete;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                }
+
+                let elapsed = started.elapsed().as_millis() as u64;
+                let mut r = ActionReceipt::success(ChannelKind::Dom, elapsed, settled);
+                r.data = Some(json!({
+                    "settled": settled,
+                    "changed": changed,
+                    "elapsed_ms": elapsed,
+                    "dirty_roi_norm": Value::Null,
+                }));
+                DaemonResponse::Action(r)
+            }
+            TargetId::WorkspaceWindow { .. } => {
+                tokio::time::sleep(std::time::Duration::from_millis(quiet_ms)).await;
+                let elapsed = started.elapsed().as_millis() as u64;
+                let mut r = ActionReceipt::success(ChannelKind::Isolated, elapsed, true);
+                r.data = Some(json!({
+                    "settled": true,
+                    "changed": false,
+                    "elapsed_ms": elapsed,
+                    "dirty_roi_norm": Value::Null,
+                }));
+                DaemonResponse::Action(r)
+            }
+        }
+    }
+
+    async fn ground_action(
+        &self,
+        target: &TargetId,
+        req: &ActionRequest,
+    ) -> Result<(Option<String>, Option<Rect>), DaemonResponse> {
+        let map_snap_err = |e: SnapshotError| -> DaemonResponse {
+            let code = match e {
+                SnapshotError::StaleScreenshot(_) => ActionErrorCode::StaleScreenshot,
+                _ => ActionErrorCode::StaleSnapshot,
+            };
+            DaemonResponse::Error {
+                code,
+                message: e.to_string(),
+                missing_permission: None,
+                suggested_action: Some("re_observe".into()),
+            }
+        };
+
+        let locator = match req {
+            ActionRequest::Click { locator, .. }
+            | ActionRequest::SetValue { locator, .. }
+            | ActionRequest::Select { locator, .. } => Some(locator),
+            ActionRequest::TypeText { locator, .. }
+            | ActionRequest::Paste { locator, .. }
+            | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
+            ActionRequest::Drag { screenshot_id, .. } => {
+                let snapshots = self.snapshots.lock().await;
+                snapshots
+                    .verify_screenshot(screenshot_id, target)
+                    .map_err(map_snap_err)?;
+                return Ok((None, None));
+            }
+            _ => None,
+        };
+
+        let Some(loc) = locator else {
+            return Ok((None, None));
+        };
+
+        match loc {
+            TargetLocator::Ref {
+                ref_id,
+                snapshot_id,
+            } => {
+                let snapshots = self.snapshots.lock().await;
+                let (_, node) = snapshots
+                    .resolve_ref(snapshot_id, target, ref_id)
+                    .map_err(map_snap_err)?;
+                Ok((node.backend_key.clone(), node.bounds))
+            }
+            TargetLocator::Coords { screenshot_id, .. } => {
+                let snapshots = self.snapshots.lock().await;
+                snapshots
+                    .verify_screenshot(screenshot_id, target)
+                    .map_err(map_snap_err)?;
+                Ok((None, None))
+            }
+            TargetLocator::Semantic {
+                role,
+                name,
+                label,
+                placeholder,
+                css,
+            } => {
+                if matches!(target, TargetId::BrowserTab { .. }) {
+                    return Ok((None, None));
+                }
+
+                let q_key = format!(
+                    "r={}|n={}|l={}|p={}|c={}",
+                    role.as_deref().unwrap_or(""),
+                    name.as_deref().unwrap_or(""),
+                    label.as_deref().unwrap_or(""),
+                    placeholder.as_deref().unwrap_or(""),
+                    css.as_deref().unwrap_or(""),
+                );
+
+                // L0 layout anchor cache (1-2ms fast path with 8x8 local patch fingerprint verification)
+                if let TargetId::DesktopWindow {
+                    app_id, window_id, ..
+                } = target
+                    && let Some(wb) = self.desktop.window_bounds(*window_id)
+                {
+                    let peeked_center = self
+                        .anchors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .peek(app_id, wb, &q_key)
+                        .map(|a| a.center_norm());
+                    if let Some(center) = peeked_center {
+                        let live_hash = self.desktop.sample_window_patch_8x8(*window_id, center).await;
+                        if let Some((rect, bkey)) = self
+                            .anchors
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .resolve_verified(app_id, wb, &q_key, live_hash)
+                        {
+                            return Ok((bkey, Some(rect)));
+                        }
+                    }
+                }
+
+                // L1 AX / L2 OCR snapshot fallback + auto-record into L0 cache
+                let (backend_key, bounds) = {
+                    let snapshots = self.snapshots.lock().await;
+                    let Some(rec) = snapshots.latest_snapshot(target) else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::StaleSnapshot,
+                            message:
+                                "no fresh desktop snapshot for semantic locator; call observe first"
+                                    .into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    let query = NodeQuery {
+                        role: role.clone(),
+                        name: name.clone().or_else(|| label.clone()),
+                        value: None,
+                        url: None,
+                        identifier: None,
+                        contains: placeholder.clone().or_else(|| css.clone()),
+                        limit: Some(1),
+                    };
+                    let matches = find_nodes(&rec.tree, &query);
+                    let Some(first) = matches.first() else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: "semantic locator matched no node in latest snapshot".into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    let Some(node) = rec.tree.find_by_ref(&first.ref_id) else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: "resolved ref missing in snapshot tree".into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    (node.backend_key.clone(), node.bounds)
+                };
+
+                if let (
+                    TargetId::DesktopWindow {
+                        app_id, window_id, ..
+                    },
+                    Some(target_rect),
+                ) = (target, bounds)
+                    && let Some(wb) = self.desktop.window_bounds(*window_id)
+                    && wb.width > 1.0
+                    && wb.height > 1.0
+                {
+                    let cx = ((target_rect.x + target_rect.width * 0.5 - wb.x) / wb.width)
+                        .clamp(0.0, 1.0);
+                    let cy = ((target_rect.y + target_rect.height * 0.5 - wb.y) / wb.height)
+                        .clamp(0.0, 1.0);
+                    let patch_hash = self
+                        .desktop
+                        .sample_window_patch_8x8(*window_id, (cx, cy))
+                        .await;
+                    self.anchors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(app_id, wb, &q_key, target_rect, patch_hash, backend_key.clone());
+                }
+
+                Ok((backend_key, bounds))
+            }
+        }
+    }
+
+    async fn handle_workspace_action(&self, action: &WorkspaceAction) -> DaemonResponse {
+        match action {
+            WorkspaceAction::List => {
+                let list = self.workspaces.list_workspaces().await;
+                let mut r = ActionReceipt::success(ChannelKind::Isolated, 0, true);
+                r.data = serde_json::to_value(list).ok();
+                DaemonResponse::Action(r)
+            }
+            WorkspaceAction::Create { name } => {
+                match self.workspaces.create_workspace(name.as_deref()).await {
+                    Ok(ws) => {
+                        let mut r = ActionReceipt::success(ChannelKind::Isolated, 0, true);
+                        r.data = serde_json::to_value(ws).ok();
+                        DaemonResponse::Action(r)
+                    }
+                    Err(e) => DaemonResponse::Error {
+                        code: ActionErrorCode::InternalError,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    },
+                }
+            }
+            WorkspaceAction::Launch {
+                workspace_id,
+                command,
+                args,
+            } => match self
+                .workspaces
+                .launch_in_workspace(workspace_id, command, args)
+                .await
+            {
+                Ok(()) => DaemonResponse::Action(ActionReceipt::success(ChannelKind::Isolated, 0, true)),
+                Err(e) => DaemonResponse::Error {
+                    code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                    message: e.to_string(),
+                    missing_permission: None,
+                    suggested_action: None,
+                },
+            },
+            WorkspaceAction::Stop { workspace_id } => {
+                match self.workspaces.stop_workspace(workspace_id).await {
+                    Ok(()) => {
+                        DaemonResponse::Action(ActionReceipt::success(ChannelKind::Isolated, 0, true))
+                    }
+                    Err(e) => DaemonResponse::Error {
+                        code: ActionErrorCode::TargetNotFound,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    },
+                }
+            }
+        }
+    }
+
+    async fn handle_run_script(
+        self: &Arc<Self>,
+        code: &str,
+        scope: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> DaemonResponse {
+        let _wake_guard = WakeAssertionGuard::acquire("anyCu run_script");
+        let mut kernel_guard = self.script_kernel.lock().await;
+        if kernel_guard.is_none() {
+            let host = Arc::new(EngineScriptHost {
+                engine: Arc::clone(self),
+            });
+            match ScriptKernel::new(host).await {
+                Ok(k) => *kernel_guard = Some(k),
+                Err(e) => {
+                    return DaemonResponse::Error {
+                        code: ActionErrorCode::InternalError,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    };
+                }
+            }
+        }
+
+        let kernel = kernel_guard.as_mut().unwrap();
+        let out = kernel
+            .run(code, ScriptScope::from_opt(scope), timeout_ms)
+            .await;
+
+        DaemonResponse::ScriptResult {
+            ok: out.ok,
+            console: out.console,
+            value: out.value,
+            images_png_base64: out.images_png_base64,
+            meta: out.meta,
+            error: out.error,
+        }
+    }
+}
+
+struct EngineScriptHost {
+    engine: Arc<AnyCuEngine>,
+}
+
+#[async_trait]
+impl ScriptHost for EngineScriptHost {
+    async fn call(&self, method: &str, args: Value) -> Result<Value, String> {
+        if method == "is_screen_locked" {
+            return Ok(json!({
+                "ok": true,
+                "screen_locked": self.engine.desktop.is_screen_locked()
+            }));
+        }
+        if method == "save_playbook" {
+            let spec: PlaybookSpec =
+                serde_json::from_value(args).map_err(|e| format!("invalid playbook spec: {e}"))?;
+            let name = spec.name.clone();
+            let path = save_playbook_to(&default_playbooks_dir(), &spec)?;
+            return Ok(json!({
+                "ok": true,
+                "name": name,
+                "path": path.to_string_lossy(),
+            }));
+        }
+        if method == "load_playbook" {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("missing playbook name")?;
+            let mut playbook = load_playbook_from(&default_playbooks_dir(), name)?;
+            if let Some(params_map) = args.get("params").and_then(|v| v.as_object()) {
+                let mut str_params = HashMap::with_capacity(params_map.len());
+                for (k, v) in params_map {
+                    let s = v
+                        .as_str()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| v.to_string());
+                    str_params.insert(k.clone(), s);
+                }
+                playbook.target = substitute_playbook_params(&playbook.target, &str_params);
+                playbook.steps = playbook
+                    .steps
+                    .iter()
+                    .map(|step| substitute_playbook_params(step, &str_params))
+                    .collect();
+            }
+            return Ok(json!({
+                "ok": true,
+                "playbook": playbook,
+            }));
+        }
+        if method == "wait_settled" {
+            let target: TargetId = serde_json::from_value(
+                args.get("target").cloned().ok_or("missing target")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let min_quiet_ms = args
+                .get("min_quiet_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(28);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(450);
+            let resp = self
+                .engine
+                .dispatch(DaemonRequest::WaitSettled {
+                    target,
+                    min_quiet_ms,
+                    timeout_ms,
+                })
+                .await;
+            return match resp {
+                DaemonResponse::Action(receipt) => {
+                    let mut out = receipt.data.unwrap_or_else(|| json!({}));
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(receipt.ok));
+                        obj.insert("verified".into(), Value::Bool(receipt.verified));
+                    }
+                    Ok(out)
+                }
+                other => serde_json::to_value(other).map_err(|e| e.to_string()),
+            };
+        }
+        let req = match method {
+            "service_info" => DaemonRequest::ServiceInfo,
+            "list_targets" => DaemonRequest::ListTargets {
+                running_only: args
+                    .get("running_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            },
+            "launch_app" => DaemonRequest::LaunchApp {
+                app_id: args
+                    .get("app_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing app_id")?
+                    .to_string(),
+                isolated: args
+                    .get("isolated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            },
+            "observe" => {
+                let target: TargetId = serde_json::from_value(
+                    args.get("target").cloned().ok_or("missing target")?,
+                )
+                .map_err(|e| e.to_string())?;
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(ObservationMode::Full);
+                let view = args
+                    .get("view")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(ObservationView::Compact);
+                let filter = args
+                    .get("filter")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let rect = args
+                    .get("rect")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let disable_diff = args
+                    .get("disable_diff")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                DaemonRequest::Observe {
+                    target,
+                    mode,
+                    view,
+                    filter,
+                    rect,
+                    disable_diff,
+                    offset: args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize,
+                    fast_jpeg: args
+                        .get("fast_jpeg")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    include_ocr: args.get("include_ocr").and_then(|v| v.as_bool()),
+                    som: args.get("som").and_then(|v| v.as_bool()).unwrap_or(false),
+                }
+            }
+            "click" | "type_text" | "set_value" | "paste" | "press_key" | "scroll"
+            | "select" | "drag" | "browser_tab" | "browser_eval" | "workspace" => {
+                let mut map = match args {
+                    Value::Object(m) => m,
+                    _ => return Err("args must be an object".into()),
+                };
+                if method == "browser_tab" {
+                    let tab_action: BrowserTabAction =
+                        serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
+                    DaemonRequest::ExecuteAction {
+                        request: ActionRequest::BrowserTab { tab_action },
+                    }
+                } else if method == "workspace" {
+                    let workspace_action: WorkspaceAction =
+                        serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
+                    DaemonRequest::ExecuteAction {
+                        request: ActionRequest::Workspace { workspace_action },
+                    }
+                } else {
+                    map.insert("action".into(), Value::String(method.into()));
+                    if !map.contains_key("locator")
+                        && let Some(loc) = build_locator_from_flat(&map)
+                    {
+                        map.insert("locator".into(), loc);
+                    }
+                    let action_req: ActionRequest =
+                        serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
+                    DaemonRequest::ExecuteAction {
+                        request: action_req,
+                    }
+                }
+            }
+            other => return Err(format!("unknown SDK method: {other}")),
+        };
+
+        let resp = self.engine.dispatch(req).await;
+        serde_json::to_value(resp).map_err(|e| e.to_string())
+    }
+}
+
+fn build_locator_from_flat(map: &serde_json::Map<String, Value>) -> Option<Value> {
+    if let (Some(ref_id), Some(snap)) = (map.get("ref"), map.get("snapshot_id")) {
+        return Some(json!({ "op": "ref", "ref_id": ref_id, "snapshot_id": snap }));
+    }
+    if let (Some(x), Some(y), Some(shot)) =
+        (map.get("x"), map.get("y"), map.get("screenshot_id"))
+    {
+        return Some(json!({ "op": "coords", "x": x, "y": y, "screenshot_id": shot }));
+    }
+    if map.contains_key("selector")
+        || map.contains_key("role")
+        || map.contains_key("name")
+        || map.contains_key("label")
+        || map.contains_key("placeholder")
+    {
+        return Some(json!({
+            "op": "semantic",
+            "role": map.get("role").cloned().unwrap_or(Value::Null),
+            "name": map.get("name").cloned().unwrap_or(Value::Null),
+            "label": map.get("label").cloned().unwrap_or(Value::Null),
+            "placeholder": map.get("placeholder").cloned().unwrap_or(Value::Null),
+            "css": map.get("selector").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    None
+}
+
+/// Computes a normalized `[0.0, 1.0]` highlight rectangle relative to `window_bounds` for HUD preview.
+pub fn compute_highlight_norm(window_bounds: Rect, action_rect: Rect) -> Option<Rect> {
+    if window_bounds.width <= 0.0 || window_bounds.height <= 0.0 {
+        return None;
+    }
+    let x0 = ((action_rect.x - window_bounds.x) / window_bounds.width).clamp(0.0, 1.0);
+    let y0 = ((action_rect.y - window_bounds.y) / window_bounds.height).clamp(0.0, 1.0);
+    let x1 = (((action_rect.x + action_rect.width) - window_bounds.x) / window_bounds.width)
+        .clamp(0.0, 1.0);
+    let y1 = (((action_rect.y + action_rect.height) - window_bounds.y) / window_bounds.height)
+        .clamp(0.0, 1.0);
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).clamp(0.0, 1.0 - x0),
+        height: (y1 - y0).clamp(0.0, 1.0 - y0),
+    })
+}
+
+fn action_target(req: &ActionRequest) -> Option<&TargetId> {
+    match req {
+        ActionRequest::Click { target, .. }
+        | ActionRequest::TypeText { target, .. }
+        | ActionRequest::SetValue { target, .. }
+        | ActionRequest::Paste { target, .. }
+        | ActionRequest::PressKey { target, .. }
+        | ActionRequest::Scroll { target, .. }
+        | ActionRequest::Select { target, .. }
+        | ActionRequest::Drag { target, .. }
+        | ActionRequest::BrowserEval { target, .. } => Some(target),
+        ActionRequest::BrowserTab { .. } | ActionRequest::Workspace { .. } => None,
+    }
+}
+
+fn action_summary(req: &ActionRequest) -> String {
+    match req {
+        ActionRequest::Click { .. } => "点击目标控件".into(),
+        ActionRequest::TypeText { .. } => "后台输入文本".into(),
+        ActionRequest::SetValue { .. } => "直接写入控件值".into(),
+        ActionRequest::Paste { .. } => "剪贴板保护粘贴".into(),
+        ActionRequest::PressKey { keys, .. } => format!("按键 {keys}"),
+        ActionRequest::Scroll { .. } => "滚动视图".into(),
+        ActionRequest::Select { value, .. } => format!("选择「{value}」"),
+        ActionRequest::Drag { .. } => "后台拖拽".into(),
+        ActionRequest::BrowserEval { .. } => "隔离世界脚本读取".into(),
+        ActionRequest::BrowserTab { .. } => "浏览器标签操作".into(),
+        ActionRequest::Workspace { .. } => "隔离工作台操作".into(),
+    }
+}

@@ -1,0 +1,253 @@
+use anycu_core::{
+    ActionReceipt, ActionRequest, AppInfo, GridSignature, ObservationMode, PermissionKind, Rect,
+    SystemPermissionsReport, UiTree, WindowInfo,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub mod wake;
+pub mod windows_logic;
+pub mod workspace;
+
+pub use wake::WakeAssertionGuard;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("permission required: {0:?}")]
+    PermissionRequired(PermissionKind),
+    #[error("screen is locked")]
+    ScreenLocked,
+    #[error("secure event input active (pid {0})")]
+    SecureInputActive(i32),
+    #[error("target window is minimized")]
+    WindowMinimized,
+    #[error("target not found: {0}")]
+    NotFound(String),
+    #[error("background delivery unsupported for this target: {0}")]
+    BackgroundDeliveryUnsupported(String),
+    #[error("platform error: {0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DesktopObserveOptions {
+    pub fast_jpeg: bool,
+    pub include_ocr: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopObserveData {
+    pub tree: Option<UiTree>,
+    pub png_bytes: Option<Vec<u8>>,
+    pub image_mime: Option<String>,
+    pub rgba_bytes: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub screen_locked: bool,
+    pub window_minimized: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopPreviewFrame {
+    pub rgba_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub id: String,
+    pub backend: String,
+    pub display: String,
+    pub pid: Option<u32>,
+}
+
+#[async_trait]
+pub trait DesktopBackend: Send + Sync {
+    async fn list_apps(&self, running_only: bool) -> Result<Vec<AppInfo>, PlatformError>;
+    async fn list_windows(&self, app_id: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError>;
+    async fn launch_app_background(&self, app_id: &str) -> Result<(), PlatformError>;
+    async fn observe_window(
+        &self,
+        pid: u32,
+        window_id: u64,
+        mode: ObservationMode,
+        crop: Option<Rect>,
+        include_raw_rgba: bool,
+    ) -> Result<DesktopObserveData, PlatformError>;
+    async fn observe_window_with_options(
+        &self,
+        pid: u32,
+        window_id: u64,
+        mode: ObservationMode,
+        crop: Option<Rect>,
+        include_raw_rgba: bool,
+        _options: DesktopObserveOptions,
+    ) -> Result<DesktopObserveData, PlatformError> {
+        self.observe_window(pid, window_id, mode, crop, include_raw_rgba)
+            .await
+    }
+    async fn capture_window_preview(
+        &self,
+        pid: u32,
+        window_id: u64,
+        _max_width: u32,
+    ) -> Result<DesktopPreviewFrame, PlatformError> {
+        let data = self
+            .observe_window(pid, window_id, ObservationMode::Image, None, true)
+            .await?;
+        let rgba_bytes = data.rgba_bytes.ok_or_else(|| {
+            PlatformError::Internal("preview backend did not return RGBA bytes".into())
+        })?;
+        Ok(DesktopPreviewFrame {
+            rgba_bytes,
+            width: data.width,
+            height: data.height,
+        })
+    }
+    async fn execute_action(
+        &self,
+        req: &ActionRequest,
+        resolved_backend_key: Option<&str>,
+        resolved_rect: Option<Rect>,
+    ) -> ActionReceipt;
+    fn check_permissions(&self) -> SystemPermissionsReport;
+    async fn probe_permission_live(&self, kind: PermissionKind) -> (bool, String) {
+        let report = self.check_permissions();
+        if let Some(item) = report.items.into_iter().find(|i| i.kind == kind) {
+            (item.granted, item.detail)
+        } else {
+            (false, "未检测到该权限项".into())
+        }
+    }
+    fn open_permission_settings(&self, kind: PermissionKind) -> Result<(), PlatformError>;
+    fn request_system_permission(&self, kind: PermissionKind) -> bool;
+    fn is_system_settings_active(&self) -> bool;
+    fn is_screen_locked(&self) -> bool {
+        false
+    }
+    fn window_bounds(&self, _window_id: u64) -> Option<Rect> {
+        None
+    }
+    async fn sample_window_luma_signature(&self, _window_id: u64) -> Option<GridSignature> {
+        None
+    }
+    async fn sample_window_patch_8x8(
+        &self,
+        _window_id: u64,
+        _center_norm: (f64, f64),
+    ) -> Option<u64> {
+        None
+    }
+}
+
+#[async_trait]
+pub trait IsolatedWorkspaceProvider: Send + Sync {
+    async fn list_workspaces(&self) -> Vec<WorkspaceInfo>;
+    async fn create_workspace(&self, name: Option<&str>) -> Result<WorkspaceInfo, PlatformError>;
+    async fn launch_in_workspace(
+        &self,
+        workspace_id: &str,
+        command: &str,
+        args: &[String],
+    ) -> Result<(), PlatformError>;
+    async fn stop_workspace(&self, workspace_id: &str) -> Result<(), PlatformError>;
+
+    async fn list_workspace_windows(
+        &self,
+        _workspace_id: &str,
+    ) -> Result<Vec<WindowInfo>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    async fn observe_workspace_window(
+        &self,
+        _workspace_id: &str,
+        _window_id: u64,
+        _mode: ObservationMode,
+        _crop: Option<Rect>,
+    ) -> Result<DesktopObserveData, PlatformError> {
+        Err(PlatformError::BackgroundDeliveryUnsupported(
+            "workspace window observation unsupported on this backend".into(),
+        ))
+    }
+
+    async fn execute_workspace_action(
+        &self,
+        _workspace_id: &str,
+        _req: &ActionRequest,
+        _resolved_backend_key: Option<&str>,
+        _resolved_rect: Option<Rect>,
+    ) -> ActionReceipt {
+        ActionReceipt::failure(
+            anycu_core::ChannelKind::Isolated,
+            0,
+            anycu_core::ActionErrorCode::BackgroundDeliveryUnsupported,
+            "workspace window action unsupported on this backend",
+        )
+    }
+}
+
+pub fn create_desktop_backend() -> Box<dyn DesktopBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacOsBackend::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsBackend::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxBackend::new())
+    }
+}
+
+pub fn create_workspace_provider() -> Box<dyn IsolatedWorkspaceProvider> {
+    Box::new(workspace::DefaultWorkspaceProvider::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_backend_reports_os_permissions() {
+        let backend = create_desktop_backend();
+        let report = backend.check_permissions();
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|p| p.kind == PermissionKind::Accessibility)
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|p| p.kind == PermissionKind::ScreenRecording)
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_provider_lifecycle_works() {
+        let provider = create_workspace_provider();
+        assert!(provider.list_workspaces().await.is_empty());
+        if let Ok(ws) = provider.create_workspace(Some("test-ws")).await {
+            assert_eq!(ws.id, "test-ws");
+            assert_eq!(provider.list_workspaces().await.len(), 1);
+            provider.stop_workspace("test-ws").await.unwrap();
+            assert!(provider.list_workspaces().await.is_empty());
+        }
+    }
+}

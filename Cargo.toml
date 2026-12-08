@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/anycu-core",
+    "crates/anycu-browser",
+    "crates/anycu-platform",
+    "crates/anycu-script",
+    "crates/anycu-daemon",
+    "crates/anycu-mcp",
+    "crates/anycu-ui",
+    "crates/anycu-macos-lock-helper",
+    "apps/anycu",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["anyCu Contributors"]
+repository = "https://github.com/caixy-plus/any-cu"
+homepage = "https://github.com/caixy-plus/any-cu"
+
+[workspace.dependencies]
+anycu-core = { path = "crates/anycu-core" }
+anycu-browser = { path = "crates/anycu-browser" }
+anycu-platform = { path = "crates/anycu-platform" }
+anycu-script = { path = "crates/anycu-script" }
+anycu-daemon = { path = "crates/anycu-daemon" }
+anycu-mcp = { path = "crates/anycu-mcp" }
+anycu-ui = { path = "crates/anycu-ui" }
+anycu-macos-lock-helper = { path = "crates/anycu-macos-lock-helper" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+async-trait = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Keep proc-macro dylib metadata intact on macOS aarch64 (required by rquickjs_macro)
+strip = "none"
+opt-level = 3

@@ -1,0 +1,574 @@
+//! Windows.Graphics.Capture (`WGC`) + D3D11 3-second sliding-lease hot frame pool.
+//! Eliminates black screens on Chrome / Electron / Qt / WeChat 4.x (`PrintWindow` fallback on
+//! offscreen `CreateDesktopW` or legacy hosts) while honoring `ZERO_IDLE_OVERHEAD` (0 FPS & 0
+//! streams after 3s inactivity).
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anycu_core::Rect;
+use image::{
+    ImageBuffer, ImageEncoder, Rgba,
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType, PngEncoder},
+    },
+    imageops,
+};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+use windows::core::Interface;
+
+use crate::PlatformError;
+use crate::windows::win32::hwnd_from_u64;
+
+#[derive(Clone)]
+struct D3dContext {
+    device: ID3D11Device,
+    immediate: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+}
+
+// SAFETY: Access to `ID3D11DeviceContext` and WinRT `IDirect3DDevice` is serialized behind Mutexes
+// inside `WgcBurstStreamPool`, and D3D11/WinRT objects are created under MTA (`RO_INIT_MULTITHREADED`).
+unsafe impl Send for D3dContext {}
+unsafe impl Sync for D3dContext {}
+
+fn ensure_winrt_init() {
+    // Best-effort: ignore RPC_E_CHANGED_MODE when the thread already initialized COM as STA.
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+}
+
+fn create_d3d_context() -> Result<D3dContext, PlatformError> {
+    ensure_winrt_init();
+    let mut device: Option<ID3D11Device> = None;
+    let mut immediate: Option<ID3D11DeviceContext> = None;
+
+    let mut res = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut immediate),
+        )
+    };
+    if res.is_err() {
+        res = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut immediate),
+            )
+        };
+    }
+    res.map_err(|e| PlatformError::Internal(format!("D3D11CreateDevice failed: {e}")))?;
+
+    let device = device.ok_or_else(|| PlatformError::Internal("missing ID3D11Device".into()))?;
+    let immediate =
+        immediate.ok_or_else(|| PlatformError::Internal("missing ID3D11DeviceContext".into()))?;
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|e| PlatformError::Internal(format!("cast IDXGIDevice failed: {e}")))?;
+    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.map_err(|e| {
+        PlatformError::Internal(format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))
+    })?;
+    let winrt_device: IDirect3DDevice = inspectable
+        .cast()
+        .map_err(|e| PlatformError::Internal(format!("cast IDirect3DDevice failed: {e}")))?;
+
+    Ok(D3dContext {
+        device,
+        immediate,
+        winrt_device,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct WgcFrame {
+    pub rgba: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at: Instant,
+}
+
+struct ActiveWgcSlot {
+    last_access: Instant,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    expected_size: (i32, i32),
+    latest: Option<WgcFrame>,
+}
+
+// SAFETY: Owned by `WgcBurstStreamPool::slots: Mutex<...>` using free-threaded WinRT capture pool.
+unsafe impl Send for ActiveWgcSlot {}
+unsafe impl Sync for ActiveWgcSlot {}
+
+impl ActiveWgcSlot {
+    fn close(self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+pub struct WgcBurstStreamPool {
+    lease_ttl: Duration,
+    ctx: Mutex<Option<D3dContext>>,
+    d3d_io_lock: Mutex<()>,
+    slots: Mutex<HashMap<u64, ActiveWgcSlot>>,
+    reaper_running: Arc<AtomicBool>,
+}
+
+impl WgcBurstStreamPool {
+    pub fn new(lease_ttl: Duration) -> Self {
+        Self {
+            lease_ttl,
+            ctx: Mutex::new(None),
+            d3d_io_lock: Mutex::new(()),
+            slots: Mutex::new(HashMap::new()),
+            reaper_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn ensure_context(&self) -> Result<D3dContext, PlatformError> {
+        let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref c) = *guard {
+            return Ok(c.clone());
+        }
+        let fresh = create_d3d_context()?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    pub fn expire_stale_entries(&self) -> usize {
+        let mut evicted = Vec::new();
+        let remaining = {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let ttl = self.lease_ttl;
+            let stale: Vec<u64> = guard
+                .iter()
+                .filter_map(|(&wid, slot)| {
+                    if slot.last_access.elapsed() >= ttl {
+                        Some(wid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for wid in stale {
+                if let Some(slot) = guard.remove(&wid) {
+                    evicted.push(slot);
+                }
+            }
+            guard.len()
+        };
+        for slot in evicted {
+            slot.close();
+        }
+        remaining
+    }
+
+    fn spawn_reaper_if_needed(self: &Arc<Self>) {
+        if self
+            .reaper_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        let tick = (self.lease_ttl / 3).clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let _ = std::thread::Builder::new()
+            .name("anycu-wgc-reaper".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(tick);
+                    let remaining = pool.expire_stale_entries();
+                    if remaining == 0 {
+                        pool.reaper_running.store(false, Ordering::Release);
+                        if pool.active_stream_count() == 0 {
+                            break;
+                        }
+                        if pool
+                            .reaper_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+    }
+
+    pub fn capture_window_rgba(
+        self: &Arc<Self>,
+        hwnd_u64: u64,
+        max_width: Option<u32>,
+    ) -> Result<(Arc<Vec<u8>>, u32, u32), PlatformError> {
+        let hwnd = hwnd_from_u64(hwnd_u64)?;
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return Err(PlatformError::WindowMinimized);
+        }
+        let d3d = self.ensure_context()?;
+        let mut rc = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rc) }
+            .map_err(|e| PlatformError::Internal(format!("GetWindowRect failed: {e}")))?;
+        let win_w = (rc.right - rc.left).max(2);
+        let win_h = (rc.bottom - rc.top).max(2);
+
+        let need_start = {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.get_mut(&hwnd_u64) {
+                slot.last_access = Instant::now();
+                if slot.expected_size != (win_w, win_h) {
+                    let _ = slot.pool.Recreate(
+                        &d3d.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        1,
+                        SizeInt32 {
+                            Width: win_w,
+                            Height: win_h,
+                        },
+                    );
+                    slot.expected_size = (win_w, win_h);
+                }
+                false
+            } else {
+                true
+            }
+        };
+
+        if need_start {
+            let slot = create_wgc_slot(&d3d, hwnd, win_w, win_h)?;
+            {
+                let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(hwnd_u64, slot);
+            }
+            self.spawn_reaper_if_needed();
+        }
+
+        // Pull newest pending GPU frame (poll up to 80ms cleanly on first cold frame).
+        let frame_res = {
+            let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = guard
+                .get(&hwnd_u64)
+                .ok_or_else(|| PlatformError::NotFound("WGC slot closed".into()))?;
+            let mut polled = slot.pool.TryGetNextFrame().ok();
+            if polled.is_none() && slot.latest.is_none() {
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    if let Ok(fr) = slot.pool.TryGetNextFrame() {
+                        polled = Some(fr);
+                        break;
+                    }
+                }
+            }
+            (polled, slot.latest.clone())
+        };
+
+        let raw_frame = match frame_res {
+            (Some(winrt_frame), _) => {
+                let surface = winrt_frame.Surface().map_err(|e| {
+                    PlatformError::Internal(format!("WGC frame.Surface failed: {e}"))
+                })?;
+                let (rgba, w, h) = {
+                    let _io_guard = self.d3d_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    readback_surface_rgba(&d3d, &surface)?
+                };
+                let cached = WgcFrame {
+                    rgba: Arc::new(rgba),
+                    width: w,
+                    height: h,
+                    captured_at: Instant::now(),
+                };
+                if let Some(slot) = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&hwnd_u64)
+                {
+                    slot.latest = Some(cached.clone());
+                }
+                cached
+            }
+            (None, Some(cached)) => cached,
+            (None, None) => {
+                return Err(PlatformError::Internal(
+                    "WGC frame not ready within 80ms".into(),
+                ));
+            }
+        };
+
+        if let Some(max_w) = max_width
+            && raw_frame.width > max_w
+        {
+            let ratio = f64::from(max_w) / f64::from(raw_frame.width);
+            let nw = max_w.max(2);
+            let nh = ((f64::from(raw_frame.height) * ratio).round() as u32).max(2);
+            if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+                raw_frame.width,
+                raw_frame.height,
+                (*raw_frame.rgba).clone(),
+            ) {
+                let scaled = imageops::resize(&img, nw, nh, imageops::FilterType::Triangle);
+                return Ok((Arc::new(scaled.into_raw()), nw, nh));
+            }
+        }
+
+        Ok((raw_frame.rgba, raw_frame.width, raw_frame.height))
+    }
+}
+
+fn create_wgc_slot(
+    d3d: &D3dContext,
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+) -> Result<ActiveWgcSlot, PlatformError> {
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(|e| {
+            PlatformError::Internal(format!("IGraphicsCaptureItemInterop factory failed: {e}"))
+        })?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(hwnd) }
+        .map_err(|e| PlatformError::Internal(format!("WGC CreateForWindow failed: {e}")))?;
+
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &d3d.winrt_device,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        1,
+        SizeInt32 {
+            Width: width.max(2),
+            Height: height.max(2),
+        },
+    )
+    .map_err(|e| PlatformError::Internal(format!("WGC CreateFreeThreaded failed: {e}")))?;
+
+    let session = pool
+        .CreateCaptureSession(&item)
+        .map_err(|e| PlatformError::Internal(format!("WGC CreateCaptureSession failed: {e}")))?;
+
+    // Best-effort zero-interference hints (Win10 2004 / Win11+): hide cursor and yellow capture border.
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+
+    session
+        .StartCapture()
+        .map_err(|e| PlatformError::Internal(format!("WGC StartCapture failed: {e}")))?;
+
+    Ok(ActiveWgcSlot {
+        last_access: Instant::now(),
+        pool,
+        session,
+        expected_size: (width, height),
+        latest: None,
+    })
+}
+
+fn readback_surface_rgba<P: Interface>(
+    d3d: &D3dContext,
+    surface: &P,
+) -> Result<(Vec<u8>, u32, u32), PlatformError> {
+    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
+        PlatformError::Internal(format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))
+    })?;
+    let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
+        .map_err(|e| PlatformError::Internal(format!("GetInterface<ID3D11Texture2D> failed: {e}")))?;
+
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { src_tex.GetDesc(&mut desc) };
+    let w = desc.Width.max(1);
+    let h = desc.Height.max(1);
+
+    let mut staging_desc = desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    staging_desc.MiscFlags = 0;
+    staging_desc.SampleDesc.Count = 1;
+
+    let mut staging_opt: Option<ID3D11Texture2D> = None;
+    unsafe {
+        d3d.device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+    }
+    .map_err(|e| PlatformError::Internal(format!("CreateTexture2D staging failed: {e}")))?;
+    let staging = staging_opt
+        .ok_or_else(|| PlatformError::Internal("CreateTexture2D returned None".into()))?;
+
+    let dst_res: ID3D11Resource = staging
+        .cast()
+        .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    let src_res: ID3D11Resource = src_tex
+        .cast()
+        .map_err(|e| PlatformError::Internal(e.to_string()))?;
+    unsafe { d3d.immediate.CopyResource(&dst_res, &src_res) };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { d3d.immediate.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+        .map_err(|e| PlatformError::Internal(format!("D3D11 Map staging texture failed: {e}")))?;
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let pitch = mapped.RowPitch as usize;
+    let src_ptr = mapped.pData as *const u8;
+    if !src_ptr.is_null() && pitch >= (w as usize) * 4 {
+        for y in 0..(h as usize) {
+            let row_src = unsafe { std::slice::from_raw_parts(src_ptr.add(y * pitch), (w as usize) * 4) };
+            let row_dst = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            for (dst_px, src_px) in row_dst.chunks_exact_mut(4).zip(row_src.chunks_exact(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = if src_px[3] == 0 { 255 } else { src_px[3] };
+            }
+        }
+    }
+    unsafe { d3d.immediate.Unmap(&dst_res, 0) };
+
+    Ok((rgba, w, h))
+}
+
+static GLOBAL_WGC_POOL: OnceLock<Arc<WgcBurstStreamPool>> = OnceLock::new();
+
+pub fn global_wgc_pool() -> &'static Arc<WgcBurstStreamPool> {
+    GLOBAL_WGC_POOL.get_or_init(|| Arc::new(WgcBurstStreamPool::new(Duration::from_secs(3))))
+}
+
+/// Captures a window via WGC 3s sliding burst pool when `allow_wgc` is true, falling back
+/// transparently to `PrintWindow(PW_RENDERFULLCONTENT)` on offscreen `HDESK` or legacy environments.
+pub fn capture_burst_or_fallback_rgba(
+    hwnd_u64: u64,
+    max_width: Option<u32>,
+    allow_wgc: bool,
+) -> Result<(Arc<Vec<u8>>, u32, u32), PlatformError> {
+    if allow_wgc
+        && let Ok(res) = global_wgc_pool().capture_window_rgba(hwnd_u64, max_width)
+    {
+        return Ok(res);
+    }
+    let (rgba, w, h) = crate::windows::win32::capture_window_print_window_rgba(hwnd_u64)?;
+    if let Some(max_w) = max_width
+        && w > max_w
+    {
+        let ratio = f64::from(max_w) / f64::from(w);
+        let nw = max_w.max(2);
+        let nh = ((f64::from(h) * ratio).round() as u32).max(2);
+        if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba.clone()) {
+            let scaled = imageops::resize(&img, nw, nh, imageops::FilterType::Triangle);
+            return Ok((Arc::new(scaled.into_raw()), nw, nh));
+        }
+    }
+    Ok((Arc::new(rgba), w, h))
+}
+
+pub struct EncodedCapture {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub raw_rgba: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn encode_rgba_with_options(
+    rgba_arc: Arc<Vec<u8>>,
+    full_w: u32,
+    full_h: u32,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+    fast_jpeg: bool,
+) -> Result<EncodedCapture, PlatformError> {
+    let (final_w, final_h, cropped_opt) = if let Some(c) = crop {
+        let sx = (c.x.round() as i64).clamp(0, full_w as i64) as u32;
+        let sy = (c.y.round() as i64).clamp(0, full_h as i64) as u32;
+        let sw = (c.width.round() as u32).clamp(1, full_w.saturating_sub(sx).max(1));
+        let sh = (c.height.round() as u32).clamp(1, full_h.saturating_sub(sy).max(1));
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(full_w, full_h, (*rgba_arc).clone()).ok_or_else(|| {
+                PlatformError::Internal("invalid RGBA frame dimensions".into())
+            })?;
+        let cropped = imageops::crop_imm(&img, sx, sy, sw, sh)
+            .to_image()
+            .into_raw();
+        (sw, sh, Some(cropped))
+    } else {
+        (full_w, full_h, None)
+    };
+
+    let rgba_slice: &[u8] = cropped_opt.as_deref().unwrap_or(rgba_arc.as_slice());
+
+    let (bytes, mime) = if fast_jpeg {
+        let mut rgb = Vec::with_capacity((final_w as usize) * (final_h as usize) * 3);
+        for px in rgba_slice.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut jpeg_bytes = Vec::new();
+        let encoder = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), 80);
+        encoder
+            .write_image(&rgb, final_w, final_h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| PlatformError::Internal(format!("JPEG encode failed: {e}")))?;
+        (jpeg_bytes, "image/jpeg")
+    } else {
+        let mut png_bytes = Vec::new();
+        let encoder = PngEncoder::new_with_quality(
+            Cursor::new(&mut png_bytes),
+            CompressionType::Fast,
+            FilterType::Sub,
+        );
+        encoder
+            .write_image(rgba_slice, final_w, final_h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| PlatformError::Internal(format!("PNG encode failed: {e}")))?;
+        (png_bytes, "image/png")
+    };
+
+    let raw_out = if include_raw_rgba {
+        Some(match cropped_opt {
+            Some(buf) => buf,
+            None => Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone()),
+        })
+    } else {
+        None
+    };
+
+    Ok(EncodedCapture {
+        bytes,
+        mime,
+        raw_rgba: raw_out,
+        width: final_w,
+        height: final_h,
+    })
+}

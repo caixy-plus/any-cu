@@ -1,0 +1,24 @@
+[package]
+name = "anycu-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anycu-core.workspace = true
+anycu-browser.workspace = true
+anycu-platform.workspace = true
+anycu-script.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+async-trait.workspace = true
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+interprocess = { version = "2.4", features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

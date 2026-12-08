@@ -1,0 +1,25 @@
+[package]
+name = "anycu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anycu"
+path = "src/main.rs"
+
+[dependencies]
+anycu-core.workspace = true
+anycu-browser.workspace = true
+anycu-platform.workspace = true
+anycu-daemon.workspace = true
+anycu-mcp.workspace = true
+anycu-ui.workspace = true
+tokio.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anycu-macos-lock-helper.workspace = true

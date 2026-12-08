@@ -1,0 +1,1079 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anycu_core::{ScriptMeta, ScriptReceipt};
+use async_trait::async_trait;
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Value,
+    prelude::{Async, Func, Rest},
+};
+use serde_json::json;
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+
+const MAX_CONSOLE_BYTES: usize = 1024 * 1024;
+const MAX_RECEIPTS: usize = 128;
+const MAX_IMAGES: usize = 16;
+
+#[derive(Debug, Error)]
+pub enum ScriptError {
+    #[error("JS runtime error: {0}")]
+    Runtime(String),
+    #[error("script timed out after {0} ms (kernel reset)")]
+    Timeout(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptScope {
+    Persistent,
+    Cell,
+}
+
+impl ScriptScope {
+    pub fn from_opt(raw: Option<&str>) -> Self {
+        match raw {
+            Some("cell") => Self::Cell,
+            _ => Self::Persistent,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Persistent => "persistent",
+            Self::Cell => "cell",
+        }
+    }
+}
+
+#[async_trait]
+pub trait ScriptHost: Send + Sync {
+    async fn call(
+        &self,
+        method: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String>;
+}
+
+#[derive(Default)]
+struct ExecutionCapture {
+    console: String,
+    receipts: Vec<ScriptReceipt>,
+    omitted_steps: usize,
+    images_png_base64: Vec<String>,
+}
+
+impl ExecutionCapture {
+    fn clear(&mut self) {
+        self.console.clear();
+        self.receipts.clear();
+        self.omitted_steps = 0;
+        self.images_png_base64.clear();
+    }
+
+    fn push_log(&mut self, level: &str, msg: &str) {
+        if self.console.len() >= MAX_CONSOLE_BYTES {
+            return;
+        }
+        let line = if level == "log" {
+            format!("{msg}\n")
+        } else {
+            format!("[{level}] {msg}\n")
+        };
+        let remaining = MAX_CONSOLE_BYTES - self.console.len();
+        if line.len() <= remaining {
+            self.console.push_str(&line);
+        } else {
+            let clipped: String = line.chars().take(remaining).collect();
+            self.console.push_str(&clipped);
+        }
+    }
+
+    fn push_receipt(&mut self, receipt: ScriptReceipt) {
+        if self.receipts.len() < MAX_RECEIPTS {
+            self.receipts.push(receipt);
+        } else {
+            self.omitted_steps += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptRunOutput {
+    pub ok: bool,
+    pub console: String,
+    pub value: serde_json::Value,
+    pub images_png_base64: Vec<String>,
+    pub meta: ScriptMeta,
+    pub error: Option<String>,
+}
+
+const SDK_BOOTSTRAP_JS: &str = r#"
+if (!globalThis.__anycu_sdk_installed) {
+  globalThis.__anycu_sdk_installed = true;
+  const invoke = async (method, args) => {
+    const raw = await globalThis.__anycu_invoke(method, JSON.stringify(args ?? {}));
+    return JSON.parse(raw);
+  };
+  const matchStr = (hay, needle) => {
+    if (!needle) return true;
+    if (hay == null) return false;
+    return String(hay).toLowerCase().includes(String(needle).toLowerCase());
+  };
+  const walkTree = (roots, query, out) => {
+    for (const node of roots ?? []) {
+      if (!node) continue;
+      const q = query ?? {};
+      const roleOk = matchStr(node.role, q.role);
+      const nameOk = matchStr(node.name, q.name ?? q.label);
+      const valOk = matchStr(node.value, q.value);
+      const idOk = matchStr(node.identifier, q.identifier);
+      const phOk = matchStr(node.placeholder, q.placeholder);
+      const containsOk = !q.contains || [
+        node.role,
+        node.name,
+        node.value,
+        node.description,
+        node.identifier,
+        node.placeholder,
+      ].some((f) => matchStr(f, q.contains));
+      if (roleOk && nameOk && valOk && idOk && phOk && containsOk) {
+        out.push({
+          ref_id: node.ref_id,
+          role: node.role,
+          name: node.name ?? null,
+          value: node.value ?? null,
+          bounds: node.bounds ?? null,
+          enabled: Boolean(node.enabled),
+          actions: Array.isArray(node.actions) ? node.actions : [],
+        });
+        if (q.limit && out.length >= q.limit) return;
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        walkTree(node.children, q, out);
+        if (q.limit && out.length >= q.limit) return;
+      }
+    }
+  };
+  globalThis.anycu = {
+    listTargets: (opts) => invoke("list_targets", opts ?? {}),
+    launchApp: (app_id, opts) => invoke("launch_app", { app_id, ...(opts ?? {}) }),
+    observe: (target, opts) => invoke("observe", { target, ...(opts ?? {}) }),
+    click: (args) => invoke("click", args),
+    typeText: (args) => invoke("type_text", args),
+    setValue: (args) => invoke("set_value", args),
+    paste: (args) => invoke("paste", args),
+    pressKey: (args) => invoke("press_key", args),
+    scroll: (args) => invoke("scroll", args),
+    select: (args) => invoke("select", args),
+    drag: (args) => invoke("drag", args),
+    browserTab: (args) => invoke("browser_tab", args),
+    browserEval: (args) => invoke("browser_eval", args),
+    workspace: (args) => invoke("workspace", args),
+    serviceInfo: () => invoke("service_info", {}),
+    isScreenLocked: () => invoke("is_screen_locked", {}),
+    sleep: (ms) => globalThis.__anycu_sleep(Math.max(0, Math.floor(Number(ms) || 0))),
+    findNodes: (obs, query = {}) => {
+      const out = [];
+      const roots = obs?.tree?.roots ?? obs?.roots ?? [];
+      walkTree(roots, query, out);
+      return out;
+    },
+    waitFor: async (target, query = {}, opts = {}) => {
+      const timeoutMs = Number(opts.timeout_ms ?? 10000);
+      const intervalMs = Math.max(50, Number(opts.interval_ms ?? 250));
+      const mode = opts.mode ?? "tree";
+      const started = Date.now();
+      while (true) {
+        const obs = await invoke("observe", { target, mode, disable_diff: true });
+        const matches = globalThis.anycu.findNodes(obs, query);
+        if (matches.length > 0) {
+          return {
+            ok: true,
+            snapshot_id: obs.snapshot_id ?? null,
+            screen_locked: Boolean(obs.screen_locked),
+            node: matches[0],
+            matches,
+            obs,
+          };
+        }
+        if (Date.now() - started >= timeoutMs) {
+          return { ok: false, error: "waitFor timed out", matches: [], obs };
+        }
+        await globalThis.anycu.sleep(intervalMs);
+      }
+    },
+    waitUntilUnlocked: async (opts = {}) => {
+      const timeoutMs = Number(opts.timeout_ms ?? 300000);
+      const intervalMs = Math.max(100, Number(opts.interval_ms ?? 1000));
+      const started = Date.now();
+      while (true) {
+        const status = await invoke("is_screen_locked", {});
+        const waitedMs = Date.now() - started;
+        if (status && status.ok !== false && !status.screen_locked) {
+          return { ok: true, unlocked: true, waited_ms: waitedMs };
+        }
+        if (waitedMs >= timeoutMs) {
+          return { ok: false, unlocked: false, waited_ms: waitedMs };
+        }
+        await globalThis.anycu.sleep(intervalMs);
+      }
+    },
+    showImage: (pngBase64) => globalThis.__anycu_show_image(String(pngBase64 ?? "")),
+    waitSettled: (target, opts = {}) => invoke("wait_settled", { target, ...(opts ?? {}) }),
+    savePlaybook: (name, spec = {}) => invoke("save_playbook", { ...(spec ?? {}), name }),
+    batch: async (target, steps = [], opts = {}) => {
+      const settle = opts?.settle !== false;
+      const minQuietMs = Number(opts?.min_quiet_ms ?? 28);
+      const timeoutMs = Number(opts?.timeout_ms ?? 450);
+      const list = Array.isArray(steps) ? steps : [];
+      const results = [];
+      const started = Date.now();
+      const mapStep = (step) => {
+        if (!step || typeof step !== "object") return null;
+        if ("sleep" in step) return { kind: "sleep", ms: Number(step.sleep ?? 0) };
+        const pairs = [
+          ["click", "click"],
+          ["type_text", "type_text"],
+          ["typeText", "type_text"],
+          ["set_value", "set_value"],
+          ["setValue", "set_value"],
+          ["paste", "paste"],
+          ["press_key", "press_key"],
+          ["pressKey", "press_key"],
+          ["scroll", "scroll"],
+          ["select", "select"],
+          ["drag", "drag"],
+          ["observe", "observe"],
+          ["wait_settled", "wait_settled"],
+          ["waitSettled", "wait_settled"],
+        ];
+        for (const [k, m] of pairs) {
+          if (k in step) {
+            const p = step[k];
+            const payload = p && typeof p === "object" ? { ...p } : {};
+            return { kind: "invoke", method: m, payload };
+          }
+        }
+        const m = step.op ?? step.action;
+        if (m) {
+          const payload = { ...step };
+          delete payload.op;
+          delete payload.action;
+          return { kind: "invoke", method: m, payload };
+        }
+        return null;
+      };
+      const isOk = (r) => r && r.ok !== false && r.resp !== "error";
+      const isRecoverable = (r) => {
+        const c = r?.code ?? r?.error_code;
+        return c === "stale_snapshot" || c === "target_not_found";
+      };
+      for (let i = 0; i < list.length; i++) {
+        const mapped = mapStep(list[i]);
+        if (!mapped) {
+          return {
+            ok: false,
+            failed_step: i,
+            reason: "invalid batch step specification",
+            step: list[i],
+            results,
+            elapsed_ms: Date.now() - started,
+          };
+        }
+        if (mapped.kind === "sleep") {
+          await globalThis.anycu.sleep(mapped.ms);
+          results.push({ step: i, method: "sleep", ok: true, elapsed_ms: mapped.ms });
+          continue;
+        }
+        const payload = { target, ...mapped.payload };
+        let res = await invoke(mapped.method, payload);
+        let latestObs = null;
+        if (!isOk(res) && isRecoverable(res)) {
+          latestObs = await invoke("observe", { target, mode: "full", fast_jpeg: true, disable_diff: true });
+          const retryPayload = { ...payload };
+          if (latestObs?.snapshot_id && "snapshot_id" in retryPayload) {
+            retryPayload.snapshot_id = latestObs.snapshot_id;
+          }
+          res = await invoke(mapped.method, retryPayload);
+        }
+        if (!isOk(res)) {
+          if (!latestObs) {
+            latestObs = await invoke("observe", { target, mode: "full", fast_jpeg: true, som: true, disable_diff: true });
+          }
+          return {
+            ok: false,
+            failed_step: i,
+            reason: res?.message ?? res?.delivery_note ?? res?.error ?? res?.code ?? "step failed",
+            step: list[i],
+            receipt: res,
+            results,
+            latest_observation: latestObs,
+            elapsed_ms: Date.now() - started,
+          };
+        }
+        results.push({ step: i, method: mapped.method, ok: true, result: res });
+        if (settle && i < list.length - 1 && mapped.method !== "wait_settled" && mapped.method !== "observe") {
+          await invoke("wait_settled", { target, min_quiet_ms: minQuietMs, timeout_ms: timeoutMs });
+        }
+      }
+      return { ok: true, steps_completed: list.length, results, elapsed_ms: Date.now() - started };
+    },
+    runPlaybook: async (name, params = {}, opts = {}) => {
+      const loaded = await invoke("load_playbook", { name, params: params ?? {} });
+      if (!loaded || loaded.ok === false || !loaded.playbook) {
+        return { ok: false, playbook: name, error: loaded?.error ?? "failed to load playbook" };
+      }
+      const pb = loaded.playbook;
+      const res = await globalThis.anycu.batch(pb.target, pb.steps, {
+        settle: opts?.settle ?? pb.settle ?? true,
+        ...(opts ?? {}),
+      });
+      if (!res.ok) {
+        return { ...res, playbook: name, broken_step: res.failed_step };
+      }
+      return { ...res, playbook: name };
+    },
+    help: () => [
+      "anycu QuickJS SDK:",
+      "- await anycu.listTargets({ running_only?: true })",
+      "- await anycu.observe(target, { mode?: 'tree'|'image'|'full', view?: 'compact'|'interactive', filter?, rect?, disable_diff?, fast_jpeg?, include_ocr?, som? })",
+      "- await anycu.click({ target, ref, snapshot_id } | { target, x, y, screenshot_id } | { target, selector | role | name })",
+      "- await anycu.typeText({ target, text, ref?, snapshot_id?, clear?, submit? })",
+      "- await anycu.setValue({ target, ref, snapshot_id, value, autosubmit? })",
+      "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files' })",
+      "- await anycu.pressKey({ target, keys })",
+      "- await anycu.scroll({ target, page?, dx?, dy?, ref?, snapshot_id? })",
+      "- await anycu.select({ target, ref, snapshot_id, value })",
+      "- await anycu.drag({ target, from, to, screenshot_id, steps? })",
+      "- await anycu.browserTab({ sub_action: 'open'|'goto'|'wait_for'|'close'|..., ... })",
+      "- await anycu.browserEval({ target, code })",
+      "- await anycu.waitSettled(target, { min_quiet_ms?: 28, timeout_ms?: 450 })",
+      "- await anycu.batch(target, steps, { settle?: true })",
+      "- await anycu.savePlaybook(name, { target, steps, settle?, description? }) / await anycu.runPlaybook(name, params?, opts?)",
+      "- await anycu.sleep(ms)",
+      "- anycu.findNodes(obs, { role?, name?, label?, value?, identifier?, placeholder?, contains?, limit? })",
+      "- await anycu.waitFor(target, query, { timeout_ms?, interval_ms?, mode? })",
+      "- await anycu.isScreenLocked() / await anycu.waitUntilUnlocked({ timeout_ms?, interval_ms? })",
+      "- anycu.showImage(pngBase64)"
+    ].join("\n")
+  };
+}
+"#;
+
+enum KernelCommand {
+    Run {
+        code: String,
+        scope: ScriptScope,
+        timeout_ms: Option<u64>,
+        reply: oneshot::Sender<ScriptRunOutput>,
+    },
+    Reset {
+        reply: oneshot::Sender<Result<(), ScriptError>>,
+    },
+}
+
+/// Thread-safe (`Send + Sync`) handle to an isolated QuickJS persistent execution actor.
+pub struct ScriptKernel {
+    tx: mpsc::UnboundedSender<KernelCommand>,
+}
+
+impl ScriptKernel {
+    pub async fn new(host: Arc<dyn ScriptHost>) -> Result<Self, ScriptError> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<KernelCommand>();
+        let (init_tx, init_rx) = oneshot::channel::<Result<(), ScriptError>>();
+
+        std::thread::Builder::new()
+            .name("anycu-quickjs".into())
+            .spawn(move || {
+                let tokio_rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(ScriptError::Runtime(e.to_string())));
+                        return;
+                    }
+                };
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&tokio_rt, async move {
+                    let mut inner = match InnerKernel::new(host).await {
+                        Ok(k) => {
+                            let _ = init_tx.send(Ok(()));
+                            k
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    while let Some(cmd) = rx.recv().await {
+                        match cmd {
+                            KernelCommand::Run {
+                                code,
+                                scope,
+                                timeout_ms,
+                                reply,
+                            } => {
+                                let out = inner.run(&code, scope, timeout_ms).await;
+                                let _ = reply.send(out);
+                            }
+                            KernelCommand::Reset { reply } => {
+                                let res = inner.reset().await;
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|e| ScriptError::Runtime(e.to_string()))?;
+
+        init_rx
+            .await
+            .map_err(|_| ScriptError::Runtime("QuickJS actor exited during init".into()))??;
+
+        Ok(Self { tx })
+    }
+
+    pub async fn reset(&mut self) -> Result<(), ScriptError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(KernelCommand::Reset { reply: tx })
+            .map_err(|_| ScriptError::Runtime("QuickJS actor stopped".into()))?;
+        rx.await
+            .map_err(|_| ScriptError::Runtime("QuickJS actor dropped reply".into()))?
+    }
+
+    pub async fn run(
+        &mut self,
+        code: &str,
+        scope: ScriptScope,
+        timeout_ms: Option<u64>,
+    ) -> ScriptRunOutput {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(KernelCommand::Run {
+                code: code.to_string(),
+                scope,
+                timeout_ms,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return ScriptRunOutput {
+                ok: false,
+                console: String::new(),
+                value: serde_json::Value::Null,
+                images_png_base64: Vec::new(),
+                meta: ScriptMeta {
+                    receipts: Vec::new(),
+                    omitted_steps: 0,
+                    scope: scope.as_str().to_string(),
+                },
+                error: Some("QuickJS actor stopped".into()),
+            };
+        }
+
+        match rx.await {
+            Ok(out) => out,
+            Err(_) => ScriptRunOutput {
+                ok: false,
+                console: String::new(),
+                value: serde_json::Value::Null,
+                images_png_base64: Vec::new(),
+                meta: ScriptMeta {
+                    receipts: Vec::new(),
+                    omitted_steps: 0,
+                    scope: scope.as_str().to_string(),
+                },
+                error: Some("QuickJS actor dropped reply".into()),
+            },
+        }
+    }
+}
+
+struct InnerKernel {
+    host: Arc<dyn ScriptHost>,
+    rt: AsyncRuntime,
+    ctx: AsyncContext,
+    capture: Arc<Mutex<ExecutionCapture>>,
+}
+
+impl InnerKernel {
+    async fn new(host: Arc<dyn ScriptHost>) -> Result<Self, ScriptError> {
+        let rt = AsyncRuntime::new().map_err(|e| ScriptError::Runtime(e.to_string()))?;
+        rt.set_memory_limit(64 * 1024 * 1024).await;
+        let ctx = AsyncContext::full(&rt)
+            .await
+            .map_err(|e| ScriptError::Runtime(e.to_string()))?;
+        let capture = Arc::new(Mutex::new(ExecutionCapture::default()));
+        let kernel = Self {
+            host,
+            rt,
+            ctx,
+            capture,
+        };
+        kernel.install_bindings().await?;
+        Ok(kernel)
+    }
+
+    async fn reset(&mut self) -> Result<(), ScriptError> {
+        self.rt.set_interrupt_handler(None).await;
+        let rt = AsyncRuntime::new().map_err(|e| ScriptError::Runtime(e.to_string()))?;
+        rt.set_memory_limit(64 * 1024 * 1024).await;
+        let ctx = AsyncContext::full(&rt)
+            .await
+            .map_err(|e| ScriptError::Runtime(e.to_string()))?;
+        self.rt = rt;
+        self.ctx = ctx;
+        self.capture.lock().unwrap().clear();
+        self.install_bindings().await?;
+        Ok(())
+    }
+
+    async fn install_bindings(&self) -> Result<(), ScriptError> {
+        let host = self.host.clone();
+        let capture_log = self.capture.clone();
+        let capture_warn = self.capture.clone();
+        let capture_err = self.capture.clone();
+        let capture_img = self.capture.clone();
+        let capture_invoke = self.capture.clone();
+
+        let inner: rquickjs::Result<()> = self
+            .ctx
+            .async_with(async |ctx| {
+                let globals = ctx.globals();
+
+                let log_fn = Func::from(move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+                    let msg = format_js_args(&args.0);
+                    capture_log.lock().unwrap().push_log("log", &msg);
+                    Ok(())
+                });
+                let warn_fn = Func::from(move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+                    let msg = format_js_args(&args.0);
+                    capture_warn.lock().unwrap().push_log("warn", &msg);
+                    Ok(())
+                });
+                let err_fn = Func::from(move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+                    let msg = format_js_args(&args.0);
+                    capture_err.lock().unwrap().push_log("error", &msg);
+                    Ok(())
+                });
+
+                let console_obj = Object::new(ctx.clone())?;
+                console_obj.set("log", log_fn)?;
+                console_obj.set("warn", warn_fn)?;
+                console_obj.set("error", err_fn)?;
+                globals.set("console", console_obj)?;
+
+                let show_img = Func::from(move |b64: String| -> rquickjs::Result<()> {
+                    let mut cap = capture_img.lock().unwrap();
+                    if cap.images_png_base64.len() < MAX_IMAGES && !b64.is_empty() {
+                        cap.images_png_base64.push(b64);
+                    }
+                    Ok(())
+                });
+                globals.set("__anycu_show_image", show_img)?;
+
+                let invoke = Function::new(
+                    ctx.clone(),
+                    Async(move |method: String, args_json: String| {
+                        let host = host.clone();
+                        let cap = capture_invoke.clone();
+                        async move {
+                            let parsed: serde_json::Value = serde_json::from_str(&args_json)
+                                .unwrap_or(serde_json::Value::Object(Default::default()));
+                            let target_label = parsed
+                                .get("target")
+                                .and_then(|t| t.get("app_id").or_else(|| t.get("tab_id")))
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string);
+                            let t0 = Instant::now();
+                            let res = host.call(&method, parsed).await;
+                            let elapsed = t0.elapsed().as_millis() as u64;
+
+                            match res {
+                                Ok(val) => {
+                                    let verified = val.get("verified").and_then(|v| v.as_bool());
+                                    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                                    cap.lock().unwrap().push_receipt(ScriptReceipt {
+                                        method,
+                                        target: target_label,
+                                        elapsed_ms: elapsed,
+                                        ok,
+                                        verified,
+                                    });
+                                    rquickjs::Result::Ok(
+                                        serde_json::to_string(&val).unwrap_or("null".into()),
+                                    )
+                                }
+                                Err(err_msg) => {
+                                    cap.lock().unwrap().push_receipt(ScriptReceipt {
+                                        method,
+                                        target: target_label,
+                                        elapsed_ms: elapsed,
+                                        ok: false,
+                                        verified: Some(false),
+                                    });
+                                    rquickjs::Result::Ok(
+                                        json!({ "ok": false, "error": err_msg }).to_string(),
+                                    )
+                                }
+                            }
+                        }
+                    }),
+                )?;
+                globals.set("__anycu_invoke", invoke)?;
+
+                let sleep_fn = Function::new(
+                    ctx.clone(),
+                    Async(|ms: u64| async move {
+                        let clamped = ms.min(60_000);
+                        tokio::time::sleep(Duration::from_millis(clamped)).await;
+                        rquickjs::Result::Ok(())
+                    }),
+                )?;
+                globals.set("__anycu_sleep", sleep_fn)?;
+
+                ctx.eval::<(), _>(SDK_BOOTSTRAP_JS)?;
+                rquickjs::Result::Ok(())
+            })
+            .await
+            .map_err(|e| ScriptError::Runtime(e.to_string()))?;
+
+        inner.map_err(|e| ScriptError::Runtime(e.to_string()))
+    }
+
+    async fn run(
+        &mut self,
+        code: &str,
+        scope: ScriptScope,
+        timeout_ms: Option<u64>,
+    ) -> ScriptRunOutput {
+        self.capture.lock().unwrap().clear();
+        let budget_ms = timeout_ms.unwrap_or(30_000).clamp(1, 600_000);
+        let budget = Duration::from_millis(budget_ms);
+        let start = Instant::now();
+
+        self.rt
+            .set_interrupt_handler(Some(Box::new(move || start.elapsed() >= budget)))
+            .await;
+
+        let wrapped = match scope {
+            ScriptScope::Cell => format!("(async () => {{\n{code}\n}})()"),
+            ScriptScope::Persistent => code.to_string(),
+        };
+
+        let eval_fut = self.ctx.async_with(async |ctx| {
+            let val: Value<'_> = match scope {
+                ScriptScope::Cell => {
+                    let promise: rquickjs::Promise<'_> =
+                        ctx.eval(wrapped).catch(&ctx).map_err(|e| format!("{e}"))?;
+                    promise
+                        .into_future::<Value<'_>>()
+                        .await
+                        .catch(&ctx)
+                        .map_err(|e| format!("{e}"))?
+                }
+                ScriptScope::Persistent => {
+                    let promise = ctx
+                        .eval_promise(wrapped)
+                        .catch(&ctx)
+                        .map_err(|e| format!("{e}"))?;
+                    let wrapper = promise
+                        .into_future::<Value<'_>>()
+                        .await
+                        .catch(&ctx)
+                        .map_err(|e| format!("{e}"))?;
+                    let inner = wrapper
+                        .as_object()
+                        .and_then(|obj| obj.get::<_, Value<'_>>("value").ok())
+                        .unwrap_or(wrapper);
+                    if let Some(inner_promise) = inner.as_promise().cloned() {
+                        inner_promise
+                            .into_future::<Value<'_>>()
+                            .await
+                            .catch(&ctx)
+                            .map_err(|e| format!("{e}"))?
+                    } else {
+                        inner
+                    }
+                }
+            };
+
+            if val.is_undefined() {
+                Ok(serde_json::Value::Null)
+            } else {
+                let json_str = ctx
+                    .json_stringify(&val)
+                    .catch(&ctx)
+                    .map_err(|e| format!("{e}"))?;
+                match json_str {
+                    Some(s) => {
+                        let rust_s = s.to_string().map_err(|e| format!("{e}"))?;
+                        Ok(serde_json::from_str(&rust_s).unwrap_or(serde_json::Value::String(rust_s)))
+                    }
+                    None => Ok(serde_json::Value::Null),
+                }
+            }
+        });
+
+        let timed = tokio::time::timeout(budget + Duration::from_millis(150), eval_fut).await;
+        self.rt.set_interrupt_handler(None).await;
+
+        let (ok, value, error) = match timed {
+            Err(_) => {
+                let _ = self.reset().await;
+                (
+                    false,
+                    serde_json::Value::Null,
+                    Some(ScriptError::Timeout(budget_ms).to_string()),
+                )
+            }
+            Ok(Err(e)) => (false, serde_json::Value::Null, Some(format!("Async context error: {e}"))),
+            Ok(Ok(Err(js_err))) => {
+                if start.elapsed() >= budget {
+                    let _ = self.reset().await;
+                    (
+                        false,
+                        serde_json::Value::Null,
+                        Some(ScriptError::Timeout(budget_ms).to_string()),
+                    )
+                } else {
+                    (false, serde_json::Value::Null, Some(js_err))
+                }
+            }
+            Ok(Ok(Ok(v))) => (true, v, None),
+        };
+
+        let cap = self.capture.lock().unwrap();
+        ScriptRunOutput {
+            ok,
+            console: cap.console.clone(),
+            value,
+            images_png_base64: cap.images_png_base64.clone(),
+            meta: ScriptMeta {
+                receipts: cap.receipts.clone(),
+                omitted_steps: cap.omitted_steps,
+                scope: scope.as_str().to_string(),
+            },
+            error,
+        }
+    }
+}
+
+fn format_js_args<'js>(args: &[Value<'js>]) -> String {
+    args.iter()
+        .map(|v| {
+            if let Some(s) = v.as_string() {
+                s.to_string().unwrap_or_else(|_| "<string>".into())
+            } else if let Some(b) = v.as_bool() {
+                b.to_string()
+            } else if let Some(i) = v.as_int() {
+                i.to_string()
+            } else if let Some(f) = v.as_float() {
+                f.to_string()
+            } else if v.is_null() {
+                "null".into()
+            } else if v.is_undefined() {
+                "undefined".into()
+            } else if let Some(ctx_val) = v.ctx().json_stringify(v).ok().flatten() {
+                ctx_val.to_string().unwrap_or_else(|_| "[object]".into())
+            } else {
+                "[object]".into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockHost;
+
+    #[async_trait]
+    impl ScriptHost for MockHost {
+        async fn call(
+            &self,
+            method: &str,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Ok(json!({
+                "ok": true,
+                "verified": true,
+                "method": method,
+                "echo": args
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_and_cell_scopes_with_receipts() {
+        let mut kernel = ScriptKernel::new(Arc::new(MockHost)).await.unwrap();
+
+        let r1 = kernel
+            .run(
+                "var count = 10; const res = await anycu.click({ ref: 'e1' }); console.log('clicked', res.ok);",
+                ScriptScope::Persistent,
+                None,
+            )
+            .await;
+        assert!(r1.ok, "err: {:?}", r1.error);
+        assert!(r1.console.contains("clicked true"));
+        assert_eq!(r1.meta.receipts.len(), 1);
+        assert_eq!(r1.meta.receipts[0].method, "click");
+
+        let r2 = kernel
+            .run(
+                "const local = count + 5; return { local };",
+                ScriptScope::Cell,
+                None,
+            )
+            .await;
+        assert!(r2.ok, "err: {:?}", r2.error);
+        assert_eq!(r2.value, json!({ "local": 15 }));
+
+        kernel.reset().await.unwrap();
+        let r3 = kernel
+            .run("return typeof count;", ScriptScope::Cell, None)
+            .await;
+        assert!(r3.ok);
+        assert_eq!(r3.value, json!("undefined"));
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_triggers_timeout_and_resets() {
+        let mut kernel = ScriptKernel::new(Arc::new(MockHost)).await.unwrap();
+        let res = kernel
+            .run("while (true) {}", ScriptScope::Cell, Some(60))
+            .await;
+        assert!(!res.ok);
+        assert!(res.error.unwrap_or_default().contains("timed out"));
+
+        let after = kernel.run("return 1 + 2;", ScriptScope::Cell, None).await;
+        assert!(after.ok);
+        assert_eq!(after.value, json!(3));
+    }
+
+    #[tokio::test]
+    async fn wait_for_find_nodes_and_wait_until_unlocked_work_in_single_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PollingHost {
+            lock_polls: AtomicUsize,
+            obs_polls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ScriptHost for PollingHost {
+            async fn call(
+                &self,
+                method: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                match method {
+                    "is_screen_locked" => {
+                        let n = self.lock_polls.fetch_add(1, Ordering::Relaxed);
+                        Ok(json!({ "ok": true, "screen_locked": n == 0 }))
+                    }
+                    "observe" => {
+                        let n = self.obs_polls.fetch_add(1, Ordering::Relaxed);
+                        let nodes = if n == 0 {
+                            json!([])
+                        } else {
+                            json!([{
+                                "ref_id": "e4",
+                                "role": "AXButton",
+                                "name": "Export",
+                                "value": null,
+                                "bounds": { "x": 10.0, "y": 20.0, "width": 50.0, "height": 22.0 },
+                                "enabled": true,
+                                "actions": ["AXPress"],
+                                "children": []
+                            }])
+                        };
+                        Ok(json!({
+                            "snapshot_id": "snap_live",
+                            "screen_locked": false,
+                            "tree": { "title": "App", "url": null, "roots": nodes }
+                        }))
+                    }
+                    _ => Ok(json!({ "ok": true, "verified": true })),
+                }
+            }
+        }
+
+        let host = Arc::new(PollingHost {
+            lock_polls: AtomicUsize::new(0),
+            obs_polls: AtomicUsize::new(0),
+        });
+        let mut kernel = ScriptKernel::new(host).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const unlocked = await anycu.waitUntilUnlocked({ timeout_ms: 2000, interval_ms: 100 });
+                await anycu.sleep(15);
+                const found = await anycu.waitFor(
+                  { kind: 'desktop_window', app_id: 'com.example.App', pid: 1, window_id: 2 },
+                  { role: 'AXButton', name: 'Export' },
+                  { timeout_ms: 2000, interval_ms: 50 }
+                );
+                return { unlocked: unlocked.unlocked, ref_id: found.node.ref_id, snap: found.snapshot_id };
+                "#,
+                ScriptScope::Cell,
+                Some(5000),
+            )
+            .await;
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.value["unlocked"], json!(true));
+        assert_eq!(out.value["ref_id"], json!("e4"));
+        assert_eq!(out.value["snap"], json!("snap_live"));
+    }
+
+    #[tokio::test]
+    async fn batch_and_playbook_execute_multi_step_flow_and_circuit_break_on_missing_step() {
+        use anycu_core::{
+            PlaybookSpec, load_playbook_from, save_playbook_to, substitute_playbook_params,
+        };
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+
+        struct BatchMockHost {
+            playbook_dir: std::path::PathBuf,
+            calls: StdMutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait]
+        impl ScriptHost for BatchMockHost {
+            async fn call(
+                &self,
+                method: &str,
+                args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), args.clone()));
+                match method {
+                    "save_playbook" => {
+                        let spec: PlaybookSpec =
+                            serde_json::from_value(args).map_err(|e| e.to_string())?;
+                        let path = save_playbook_to(&self.playbook_dir, &spec)?;
+                        Ok(json!({ "ok": true, "path": path.to_string_lossy() }))
+                    }
+                    "load_playbook" => {
+                        let name = args.get("name").and_then(|v| v.as_str()).unwrap();
+                        let mut pb = load_playbook_from(&self.playbook_dir, name)?;
+                        if let Some(map) = args.get("params").and_then(|v| v.as_object()) {
+                            let hm: HashMap<String, String> = map
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                                .collect();
+                            pb.target = substitute_playbook_params(&pb.target, &hm);
+                            pb.steps = pb
+                                .steps
+                                .iter()
+                                .map(|s| substitute_playbook_params(s, &hm))
+                                .collect();
+                        }
+                        Ok(json!({ "ok": true, "playbook": pb }))
+                    }
+                    "wait_settled" => Ok(json!({
+                        "ok": true,
+                        "settled": true,
+                        "changed": true,
+                        "elapsed_ms": 28
+                    })),
+                    "observe" => Ok(json!({
+                        "resp": "observed",
+                        "snapshot_id": "snap_reobs",
+                        "tree": { "title": "WeChat", "url": null, "roots": [] }
+                    })),
+                    "click" => {
+                        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name == "MissingButton" {
+                            Ok(json!({
+                                "resp": "error",
+                                "code": "target_not_found",
+                                "message": "MissingButton not found"
+                            }))
+                        } else {
+                            Ok(json!({ "resp": "action", "ok": true, "verified": true }))
+                        }
+                    }
+                    _ => Ok(json!({ "resp": "action", "ok": true, "verified": true })),
+                }
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "anycu-pb-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let host = Arc::new(BatchMockHost {
+            playbook_dir: tmp_dir.clone(),
+            calls: StdMutex::new(Vec::new()),
+        });
+        let mut kernel = ScriptKernel::new(host.clone()).await.unwrap();
+
+        let out = kernel
+            .run(
+                r#"
+                const target = { kind: 'desktop_window', app_id: 'com.tencent.xinWeChat', pid: 10, window_id: 20 };
+                await anycu.savePlaybook('send_note', {
+                  target,
+                  settle: true,
+                  steps: [
+                    { click: { name: '{{contact}}' } },
+                    { type_text: { name: 'Input', text: '{{msg}}', submit: true } }
+                  ]
+                });
+                const okRun = await anycu.runPlaybook('send_note', { contact: '文件传输助手', msg: 'ping' });
+                const failRun = await anycu.batch(target, [
+                  { click: { name: 'Discover' } },
+                  { click: { name: 'MissingButton' } },
+                  { click: { name: 'ShouldNeverRun' } }
+                ]);
+                return { okRun, failRun };
+                "#,
+                ScriptScope::Cell,
+                Some(5000),
+            )
+            .await;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(out.ok, "script err: {:?}", out.error);
+        assert_eq!(out.value["okRun"]["ok"], json!(true));
+        assert_eq!(out.value["okRun"]["playbook"], json!("send_note"));
+        assert_eq!(out.value["okRun"]["steps_completed"], json!(2));
+
+        assert_eq!(out.value["failRun"]["ok"], json!(false));
+        assert_eq!(out.value["failRun"]["failed_step"], json!(1));
+        assert_eq!(
+            out.value["failRun"]["latest_observation"]["snapshot_id"],
+            json!("snap_reobs")
+        );
+
+        let calls = host.calls.lock().unwrap();
+        // Verify parameter substitution arrived intact and circuit breaker stopped before step 2.
+        assert!(
+            calls.iter().any(|(m, a)| m == "click" && a["name"] == "文件传输助手"),
+            "playbook should substitute {{{{contact}}}}"
+        );
+        assert!(
+            calls.iter().any(|(m, _)| m == "wait_settled"),
+            "batch should wait_settled automatically between steps"
+        );
+        assert!(
+            !calls.iter().any(|(m, a)| m == "click" && a["name"] == "ShouldNeverRun"),
+            "circuit breaker must stop after failed step 1"
+        );
+    }
+}

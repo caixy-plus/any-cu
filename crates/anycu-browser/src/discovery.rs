@@ -1,0 +1,428 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::process::{Child, Command};
+
+use crate::transport::{BrowserError, CdpClient};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMode {
+    NativeRealProfile,
+    StealthPipeProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedBrowser {
+    pub name: String,
+    pub executable: PathBuf,
+    pub native_ws_endpoint: Option<String>,
+}
+
+pub struct LaunchedBrowser {
+    pub client: Arc<CdpClient>,
+    pub mode: LaunchMode,
+    pub child: Option<Child>,
+    pub profile_dir: Option<PathBuf>,
+}
+
+pub struct BrowserDiscovery;
+
+impl BrowserDiscovery {
+    pub fn default_stealth_profile_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("anycu")
+            .join("browser-profile")
+    }
+
+    pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
+        let mut results = Vec::new();
+
+        if let Ok(custom) = std::env::var("ANYCU_CHROME_PATH") {
+            let p = PathBuf::from(&custom);
+            if p.exists() {
+                results.push(DetectedBrowser {
+                    name: "Custom Chrome".into(),
+                    executable: p,
+                    native_ws_endpoint: None,
+                });
+            }
+        }
+
+        for (name, path) in Self::os_candidate_executables() {
+            if path.exists() && !results.iter().any(|r| r.executable == path) {
+                results.push(DetectedBrowser {
+                    name: name.to_string(),
+                    executable: path,
+                    native_ws_endpoint: None,
+                });
+            }
+        }
+
+        for bin in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"] {
+            if let Some(found) = find_in_path(bin)
+                && !results.iter().any(|r| r.executable == found)
+            {
+                results.push(DetectedBrowser {
+                    name: bin.to_string(),
+                    executable: found,
+                    native_ws_endpoint: None,
+                });
+            }
+        }
+
+        let active_ws = Self::discover_native_devtools_ws();
+        if let Some(ws) = active_ws
+            && let Some(first) = results.first_mut()
+        {
+            first.native_ws_endpoint = Some(ws);
+        }
+
+        results
+    }
+
+    /// Discovers an active native Chrome 144+ `chrome://inspect/#remote-debugging` endpoint
+    /// via `DevToolsActivePort` in standard user data directories without requiring any extension.
+    /// Verifies that the local TCP port is actually reachable to filter out stale port files.
+    pub fn discover_native_devtools_ws() -> Option<String> {
+        if let Ok(explicit) = std::env::var("ANYCU_CDP_WS_URL")
+            && (explicit.starts_with("ws://") || explicit.starts_with("wss://"))
+        {
+            return Some(explicit);
+        }
+
+        for dir in Self::os_user_data_dirs() {
+            let port_file = dir.join("DevToolsActivePort");
+            if let Some((port, ws_path)) = parse_active_port_file(&port_file)
+                && is_local_port_reachable(port)
+            {
+                return Some(format!("ws://127.0.0.1:{port}{ws_path}"));
+            }
+        }
+        None
+    }
+
+    pub async fn connect_or_launch_stealth() -> Result<LaunchedBrowser, BrowserError> {
+        if let Some(ws_url) = Self::discover_native_devtools_ws()
+            && let Ok(client) = CdpClient::connect_ws(&ws_url).await
+        {
+            return Ok(LaunchedBrowser {
+                client,
+                mode: LaunchMode::NativeRealProfile,
+                child: None,
+                profile_dir: None,
+            });
+        }
+
+        Self::launch_default_stealth().await
+    }
+
+    /// Launches a dedicated persistent stealth browser profile over `--remote-debugging-pipe`
+    /// with zero permission dialogs.
+    pub async fn launch_default_stealth() -> Result<LaunchedBrowser, BrowserError> {
+        let browsers = Self::detect_installed_browsers();
+        let browser = browsers.into_iter().next().ok_or_else(|| {
+            BrowserError::NotFound("no Chromium-based browser executable found on PATH or standard locations".into())
+        })?;
+        Self::launch_stealth_profile(&browser.executable, None).await
+    }
+
+    /// Launches a real system browser cleanly without `--enable-automation` or exposed TCP ports (on Unix).
+    pub async fn launch_stealth_profile(
+        executable: &Path,
+        profile_dir: Option<PathBuf>,
+    ) -> Result<LaunchedBrowser, BrowserError> {
+        let profile = profile_dir.unwrap_or_else(Self::default_stealth_profile_dir);
+        let _ = std::fs::create_dir_all(&profile);
+
+        #[cfg(unix)]
+        {
+            Self::launch_unix_pipe(executable, profile).await
+        }
+
+        #[cfg(not(unix))]
+        {
+            Self::launch_ws_fallback(executable, profile).await
+        }
+    }
+
+    #[cfg(unix)]
+    async fn launch_unix_pipe(
+        executable: &Path,
+        profile: PathBuf,
+    ) -> Result<LaunchedBrowser, BrowserError> {
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+
+        // Chromium `--remote-debugging-pipe` reads commands on fd 3 and writes responses on fd 4.
+        let (cmd_read, cmd_write) = create_cloexec_pipe()?;
+        let (evt_read, evt_write) = create_cloexec_pipe()?;
+
+        let child_cmd_read_fd = cmd_read.as_raw_fd();
+        let child_evt_write_fd = evt_write.as_raw_fd();
+
+        let mut cmd = Command::new(executable);
+        cmd.arg("--remote-debugging-pipe")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `pre_exec` runs in the forked child before `exec`; only async-signal-safe `dup2` is called.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(child_cmd_read_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(child_evt_write_fd, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| BrowserError::Transport(format!("failed to spawn browser: {e}")))?;
+
+        drop(cmd_read);
+        drop(evt_write);
+
+        // SAFETY: `cmd_write` and `evt_read` are valid open file descriptors owned exclusively by this process.
+        let std_write = unsafe { std::fs::File::from_raw_fd(OwnedFd::into_raw_fd(cmd_write)) };
+        let std_read = unsafe { std::fs::File::from_raw_fd(OwnedFd::into_raw_fd(evt_read)) };
+        let client = CdpClient::from_pipe_files(
+            tokio::fs::File::from_std(std_read),
+            tokio::fs::File::from_std(std_write),
+        );
+
+        Ok(LaunchedBrowser {
+            client,
+            mode: LaunchMode::StealthPipeProfile,
+            child: Some(child),
+            profile_dir: Some(profile),
+        })
+    }
+
+    #[cfg(not(unix))]
+    async fn launch_ws_fallback(
+        executable: &Path,
+        profile: PathBuf,
+    ) -> Result<LaunchedBrowser, BrowserError> {
+        let child = Command::new(executable)
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| BrowserError::Transport(format!("failed to spawn browser: {e}")))?;
+
+        let port_file = profile.join("DevToolsActivePort");
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&port_file) {
+                let mut lines = raw.lines();
+                if let (Some(port_str), Some(path)) = (lines.next(), lines.next())
+                    && let Ok(port) = port_str.trim().parse::<u16>()
+                {
+                    let ws_url = format!("ws://127.0.0.1:{port}{}", path.trim());
+                    if let Ok(client) = CdpClient::connect_ws(&ws_url).await {
+                        return Ok(LaunchedBrowser {
+                            client,
+                            mode: LaunchMode::StealthPipeProfile,
+                            child: Some(child),
+                            profile_dir: Some(profile),
+                        });
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        Err(BrowserError::Timeout)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn os_candidate_executables() -> Vec<(&'static str, PathBuf)> {
+        vec![
+            (
+                "Google Chrome",
+                PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ),
+            (
+                "Google Chrome Canary",
+                PathBuf::from(
+                    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                ),
+            ),
+            (
+                "Microsoft Edge",
+                PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ),
+            (
+                "Brave Browser",
+                PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ),
+            (
+                "Arc",
+                PathBuf::from("/Applications/Arc.app/Contents/MacOS/Arc"),
+            ),
+        ]
+    }
+
+    #[cfg(target_os = "windows")]
+    fn os_candidate_executables() -> Vec<(&'static str, PathBuf)> {
+        let mut out = Vec::new();
+        for base in [
+            std::env::var_os("ProgramFiles"),
+            std::env::var_os("ProgramFiles(x86)"),
+            std::env::var_os("LOCALAPPDATA"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let root = PathBuf::from(base);
+            out.push(("Google Chrome", root.join("Google\\Chrome\\Application\\chrome.exe")));
+            out.push(("Microsoft Edge", root.join("Microsoft\\Edge\\Application\\msedge.exe")));
+            out.push(("Brave Browser", root.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe")));
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn os_candidate_executables() -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("Google Chrome", PathBuf::from("/usr/bin/google-chrome")),
+            ("Chromium", PathBuf::from("/usr/bin/chromium")),
+            ("Chromium Browser", PathBuf::from("/usr/bin/chromium-browser")),
+            ("Microsoft Edge", PathBuf::from("/usr/bin/microsoft-edge")),
+            ("Brave Browser", PathBuf::from("/usr/bin/brave-browser")),
+        ]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn os_user_data_dirs() -> Vec<PathBuf> {
+        let Some(support) = dirs::data_dir() else {
+            return vec![];
+        };
+        vec![
+            support.join("Google/Chrome"),
+            support.join("Google/Chrome Canary"),
+            support.join("Microsoft Edge"),
+            support.join("BraveSoftware/Brave-Browser"),
+        ]
+    }
+
+    #[cfg(target_os = "windows")]
+    fn os_user_data_dirs() -> Vec<PathBuf> {
+        let Some(local) = dirs::data_local_dir() else {
+            return vec![];
+        };
+        vec![
+            local.join("Google\\Chrome\\User Data"),
+            local.join("Microsoft\\Edge\\User Data"),
+            local.join("BraveSoftware\\Brave-Browser\\User Data"),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn os_user_data_dirs() -> Vec<PathBuf> {
+        let Some(cfg) = dirs::config_dir() else {
+            return vec![];
+        };
+        vec![
+            cfg.join("google-chrome"),
+            cfg.join("chromium"),
+            cfg.join("microsoft-edge"),
+            cfg.join("BraveSoftware/Brave-Browser"),
+        ]
+    }
+}
+
+#[cfg(unix)]
+fn create_cloexec_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), BrowserError> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid 2-element stack buffer for `libc::pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(BrowserError::Transport(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: Both descriptors returned by `pipe` are newly created and owned.
+    Ok(unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut lines = raw.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let ws_path = lines.next()?.trim();
+    if ws_path.starts_with('/') {
+        Some((port, ws_path.to_string()))
+    } else {
+        None
+    }
+}
+
+pub fn is_local_port_reachable(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn stale_devtools_active_port_is_ignored_and_live_port_is_detected() {
+        let dir = std::env::temp_dir().join(format!("anycu-port-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("DevToolsActivePort");
+
+        // Closed port must not report as reachable
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+        std::fs::write(&file, format!("{closed_port}\n/devtools/browser/test\n")).unwrap();
+        let (p, path) = parse_active_port_file(&file).unwrap();
+        assert_eq!(p, closed_port);
+        assert_eq!(path, "/devtools/browser/test");
+        assert!(!is_local_port_reachable(p));
+
+        // Open port must report as reachable
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_port = live_listener.local_addr().unwrap().port();
+        std::fs::write(&file, format!("{open_port}\n/devtools/browser/live\n")).unwrap();
+        let (p2, path2) = parse_active_port_file(&file).unwrap();
+        assert_eq!(p2, open_port);
+        assert_eq!(path2, "/devtools/browser/live");
+        assert!(is_local_port_reachable(p2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

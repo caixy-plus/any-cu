@@ -1,0 +1,23 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Tauri generated artifacts & frontend bundles
+crates/anycu-ui/dist/
+crates/anycu-ui/gen/
+crates/anycu-ui/frontend/node_modules/
+crates/anycu-ui/frontend/.vite/
+
+# macOS / Windows / IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*.log
+
+# Local secrets & runtime configs
+.env
+.env.*
+!.env.example
