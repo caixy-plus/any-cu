@@ -358,7 +358,7 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.scroll({ target, page?, dx?, dy?, ref_id?, snapshot_id? })",
       "- await anycu.select({ target, ref_id, snapshot_id, value })",
       "- await anycu.drag({ target, from, to, screenshot_id, steps? })",
-      "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... })",
+      "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... }) // open/attach accept profile: 'isolated' (default, no prompt) | 'native' (main Chrome)",
       "- await anycu.browserEval({ target, code })",
       "- await anycu.waitSettled(target, { min_quiet_ms?: 28, timeout_ms?: 450 })",
       "- await anycu.batch(target, steps, { settle?: true })",

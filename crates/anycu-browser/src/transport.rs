@@ -32,6 +32,8 @@ pub enum BrowserError {
     NotFound(String),
     #[error("Chrome remote debugging approval dialog is waiting for user confirmation: {0}")]
     AwaitingUserApproval(String),
+    #[error("the user closed the debugging session on their main Chrome")]
+    DisconnectedByUser,
     #[error("invalid response or missing field: {0}")]
     InvalidResponse(String),
     #[error("timeout waiting for browser condition")]

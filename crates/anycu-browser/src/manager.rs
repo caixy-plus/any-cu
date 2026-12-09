@@ -64,11 +64,25 @@ pub struct BrowserManager {
     connecting: Mutex<()>,
     failed_ws_backoff: Mutex<HashMap<String, Instant>>,
     pending_native_ws: Arc<Mutex<Option<PendingNativeConnect>>>,
+    /// Set when a live session on the user's main Chrome dies (user dismissed the debugging
+    /// banner or closed Chrome). Reported once so agents stop silently re-triggering approval.
+    native_user_disconnected: std::sync::atomic::AtomicBool,
 }
 
 impl Default for BrowserManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Returns true when the caller asked for the user's main Chrome (`profile: "native"`), or when
+/// no profile was given and `ANYCU_BROWSER_MODE=native` opts the whole daemon into it.
+fn wants_native_profile(profile: Option<&str>) -> bool {
+    match profile.map(|p| p.trim().to_ascii_lowercase()) {
+        Some(p) => p == "native" || p == "main",
+        None => std::env::var("ANYCU_BROWSER_MODE")
+            .map(|v| v.eq_ignore_ascii_case("native"))
+            .unwrap_or(false),
     }
 }
 
@@ -79,12 +93,20 @@ impl BrowserManager {
             connecting: Mutex::new(()),
             failed_ws_backoff: Mutex::new(HashMap::new()),
             pending_native_ws: Arc::new(Mutex::new(None)),
+            native_user_disconnected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     async fn prune_dead(&self) {
         let mut guard = self.browsers.lock().await;
+        let lost_native = guard
+            .iter()
+            .any(|b| b.mode == LaunchMode::NativeRealProfile && !b.client.is_alive());
         guard.retain(|b| b.client.is_alive());
+        if lost_native {
+            self.native_user_disconnected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub async fn connected_count(&self) -> usize {
@@ -210,6 +232,9 @@ impl BrowserManager {
     pub async fn connect_native_chrome(&self) -> Result<BrowserSessionInfo, BrowserError> {
         let _connect_guard = self.connecting.lock().await;
         self.prune_dead().await;
+        // An explicit user/UI request to (re)connect the main Chrome clears the disconnect notice.
+        self.native_user_disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         {
             let guard = self.browsers.lock().await;
             if let Some(existing) = guard
@@ -233,15 +258,32 @@ impl BrowserManager {
     pub async fn launch_stealth_zero_prompt(&self) -> Result<BrowserSessionInfo, BrowserError> {
         let _connect_guard = self.connecting.lock().await;
         self.prune_dead().await;
+        self.ensure_isolated_locked().await
+    }
+
+    /// Reuses or launches anyCu's own Chrome profile over `--remote-debugging-pipe`
+    /// (no approval dialog, no debugging banner). Caller must hold `self.connecting`.
+    async fn ensure_isolated_locked(&self) -> Result<BrowserSessionInfo, BrowserError> {
         {
             let guard = self.browsers.lock().await;
-            if let Some(existing) = guard.iter().find(|b| b.mode == LaunchMode::StealthPipeProfile) {
+            if let Some(existing) = guard
+                .iter()
+                .find(|b| b.mode == LaunchMode::StealthPipeProfile && b.client.is_alive())
+            {
                 return Ok(BrowserSessionInfo {
                     browser_id: existing.browser_id.clone(),
                     mode: existing.mode.clone(),
                 });
             }
         }
+
+        // A previous daemon instance may have left its pipe-driven Chrome running. It holds the
+        // profile lock but can never be reattached (its pipe died with the old daemon), so a new
+        // launch would hand off to it and exit. Stop those orphans gracefully first.
+        BrowserDiscovery::terminate_orphan_profile_processes(
+            &BrowserDiscovery::default_stealth_profile_dir(),
+        )
+        .await;
 
         let LaunchedBrowser {
             client,
@@ -266,55 +308,52 @@ impl BrowserManager {
     }
 
     pub async fn ensure_connected(&self) -> Result<BrowserSessionInfo, BrowserError> {
+        self.ensure_connected_profile(None).await
+    }
+
+    /// Connects to the requested browser profile. Defaults to anyCu's isolated Chrome so agents
+    /// never depend on the user keeping a debugging banner open on their main browser.
+    pub async fn ensure_connected_profile(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<BrowserSessionInfo, BrowserError> {
         let _connect_guard = self.connecting.lock().await;
         self.prune_dead().await;
+
+        if !wants_native_profile(profile) {
+            return self.ensure_isolated_locked().await;
+        }
+
         {
             let guard = self.browsers.lock().await;
-            if let Some(first) = guard.first() {
+            if let Some(existing) = guard
+                .iter()
+                .find(|b| b.mode == LaunchMode::NativeRealProfile && b.client.is_alive())
+            {
                 return Ok(BrowserSessionInfo {
-                    browser_id: first.browser_id.clone(),
-                    mode: first.mode.clone(),
+                    browser_id: existing.browser_id.clone(),
+                    mode: existing.mode.clone(),
                 });
             }
         }
 
-        let prefer_stealth = std::env::var("ANYCU_BROWSER_MODE")
-            .map(|v| v.eq_ignore_ascii_case("stealth"))
-            .unwrap_or(false);
-
-        if !prefer_stealth
-            && let Some(ws) = BrowserDiscovery::discover_native_devtools_ws()
+        // Report a user-initiated disconnect once instead of silently reconnecting (which would
+        // only pop the approval dialog again). A follow-up explicit native request reconnects.
+        if self
+            .native_user_disconnected
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return self
-                .connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
-                .await;
+            return Err(BrowserError::DisconnectedByUser);
         }
 
-        let LaunchedBrowser {
-            client,
-            mode,
-            child,
-            profile_dir: _,
-        } = BrowserDiscovery::launch_default_stealth().await?;
-
-        self.failed_ws_backoff.lock().await.clear();
-
-        let browser_id = match mode {
-            LaunchMode::NativeRealProfile => "chrome-native".to_string(),
-            LaunchMode::StealthPipeProfile => "chrome-stealth".to_string(),
-        };
-
-        let mut guard = self.browsers.lock().await;
-        guard.push(ConnectedBrowser {
-            browser_id: browser_id.clone(),
-            mode: mode.clone(),
-            client,
-            _child: child,
-            tab_sessions: HashMap::new(),
-            isolated_worlds: HashMap::new(),
-        });
-
-        Ok(BrowserSessionInfo { browser_id, mode })
+        let ws = BrowserDiscovery::discover_native_devtools_ws().ok_or_else(|| {
+            BrowserError::NotFound(
+                "native Chrome debugging port not active (enable chrome://inspect/#remote-debugging, or use profile \"isolated\")"
+                    .into(),
+            )
+        })?;
+        self.connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
+            .await
     }
 
     /// Returns currently connected browser count without triggering unsolicited Chrome debugging prompts.
@@ -372,11 +411,20 @@ impl BrowserManager {
         browser_id: &str,
         tab_id: &str,
     ) -> Result<(Arc<CdpClient>, String), BrowserError> {
+        self.prune_dead().await;
         let mut guard = self.browsers.lock().await;
-        let browser = guard
-            .iter_mut()
-            .find(|b| b.browser_id == browser_id)
-            .ok_or_else(|| BrowserError::NotFound(format!("browser '{browser_id}' not connected")))?;
+        let Some(browser) = guard.iter_mut().find(|b| b.browser_id == browser_id) else {
+            if browser_id == "chrome-native"
+                && self
+                    .native_user_disconnected
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(BrowserError::DisconnectedByUser);
+            }
+            return Err(BrowserError::NotFound(format!(
+                "browser '{browser_id}' not connected"
+            )));
+        };
 
         if let Some(session) = browser.tab_sessions.get(tab_id) {
             return Ok((browser.client.clone(), session.clone()));
@@ -550,7 +598,15 @@ impl BrowserManager {
     }
 
     pub async fn open_tab(&self, url: &str) -> Result<TargetId, BrowserError> {
-        let info = self.ensure_connected().await?;
+        self.open_tab_in(url, None).await
+    }
+
+    pub async fn open_tab_in(
+        &self,
+        url: &str,
+        profile: Option<&str>,
+    ) -> Result<TargetId, BrowserError> {
+        let info = self.ensure_connected_profile(profile).await?;
         let client = {
             let guard = self.browsers.lock().await;
             guard
@@ -769,6 +825,17 @@ impl BrowserManager {
                 );
                 r
             }
+            Err(BrowserError::DisconnectedByUser) => {
+                let mut r = ActionReceipt::failure(
+                    ChannelKind::Dom,
+                    elapsed,
+                    ActionErrorCode::BrowserDisconnectedByUser,
+                    "用户已关闭主 Chrome 上的调试连接（关掉了调试提示条或退出了 Chrome）。anyCu 不会自动重连以免再次弹出确认框：请改用 profile \"isolated\"（anyCu 独立 Chrome）继续；确实需要主账号登录态时，先征得用户同意再用 profile \"native\" 重试。",
+                );
+                r.suggested_action =
+                    Some("switch_to_isolated_profile_or_ask_user_before_native_retry".into());
+                r
+            }
             Err(BrowserError::StealthPolicyBlocked(m)) => ActionReceipt::failure(
                 ChannelKind::Dom,
                 elapsed,
@@ -847,12 +914,12 @@ impl BrowserManager {
         resolved_backend_node_id: Option<i64>,
     ) -> Result<Option<Value>, BrowserError> {
         match tab_action {
-            BrowserTabAction::Open { url } => {
-                let target = self.open_tab(url).await?;
+            BrowserTabAction::Open { url, profile } => {
+                let target = self.open_tab_in(url, profile.as_deref()).await?;
                 Ok(Some(serde_json::to_value(target).unwrap_or(Value::Null)))
             }
-            BrowserTabAction::Attach { tab_id } => {
-                let info = self.ensure_connected().await?;
+            BrowserTabAction::Attach { tab_id, profile } => {
+                let info = self.ensure_connected_profile(profile.as_deref()).await?;
                 let _ = self.session_for_tab(&info.browser_id, tab_id).await?;
                 Ok(Some(json!({ "attached": true, "tab_id": tab_id })))
             }
@@ -1191,5 +1258,85 @@ mod tests {
 
         // Once server releases/responds, pending entry clears cleanly.
         allow_upgrade.notify_waiters();
+    }
+
+    #[test]
+    fn profile_selection_defaults_to_isolated_unless_native_requested() {
+        assert!(wants_native_profile(Some("native")));
+        assert!(wants_native_profile(Some(" Native ")));
+        assert!(!wants_native_profile(Some("isolated")));
+        assert!(!wants_native_profile(Some("stealth")));
+    }
+
+    #[tokio::test]
+    async fn user_closed_native_session_is_reported_once_instead_of_silently_reconnecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            // Simulate the user dismissing Chrome's debugging banner: the browser drops the socket.
+            drop(ws);
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let mgr = BrowserManager::new();
+        let mut sessions = HashMap::new();
+        sessions.insert("tab-9".into(), "sess-9".into());
+        mgr.browsers.lock().await.push(ConnectedBrowser {
+            browser_id: "chrome-native".into(),
+            mode: LaunchMode::NativeRealProfile,
+            client: Arc::clone(&client),
+            _child: None,
+            tab_sessions: sessions,
+            isolated_worlds: HashMap::new(),
+        });
+        for _ in 0..50 {
+            if !client.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!client.is_alive());
+
+        // Acting on a tab of the closed main-Chrome session surfaces a structured, actionable error.
+        let receipt = mgr
+            .execute_action(
+                &ActionRequest::BrowserEval {
+                    target: TargetId::BrowserTab {
+                        browser_id: "chrome-native".into(),
+                        tab_id: "tab-9".into(),
+                    },
+                    code: "1".into(),
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(!receipt.ok);
+        assert_eq!(
+            receipt.error_code,
+            Some(ActionErrorCode::BrowserDisconnectedByUser)
+        );
+        assert_eq!(
+            receipt.suggested_action.as_deref(),
+            Some("switch_to_isolated_profile_or_ask_user_before_native_retry")
+        );
+
+        // Reported only once: the next lookup is a plain "not connected" rather than a loop.
+        let again = mgr
+            .execute_action(
+                &ActionRequest::BrowserEval {
+                    target: TargetId::BrowserTab {
+                        browser_id: "chrome-native".into(),
+                        tab_id: "tab-9".into(),
+                    },
+                    code: "1".into(),
+                },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(again.error_code, Some(ActionErrorCode::TargetNotFound));
     }
 }

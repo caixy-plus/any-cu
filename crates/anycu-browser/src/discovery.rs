@@ -131,6 +131,58 @@ impl BrowserDiscovery {
         Self::launch_stealth_profile(&browser.executable, None).await
     }
 
+    /// Gracefully stops browser processes still bound to anyCu's own `profile` directory
+    /// (left behind by a previous daemon whose pipe is gone). Only matches processes launched
+    /// with `--user-data-dir=<profile>`, so the user's everyday browser profile is never touched.
+    /// Returns the number of processes signalled.
+    pub async fn terminate_orphan_profile_processes(profile: &Path) -> usize {
+        #[cfg(unix)]
+        {
+            let needle = format!("--user-data-dir={}", profile.display());
+            let own_pid = std::process::id() as i32;
+            let Ok(out) = std::process::Command::new("pgrep")
+                .arg("-f")
+                .arg("--")
+                .arg(regex_escape(&needle))
+                .output()
+            else {
+                return 0;
+            };
+            let pids: Vec<i32> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .filter(|p| *p > 0 && *p != own_pid)
+                .collect();
+            if pids.is_empty() {
+                return 0;
+            }
+            for pid in &pids {
+                // SAFETY: plain signal delivery to a pid we just enumerated.
+                unsafe { libc::kill(*pid, libc::SIGTERM) };
+            }
+            // Wait up to 3s for Chrome to flush state and release its SingletonLock.
+            for _ in 0..30 {
+                // SAFETY: signal 0 only probes process existence.
+                if pids.iter().all(|p| unsafe { libc::kill(*p, 0) } != 0) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            for pid in &pids {
+                // SAFETY: as above; force-stop stragglers only.
+                if unsafe { libc::kill(*pid, 0) } == 0 {
+                    unsafe { libc::kill(*pid, libc::SIGKILL) };
+                }
+            }
+            pids.len()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = profile;
+            0
+        }
+    }
+
     /// Launches a real system browser cleanly without `--enable-automation` or exposed TCP ports (on Unix).
     pub async fn launch_stealth_profile(
         executable: &Path,
@@ -344,6 +396,21 @@ impl BrowserDiscovery {
             cfg.join("BraveSoftware/Brave-Browser"),
         ]
     }
+}
+
+#[cfg(unix)]
+fn regex_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(unix)]

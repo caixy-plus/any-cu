@@ -159,8 +159,18 @@ fn default_drag_steps() -> u16 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "sub_action", rename_all = "snake_case")]
 pub enum BrowserTabAction {
-    Open { url: String },
-    Attach { tab_id: String },
+    /// `profile`: "isolated" (default, anyCu's own Chrome profile: no approval dialog, no debugging
+    /// banner) or "native" (the user's main Chrome via chrome://inspect; needs one-time approval).
+    Open {
+        url: String,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Attach {
+        tab_id: String,
+        #[serde(default)]
+        profile: Option<String>,
+    },
     Goto { target: TargetId, url: String },
     Back { target: TargetId },
     Forward { target: TargetId },
@@ -221,6 +231,7 @@ pub enum ActionErrorCode {
     PolicyDenied,
     PausedByUser,
     StealthPolicyBlocked,
+    BrowserDisconnectedByUser,
     InternalError,
 }
 
