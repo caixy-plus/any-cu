@@ -15,9 +15,13 @@ async fn mcp_server_exposes_self_teaching_instructions_and_all_17_tools() {
     assert!(info.capabilities.resources.is_some());
     assert_eq!(info.instructions.as_deref(), Some(MCP_INSTRUCTIONS));
     assert!(
-        MCP_INSTRUCTIONS.chars().count() <= 1050,
-        "MCP_INSTRUCTIONS must stay concise (<= 1050 chars) to avoid host truncation, got {}",
+        MCP_INSTRUCTIONS.chars().count() <= 1000,
+        "MCP_INSTRUCTIONS must stay concise (<= 1000 chars) to avoid host truncation, got {}",
         MCP_INSTRUCTIONS.chars().count()
+    );
+    assert!(
+        !MCP_INSTRUCTIONS.contains("WeChat"),
+        "MCP_INSTRUCTIONS should not hardcode single-app workarounds"
     );
 
     let tools = server.tool_router.list_all();
