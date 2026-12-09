@@ -27,3 +27,6 @@ anyCu is a cross-platform (Windows / macOS / Linux) Rust + Tauri zero-hijack Com
 - Run workspace unit & invariant tests: `cargo test --workspace`
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Diagnostics: `cargo run -p anycu -- doctor`
+- Local install & daemon reload (required after code changes):
+  - Before handoff, rebuild the release binary, update the local installed app, and reload the running daemon so MCP clients and the app bundle run the latest build.
+  - On macOS, run `./scripts/install-macos-app.sh` (pass `--build-ui` if UI assets changed) to sync `target/release/anycu`, package/sign the app bundle, and restart the background daemon.
