@@ -378,8 +378,8 @@ pub fn execute_sync(
             Ok((ChannelKind::BgMsg, Some("delivered via PostMessageW".into())))
         }
         ActionRequest::Scroll { page, dx, dy, .. } => {
-            let sy = dy.unwrap_or_else(|| page.unwrap_or(-1.0) * 120.0) as i32;
-            let sx = dx.unwrap_or(0.0) as i32;
+            let sy = dy.map(|d| -d).unwrap_or_else(|| page.unwrap_or(-1.0) * 120.0) as i32;
+            let sx = dx.map(|d| -d).unwrap_or(0.0) as i32;
             let pt = resolved_rect
                 .or_else(|| win32::window_bounds_by_hwnd(window_id))
                 .map(|r| r.center())

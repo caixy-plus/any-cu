@@ -5,7 +5,7 @@ use std::time::Duration;
 use anycu_core::{MouseButton, Point, Rect};
 use core_foundation::base::{CFRelease, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
-use core_graphics::event::{CGEvent, CGEventFlags, CGKeyCode};
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGKeyCode};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
@@ -134,12 +134,14 @@ fn stamp_event_window_and_local_coords(
 }
 
 fn make_source() -> Result<CGEventSource, PlatformError> {
-    CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+    CGEventSource::new(CGEventSourceStateID::Private)
         .map_err(|_| PlatformError::Internal("failed to create CGEventSource".into()))
 }
 
 /// Sends a keyboard chord or whitespace-separated key sequence directly to a background `pid`
 /// via `CGEventPostToPid`. Physical cursor and foreground focus are never modified.
+/// Emits `FlagsChanged` modifier press/release transitions around modified chords so Qt and
+/// Electron/Chromium background windows recognize `Cmd+V`, `Cmd+A`, `Cmd+N`, etc.
 pub fn post_key_sequence_to_pid(
     pid: u32,
     window_id: u64,
@@ -150,19 +152,40 @@ pub fn post_key_sequence_to_pid(
         let parts: Vec<&str> = token.split('+').collect();
         let main_key = parts.last().copied().unwrap_or("");
         let mut flags = CGEventFlags::empty();
+        let mut mod_steps: Vec<(CGKeyCode, CGEventFlags)> = Vec::new();
         for mod_str in &parts[..parts.len().saturating_sub(1)] {
-            match mod_str.to_ascii_lowercase().as_str() {
-                "cmd" | "command" | "meta" | "super" => flags |= CGEventFlags::CGEventFlagCommand,
-                "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
-                "alt" | "option" => flags |= CGEventFlags::CGEventFlagAlternate,
-                "shift" => flags |= CGEventFlags::CGEventFlagShift,
-                _ => {}
+            let pair = match mod_str.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" | "super" => Some((55, CGEventFlags::CGEventFlagCommand)),
+                "ctrl" | "control" => Some((59, CGEventFlags::CGEventFlagControl)),
+                "alt" | "option" => Some((58, CGEventFlags::CGEventFlagAlternate)),
+                "shift" => Some((56, CGEventFlags::CGEventFlagShift)),
+                _ => None,
+            };
+            if let Some((vk, flag)) = pair
+                && !flags.contains(flag)
+            {
+                flags |= flag;
+                mod_steps.push((vk, flag));
             }
         }
 
         let keycode = map_keycode(main_key).ok_or_else(|| {
             PlatformError::Internal(format!("unsupported macOS key token `{main_key}`"))
         })?;
+
+        let mut active_flags = CGEventFlags::empty();
+        for &(mod_vk, mod_flag) in &mod_steps {
+            active_flags |= mod_flag;
+            let mod_down = CGEvent::new_keyboard_event(source.clone(), mod_vk, true)
+                .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
+            mod_down.set_type(CGEventType::FlagsChanged);
+            mod_down.set_flags(active_flags);
+            if window_id != 0 {
+                mod_down.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
+            }
+            mod_down.post_to_pid(pid as libc::pid_t);
+            thread::sleep(Duration::from_millis(8));
+        }
 
         let down = CGEvent::new_keyboard_event(source.clone(), keycode, true)
             .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
@@ -181,6 +204,19 @@ pub fn post_key_sequence_to_pid(
             up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
         }
         up.post_to_pid(pid as libc::pid_t);
+
+        for &(mod_vk, mod_flag) in mod_steps.iter().rev() {
+            thread::sleep(Duration::from_millis(8));
+            active_flags.remove(mod_flag);
+            let mod_up = CGEvent::new_keyboard_event(source.clone(), mod_vk, false)
+                .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
+            mod_up.set_type(CGEventType::FlagsChanged);
+            mod_up.set_flags(active_flags);
+            if window_id != 0 {
+                mod_up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
+            }
+            mod_up.post_to_pid(pid as libc::pid_t);
+        }
         thread::sleep(Duration::from_millis(12));
     }
     Ok(())
@@ -206,11 +242,12 @@ pub fn post_unicode_text_to_pid(
 
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| PlatformError::Internal("new_keyboard_event failed".into()))?;
+        up.set_string_from_utf16_unchecked(utf16);
         if window_id != 0 {
             up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
         }
         up.post_to_pid(pid as libc::pid_t);
-        thread::sleep(Duration::from_millis(3));
+        thread::sleep(Duration::from_millis(6));
     }
     Ok(())
 }
@@ -443,6 +480,20 @@ pub fn post_scroll_to_pid(
     let screen_pt = location
         .map(|(lx, ly)| CGPoint::new(lx, ly))
         .unwrap_or_else(|| CGPoint::new(0.0, 0.0));
+
+    if location.is_some() {
+        // Pre-position pointer coordinates inside the target PID's event stream so split panes /
+        // scroll views hit-test the target pane instead of the previous mouse location.
+        let move_ptr = unsafe {
+            CGEventCreateMouseEvent(std::ptr::null(), CG_EVENT_MOUSE_MOVED, screen_pt, CG_MOUSE_BUTTON_LEFT)
+        };
+        if !move_ptr.is_null() {
+            let move_ev =
+                stamp_event_window_and_local_coords(RawCgEvent(move_ptr), window_id, screen_pt, window_bounds);
+            unsafe { CGEventPostToPid(pid as libc::pid_t, move_ev.0) };
+            thread::sleep(Duration::from_millis(6));
+        }
+    }
 
     let dx_steps = eased_scroll_deltas(dx, steps);
     let dy_steps = eased_scroll_deltas(dy, steps);

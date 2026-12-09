@@ -300,7 +300,7 @@ pub async fn execute_on_display(
             Ok((ChannelKind::BgMsg, Some("delivered via X11 KeyEvent".into())))
         }
         ActionRequest::Scroll { page, dy, .. } => {
-            let scroll_y = dy.unwrap_or_else(|| page.unwrap_or(-1.0) * 140.0) as i32;
+            let scroll_y = dy.map(|d| -d).unwrap_or_else(|| page.unwrap_or(-1.0) * 140.0) as i32;
             let pt = resolved_rect.map(|r| r.center()).unwrap_or(Point { x: 10.0, y: 10.0 });
             tokio::task::spawn_blocking(move || {
                 x11::send_x11_scroll(disp_owned.as_deref(), window_id, pt, scroll_y)

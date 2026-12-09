@@ -91,9 +91,17 @@ impl BurstWindowStreamPool {
 
         // Start a new background window SCStream on demand.
         let (filter, scale, target_w, target_h) =
-            crate::macos::capture::with_shareable_content(false, |content| {
+            match crate::macos::capture::with_shareable_content(false, |content| {
                 build_stream_params(content, window_id, max_width)
-            })??;
+            })? {
+                Ok(params) => params,
+                Err(PlatformError::NotFound(_)) => {
+                    crate::macos::capture::with_shareable_content(true, |content| {
+                        build_stream_params(content, window_id, max_width)
+                    })??
+                }
+                Err(other) => return Err(other),
+            };
 
         let latest = Arc::new(Mutex::new(None::<BurstFrame>));
         let latest_cb = Arc::clone(&latest);

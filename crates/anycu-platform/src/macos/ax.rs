@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use accessibility_sys::{
@@ -158,11 +160,25 @@ const AX_MAX_DEPTH: usize = 32;
 const AX_MAX_NODES: usize = 4000;
 const AX_TREE_DEADLINE: Duration = Duration::from_millis(1500);
 
-fn configure_ax_app(app: AXUIElementRef) {
+static CONFIGURED_AX_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn configure_ax_app(pid: u32, app: AXUIElementRef) {
     // Bound individual AX IPC calls to avoid stalling on hung apps.
     unsafe { AXUIElementSetMessagingTimeout(app, 0.35) };
 
-    // Best-effort opt-in for Qt / Electron apps to expose internal accessibility controls.
+    let first_time = {
+        let seen = CONFIGURED_AX_PIDS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 2048 {
+            guard.clear();
+        }
+        guard.insert(pid)
+    };
+    if !first_time {
+        return;
+    }
+
+    // Best-effort one-time opt-in per PID for Qt / Electron apps to expose internal accessibility controls.
     for attr_name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
         let attr = CFString::new(attr_name);
         let val = CFBoolean::true_value();
@@ -186,7 +202,7 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX application pid {pid}")))?;
 
-    configure_ax_app(app.0);
+    configure_ax_app(pid, app.0);
 
     if window_id == 0 {
         let Some(extras) = copy_single_element_attr(app.0, "AXExtrasMenuBar") else {
@@ -779,7 +795,7 @@ pub fn perform_ax_hit_test_write_text(
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
-    configure_ax_app(app.0);
+    configure_ax_app(pid, app.0);
 
     let mut hit: AXUIElementRef = std::ptr::null_mut();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };
@@ -801,7 +817,7 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
-    configure_ax_app(app.0);
+    configure_ax_app(pid, app.0);
 
     let mut hit: AXUIElementRef = std::ptr::null_mut();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };

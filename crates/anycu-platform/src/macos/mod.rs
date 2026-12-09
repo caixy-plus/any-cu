@@ -109,7 +109,7 @@ impl DesktopBackend for MacOsBackend {
                 match mode {
                     ObservationMode::Tree => {
                         let ocr_frame = if want_auto_ocr {
-                            capture::capture_burst_or_oneshot_rgba(window_id, 1280).ok()
+                            capture::capture_rgba_with_overlays(window_id, 1280).ok()
                         } else {
                             None
                         };
@@ -449,12 +449,18 @@ fn ocr_screen_bounds(window_id: u64, crop: Option<Rect>, width: u32, height: u32
         height: f64::from(height),
     });
     match crop {
-        Some(c) => Rect {
-            x: base.x + c.x,
-            y: base.y + c.y,
-            width: c.width.max(4.0),
-            height: c.height.max(4.0),
-        },
+        Some(c) => {
+            let cx = c.x.clamp(0.0, base.width.max(0.0));
+            let cy = c.y.clamp(0.0, base.height.max(0.0));
+            let max_w = (base.width - cx).max(1.0);
+            let max_h = (base.height - cy).max(1.0);
+            Rect {
+                x: base.x + cx,
+                y: base.y + cy,
+                width: c.width.clamp(1.0, max_w),
+                height: c.height.clamp(1.0, max_h),
+            }
+        }
         None => base,
     }
 }
@@ -534,6 +540,19 @@ fn parse_paste_file_paths(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn resolve_event_window(
+    pid: u32,
+    main_window_id: u64,
+    main_bounds: Option<Rect>,
+    pt: anycu_core::Point,
+) -> (u64, Option<Rect>) {
+    if let Some(ov) = apps::topmost_overlay_at_point(pid, main_window_id, pt) {
+        (ov.window_id, Some(ov.bounds))
+    } else {
+        (main_window_id, main_bounds)
+    }
+}
+
 fn resolve_locator_point(
     resolved_rect: Option<Rect>,
     locator: Option<&TargetLocator>,
@@ -600,11 +619,12 @@ fn execute_sync(
                 return Err(PlatformError::ScreenLocked);
             }
 
-            let win_bounds = apps::window_bounds_by_id(*window_id);
+            let main_bounds = apps::window_bounds_by_id(*window_id);
+            let (ev_wid, ev_bounds) = resolve_event_window(*pid, *window_id, main_bounds, pt);
             input::post_mouse_click_to_pid(
                 *pid,
-                *window_id,
-                win_bounds,
+                ev_wid,
+                ev_bounds,
                 pt,
                 *button,
                 *count,
@@ -676,8 +696,9 @@ fn execute_sync(
             if locked {
                 return Err(PlatformError::ScreenLocked);
             }
-            let win_bounds = apps::window_bounds_by_id(*window_id);
-            input::post_mouse_drag_to_pid(*pid, *window_id, win_bounds, *from, *to, *steps)?;
+            let main_bounds = apps::window_bounds_by_id(*window_id);
+            let (ev_wid, ev_bounds) = resolve_event_window(*pid, *window_id, main_bounds, *from);
+            input::post_mouse_drag_to_pid(*pid, ev_wid, ev_bounds, *from, *to, *steps)?;
             Ok((
                 ChannelKind::BgMsg,
                 Some("drag delivered via CGEventPostToPid (cursor-safe)".into()),
@@ -722,24 +743,38 @@ fn execute_sync(
             if let Some(spid) = secure_pid {
                 return Err(PlatformError::SecureInputActive(spid));
             }
+            let main_bounds = apps::window_bounds_by_id(*window_id);
+            let pt = resolve_locator_point(resolved_rect, locator.as_ref());
+            let (ev_wid, ev_bounds) = pt
+                .map(|p| resolve_event_window(*pid, *window_id, main_bounds, p))
+                .unwrap_or((*window_id, main_bounds));
+            if let Some(p) = pt {
+                input::post_mouse_click_to_pid(
+                    *pid,
+                    ev_wid,
+                    ev_bounds,
+                    p,
+                    anycu_core::MouseButton::Left,
+                    1,
+                    35,
+                )?;
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
             if *clear {
-                input::post_key_sequence_to_pid(*pid, *window_id, "cmd+a backspace")?;
+                input::post_key_sequence_to_pid(*pid, ev_wid, "cmd+a backspace")?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            if text.is_ascii() {
-                input::post_unicode_text_to_pid(*pid, *window_id, text)?;
-            } else {
-                clipboard::clipboard_safe_paste_to_pid(*pid, *window_id, text)?;
-            }
+            input::post_unicode_text_to_pid(*pid, ev_wid, text)?;
             if *submit {
-                input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
+                input::post_key_sequence_to_pid(*pid, ev_wid, "return")?;
             }
             Ok((ChannelKind::BgMsg, Some("delivered via CGEventPostToPid".into())))
         }
         ActionRequest::Paste {
             target: TargetId::DesktopWindow { pid, window_id, .. },
+            locator,
             text,
             format,
-            ..
         } => {
             if locked {
                 return Err(PlatformError::ScreenLocked);
@@ -747,11 +782,28 @@ fn execute_sync(
             if let Some(spid) = non_loginwindow_secure_input_pid() {
                 return Err(PlatformError::SecureInputActive(spid));
             }
+            let main_bounds = apps::window_bounds_by_id(*window_id);
+            let pt = resolve_locator_point(resolved_rect, locator.as_ref());
+            let (ev_wid, ev_bounds) = pt
+                .map(|p| resolve_event_window(*pid, *window_id, main_bounds, p))
+                .unwrap_or((*window_id, main_bounds));
+            if let Some(p) = pt {
+                input::post_mouse_click_to_pid(
+                    *pid,
+                    ev_wid,
+                    ev_bounds,
+                    p,
+                    anycu_core::MouseButton::Left,
+                    1,
+                    35,
+                )?;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             let restored = if *format == PasteFormat::Files {
                 let paths = parse_paste_file_paths(text);
-                clipboard::clipboard_safe_paste_files_to_pid(*pid, *window_id, &paths)?
+                clipboard::clipboard_safe_paste_files_to_pid(*pid, ev_wid, &paths)?
             } else {
-                clipboard::clipboard_safe_paste_to_pid(*pid, *window_id, text)?
+                clipboard::clipboard_safe_paste_to_pid(*pid, ev_wid, text)?
             };
             Ok((
                 ChannelKind::BgMsg,
@@ -785,14 +837,17 @@ fn execute_sync(
             if locked {
                 return Err(PlatformError::ScreenLocked);
             }
-            let scroll_y = dy.unwrap_or_else(|| page.unwrap_or(-1.0) * 400.0) as i32;
-            let scroll_x = dx.unwrap_or(0.0) as i32;
-            let win_bounds = apps::window_bounds_by_id(*window_id);
-            let loc = resolved_rect.or(win_bounds).map(|r| {
-                let c = r.center();
-                (c.x, c.y)
-            });
-            input::post_scroll_to_pid(*pid, *window_id, win_bounds, loc, scroll_x, scroll_y)?;
+            let scroll_y = dy
+                .map(|d| -d)
+                .unwrap_or_else(|| page.unwrap_or(-1.0) * 400.0) as i32;
+            let scroll_x = dx.map(|d| -d).unwrap_or(0.0) as i32;
+            let main_bounds = apps::window_bounds_by_id(*window_id);
+            let loc_pt = resolved_rect.or(main_bounds).map(|r| r.center());
+            let (ev_wid, ev_bounds) = loc_pt
+                .map(|pt| resolve_event_window(*pid, *window_id, main_bounds, pt))
+                .unwrap_or((*window_id, main_bounds));
+            let loc = loc_pt.map(|pt| (pt.x, pt.y));
+            input::post_scroll_to_pid(*pid, ev_wid, ev_bounds, loc, scroll_x, scroll_y)?;
             Ok((ChannelKind::BgMsg, Some("scroll delivered via CGEventPostToPid".into())))
         }
         _ => Err(PlatformError::BackgroundDeliveryUnsupported(

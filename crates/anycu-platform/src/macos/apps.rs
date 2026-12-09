@@ -4,13 +4,16 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anycu_core::{AppInfo, Rect, TargetId, WindowInfo};
+use anycu_core::{AppInfo, Point, Rect, TargetId, WindowInfo};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
-use core_graphics::window::{copy_window_info, kCGNullWindowID, kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow};
+use core_graphics::window::{
+    copy_window_info, kCGNullWindowID, kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow,
+    kCGWindowListOptionOnScreenAboveWindow, kCGWindowListOptionOnScreenOnly,
+};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 
 use crate::PlatformError;
@@ -20,10 +23,18 @@ struct CgWindowRecord {
     window_id: u64,
     owner_pid: i32,
     layer: i32,
+    alpha: f64,
     title: String,
     owner_name: String,
     is_on_screen: bool,
     bounds: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlayWindowInfo {
+    pub window_id: u64,
+    pub bounds: Rect,
+    pub layer: i32,
 }
 
 fn dict_i32(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<i32> {
@@ -79,11 +90,13 @@ fn parse_cg_window_record(dict_ref: CFDictionaryRef) -> Option<CgWindowRecord> {
     let title = dict_string(&dict, "kCGWindowName").unwrap_or_default();
     let owner_name = dict_string(&dict, "kCGWindowOwnerName").unwrap_or_default();
     let is_on_screen = dict_bool(&dict, "kCGWindowIsOnscreen").unwrap_or(false);
+    let alpha = dict_f64(&dict, "kCGWindowAlpha").unwrap_or(1.0);
     let bounds = parse_cg_bounds(&dict)?;
     Some(CgWindowRecord {
         window_id,
         owner_pid,
         layer,
+        alpha,
         title,
         owner_name,
         is_on_screen,
@@ -106,6 +119,10 @@ fn cg_windows_all() -> Vec<CgWindowRecord> {
 }
 
 pub fn window_bounds_by_id(window_id: u64) -> Option<Rect> {
+    window_record_by_id(window_id).map(|rec| rec.bounds)
+}
+
+fn window_record_by_id(window_id: u64) -> Option<CgWindowRecord> {
     let wid = u32::try_from(window_id).ok()?;
     let arr = copy_window_info(kCGWindowListOptionIncludingWindow, wid)?;
     for item in arr.iter() {
@@ -113,10 +130,81 @@ pub fn window_bounds_by_id(window_id: u64) -> Option<Rect> {
         if let Some(rec) = parse_cg_window_record(dict_ref)
             && rec.window_id == window_id
         {
-            return Some(rec.bounds);
+            return Some(rec);
         }
     }
     None
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+fn point_in_rect(pt: Point, r: Rect) -> bool {
+    pt.x >= r.x && pt.x <= r.x + r.width && pt.y >= r.y && pt.y <= r.y + r.height
+}
+
+fn is_same_app_overlay_candidate(main: &CgWindowRecord, candidate: &CgWindowRecord) -> bool {
+    if candidate.window_id == main.window_id
+        || candidate.owner_pid != main.owner_pid
+        || !candidate.is_on_screen
+        || candidate.alpha <= 0.01
+        || candidate.bounds.width < 20.0
+        || candidate.bounds.height < 20.0
+        || candidate.layer < main.layer
+        || !rects_intersect(main.bounds, candidate.bounds)
+    {
+        return false;
+    }
+
+    if candidate.layer == main.layer {
+        let main_area = (main.bounds.width * main.bounds.height).max(1.0);
+        let cand_area = candidate.bounds.width * candidate.bounds.height;
+        cand_area < main_area * 0.65
+            && (candidate.title.is_empty() || candidate.title == main.title)
+    } else {
+        true
+    }
+}
+
+/// Returns `(main_bounds, overlays_front_to_back)` for visible same-PID popovers/dropdowns above `window_id`.
+pub fn child_overlay_windows_above(window_id: u64) -> Option<(Rect, Vec<OverlayWindowInfo>)> {
+    let wid = u32::try_from(window_id).ok().filter(|w| *w > 0)?;
+    let main = window_record_by_id(window_id)?;
+    let arr = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListOptionOnScreenAboveWindow,
+        wid,
+    )?;
+    let mut overlays = Vec::new();
+    for item in arr.iter() {
+        let dict_ref = (*item) as CFDictionaryRef;
+        if let Some(rec) = parse_cg_window_record(dict_ref)
+            && is_same_app_overlay_candidate(&main, &rec)
+        {
+            overlays.push(OverlayWindowInfo {
+                window_id: rec.window_id,
+                bounds: rec.bounds,
+                layer: rec.layer,
+            });
+            if overlays.len() >= 6 {
+                break;
+            }
+        }
+    }
+    Some((main.bounds, overlays))
+}
+
+/// Returns the topmost visible same-PID overlay above `main_window_id` containing `pt`, if any.
+pub fn topmost_overlay_at_point(
+    pid: u32,
+    main_window_id: u64,
+    pt: Point,
+) -> Option<OverlayWindowInfo> {
+    if pid == 0 {
+        return None;
+    }
+    let (_, overlays) = child_overlay_windows_above(main_window_id)?;
+    overlays.into_iter().find(|ov| point_in_rect(pt, ov.bounds))
 }
 
 pub fn list_apps(running_only: bool) -> Result<Vec<AppInfo>, PlatformError> {
@@ -411,7 +499,8 @@ pub fn launch_app_background(app_id: &str) -> Result<(), PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_supported_window_layer;
+    use super::{CgWindowRecord, is_same_app_overlay_candidate, is_supported_window_layer};
+    use anycu_core::Rect;
 
     #[test]
     fn supported_window_layer_includes_utility_panels_and_excludes_tiny_overlays() {
@@ -419,5 +508,121 @@ mod tests {
         assert!(is_supported_window_layer(3, 648.0, 600.0));
         assert!(!is_supported_window_layer(3, 84.0, 77.0));
         assert!(!is_supported_window_layer(25, 400.0, 400.0));
+    }
+
+    #[test]
+    fn same_app_overlay_filter_accepts_popovers_and_excludes_sibling_or_foreign_windows() {
+        let main = CgWindowRecord {
+            window_id: 100,
+            owner_pid: 42,
+            layer: 0,
+            alpha: 1.0,
+            title: "微信".into(),
+            owner_name: "WeChat".into(),
+            is_on_screen: true,
+            bounds: Rect {
+                x: 0.0,
+                y: 34.0,
+                width: 1512.0,
+                height: 891.0,
+            },
+        };
+
+        // Untitled same-layer search popover inside WeChat bounds -> accepted.
+        let same_layer_popover = CgWindowRecord {
+            window_id: 101,
+            owner_pid: 42,
+            layer: 0,
+            alpha: 1.0,
+            title: String::new(),
+            owner_name: "WeChat".into(),
+            is_on_screen: true,
+            bounds: Rect {
+                x: 16.0,
+                y: 78.0,
+                width: 310.0,
+                height: 480.0,
+            },
+        };
+        assert!(is_same_app_overlay_candidate(&main, &same_layer_popover));
+
+        // Floating panel (higher layer <= 105) -> accepted even with title.
+        let higher_layer_panel = CgWindowRecord {
+            window_id: 102,
+            owner_pid: 42,
+            layer: 3,
+            alpha: 1.0,
+            title: "SearchPanel".into(),
+            owner_name: "WeChat".into(),
+            is_on_screen: true,
+            bounds: Rect {
+                x: 20.0,
+                y: 80.0,
+                width: 280.0,
+                height: 400.0,
+            },
+        };
+        assert!(is_same_app_overlay_candidate(&main, &higher_layer_panel));
+
+        // Titled same-layer sibling document window -> rejected.
+        let sibling_doc = CgWindowRecord {
+            window_id: 103,
+            owner_pid: 42,
+            layer: 0,
+            alpha: 1.0,
+            title: "朋友圈".into(),
+            owner_name: "WeChat".into(),
+            is_on_screen: true,
+            bounds: Rect {
+                x: 400.0,
+                y: 80.0,
+                width: 600.0,
+                height: 700.0,
+            },
+        };
+        assert!(!is_same_app_overlay_candidate(&main, &sibling_doc));
+
+        // Foreign PID window -> rejected.
+        let foreign = CgWindowRecord {
+            owner_pid: 99,
+            window_id: 104,
+            ..same_layer_popover.clone()
+        };
+        assert!(!is_same_app_overlay_candidate(&main, &foreign));
+
+        // High-layer Qt::Popup window (e.g. layer 2147483629) -> accepted.
+        let high_layer_qt_popup = CgWindowRecord {
+            window_id: 106,
+            layer: 2_147_483_629,
+            ..same_layer_popover.clone()
+        };
+        assert!(is_same_app_overlay_candidate(&main, &high_layer_qt_popup));
+
+        // Same-layer smaller WeChat child subwindow carrying the same app title -> accepted.
+        let same_title_child_dialog = CgWindowRecord {
+            window_id: 107,
+            title: "微信".into(),
+            bounds: Rect {
+                x: 616.0,
+                y: 255.0,
+                width: 280.0,
+                height: 380.0,
+            },
+            ..same_layer_popover.clone()
+        };
+        assert!(is_same_app_overlay_candidate(&main, &same_title_child_dialog));
+
+        // Non-intersecting or invisible overlay -> rejected.
+        let offscreen = CgWindowRecord {
+            window_id: 105,
+            bounds: Rect {
+                x: 1700.0,
+                y: 80.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            ..same_layer_popover
+        };
+        assert!(!is_same_app_overlay_candidate(&main, &offscreen));
     }
 }
