@@ -1,5 +1,6 @@
-//! Sliding 3-second lease `SCStream` single-frame memory pool for hot 1-3ms desktop perception
-//! while preserving `ZERO_IDLE_OVERHEAD` (0 active streams, 0 threads, 0% CPU when idle).
+//! Sliding task-phase lease `SCStream` single-frame memory pool for hot 1-3ms desktop
+//! perception and continuous macOS native menu bar capture preview, while preserving
+//! `ZERO_IDLE_OVERHEAD` (0 active streams, 0 threads, 0% CPU when idle, paused, or stopped).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +26,6 @@ struct StreamSlot {
     last_access: Instant,
     latest: Arc<Mutex<Option<BurstFrame>>>,
     stream: Option<SCStream>,
-    max_width: u32,
 }
 
 pub struct BurstWindowStreamPool {
@@ -51,8 +51,37 @@ impl BurstWindowStreamPool {
         self.reaper_running.load(Ordering::Acquire)
     }
 
+    /// Refreshes the idle lease deadline for an already-active `window_id` stream without
+    /// spawning or touching any capture state when idle.
+    pub fn touch_lease(&self, window_id: u64) {
+        if window_id == 0 {
+            return;
+        }
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get_mut(&window_id) {
+            slot.last_access = Instant::now();
+        }
+    }
+
+    /// Immediately stops and removes all active capture streams (e.g. on Pause, EmergencyStop,
+    /// or OS screen lock).
+    pub fn stop_all(&self) {
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, mut slot) in guard.drain() {
+                if let Some(st) = slot.stream.take() {
+                    evicted.push(st);
+                }
+            }
+        }
+        for st in evicted {
+            let _ = st.stop_capture();
+        }
+    }
+
     /// Reads an already-fresh memory frame from an active stream in 1-3ms, OR starts a new
-    /// 3s sliding-lease `SCStream` for future frames (returning `Ok(None)` when the very first
+    /// sliding-lease `SCStream` for future frames (returning `Ok(None)` when the very first
     /// frame hasn't landed yet so caller seamlessly uses one-shot `SCScreenshotManager`).
     pub fn try_read_or_lease_frame(
         self: &Arc<Self>,
@@ -60,6 +89,7 @@ impl BurstWindowStreamPool {
         max_width: u32,
     ) -> Result<Option<BurstFrame>, PlatformError> {
         if crate::macos::capture::is_screen_locked() {
+            self.stop_all();
             return Err(PlatformError::ScreenLocked);
         }
         if !crate::macos::permissions::has_screen_recording_permission() {
@@ -68,36 +98,43 @@ impl BurstWindowStreamPool {
             ));
         }
         let now = Instant::now();
+        let mut evicted_others = Vec::new();
         {
             let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = guard.get_mut(&window_id)
-                && slot.max_width >= max_width
-            {
+            if let Some(slot) = guard.get_mut(&window_id) {
                 slot.last_access = now;
                 let latest = slot.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(frame) = latest
-                    && frame.captured_at.elapsed() < Duration::from_secs(2)
+                    && frame.captured_at.elapsed() < Duration::from_secs(5)
                 {
                     return Ok(Some(frame));
                 }
                 return Ok(None);
             }
-            if let Some(mut stale) = guard.remove(&window_id)
-                && let Some(st) = stale.stream.take()
-            {
-                let _ = st.stop_capture();
+            let other_keys: Vec<u64> = guard.keys().copied().collect();
+            for other_wid in other_keys {
+                if let Some(mut stale) = guard.remove(&other_wid)
+                    && let Some(st) = stale.stream.take()
+                {
+                    evicted_others.push(st);
+                }
             }
         }
+        for st in evicted_others {
+            let _ = st.stop_capture();
+        }
 
-        // Start a new background window SCStream on demand.
+        // Start a new background window SCStream on demand with consistent 1600px max width so
+        // alternating between `fast_jpeg` (1280) and PNG (1600) never tears down and blinks.
+        let stream_max_width = max_width.max(1600);
         let (filter, scale, target_w, target_h) =
             match crate::macos::capture::with_shareable_content(false, |content| {
-                build_stream_params(content, window_id, max_width)
+                build_stream_params(content, window_id, stream_max_width)
             })? {
                 Ok(params) => params,
                 Err(PlatformError::NotFound(_)) => {
                     crate::macos::capture::with_shareable_content(true, |content| {
-                        build_stream_params(content, window_id, max_width)
+                        build_stream_params(content, window_id, stream_max_width)
                     })??
                 }
                 Err(other) => return Err(other),
@@ -113,7 +150,7 @@ impl BurstWindowStreamPool {
             .with_pixel_format(PixelFormat::BGRA)
             .with_shows_cursor(false)
             .with_queue_depth(2)
-            .with_fps(20);
+            .with_fps(10);
 
         let mut stream = SCStream::new(&filter, &config)
             .map_err(|e| PlatformError::Internal(format!("SCStream::new failed: {e}")))?;
@@ -177,7 +214,6 @@ impl BurstWindowStreamPool {
                     last_access: Instant::now(),
                     latest,
                     stream: Some(stream),
-                    max_width,
                 },
             );
         }
@@ -309,7 +345,14 @@ fn build_stream_params(
 static GLOBAL_BURST_POOL: OnceLock<Arc<BurstWindowStreamPool>> = OnceLock::new();
 
 pub fn global_burst_pool() -> &'static Arc<BurstWindowStreamPool> {
-    GLOBAL_BURST_POOL.get_or_init(|| Arc::new(BurstWindowStreamPool::new(Duration::from_secs(3))))
+    GLOBAL_BURST_POOL.get_or_init(|| {
+        let secs = std::env::var("ANYCU_MACOS_STREAM_LEASE_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(5, 120))
+            .unwrap_or(35);
+        Arc::new(BurstWindowStreamPool::new(Duration::from_secs(secs)))
+    })
 }
 
 #[cfg(test)]
@@ -337,7 +380,6 @@ mod tests {
                         captured_at: Instant::now(),
                     }))),
                     stream: None,
-                    max_width: 1280,
                 },
             );
         }
@@ -354,5 +396,33 @@ mod tests {
         }
         assert_eq!(pool.active_stream_count(), 0);
         assert!(!pool.is_reaper_running());
+    }
+
+    #[test]
+    fn touch_lease_extends_session_and_stop_all_releases_immediately() {
+        let pool = Arc::new(BurstWindowStreamPool::new(Duration::from_millis(140)));
+        {
+            let mut guard = pool.slots.lock().unwrap();
+            guard.insert(
+                9001,
+                StreamSlot {
+                    last_access: Instant::now(),
+                    latest: Arc::new(Mutex::new(None)),
+                    stream: None,
+                },
+            );
+        }
+        pool.spawn_reaper_if_needed();
+
+        // Touch repeatedly past 1x lease TTL (~200ms total > 140ms TTL).
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(45));
+            pool.touch_lease(9001);
+            assert_eq!(pool.active_stream_count(), 1);
+        }
+
+        // Calling `stop_all()` immediately drops all streams without waiting for lease expiry.
+        pool.stop_all();
+        assert_eq!(pool.active_stream_count(), 0);
     }
 }

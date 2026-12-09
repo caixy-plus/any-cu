@@ -339,6 +339,9 @@ impl AnyCuEngine {
             }
             DaemonRequest::SetPaused { paused } => {
                 self.paused.store(paused, Ordering::Relaxed);
+                if paused {
+                    self.desktop.release_active_capture_sessions();
+                }
                 let _ = self.hud_tx.send(HudEvent::PausedChanged(paused));
                 let _ = self.hud_tx.send(HudEvent::StatusChanged {
                     state: if paused {
@@ -385,6 +388,7 @@ impl AnyCuEngine {
             }
             DaemonRequest::EmergencyStop => {
                 self.paused.store(true, Ordering::Relaxed);
+                self.desktop.release_active_capture_sessions();
                 if let Some(k) = self.script_kernel.lock().await.as_mut() {
                     let _ = k.reset().await;
                 }

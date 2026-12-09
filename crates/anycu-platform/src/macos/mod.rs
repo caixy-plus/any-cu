@@ -411,6 +411,10 @@ impl DesktopBackend for MacOsBackend {
         .ok()
         .flatten()
     }
+
+    fn release_active_capture_sessions(&self) {
+        burst_stream::global_burst_pool().stop_all();
+    }
 }
 
 fn is_window_chrome_role(role: &str) -> bool {
@@ -570,6 +574,19 @@ fn execute_sync(
     resolved_rect: Option<Rect>,
 ) -> Result<(ChannelKind, Option<String>), PlatformError> {
     let locked = capture::is_screen_locked();
+    if let Some(TargetId::DesktopWindow { window_id, .. }) = match req {
+        ActionRequest::Click { target, .. }
+        | ActionRequest::TypeText { target, .. }
+        | ActionRequest::SetValue { target, .. }
+        | ActionRequest::Paste { target, .. }
+        | ActionRequest::PressKey { target, .. }
+        | ActionRequest::Scroll { target, .. }
+        | ActionRequest::Drag { target, .. }
+        | ActionRequest::Select { target, .. } => Some(target),
+        _ => None,
+    } {
+        burst_stream::global_burst_pool().touch_lease(*window_id);
+    }
 
     match req {
         ActionRequest::Click {

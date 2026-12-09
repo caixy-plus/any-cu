@@ -258,6 +258,7 @@ pub(crate) fn capture_rgba_with_overlays(
     window_id: u64,
     max_width: u32,
 ) -> Result<(std::sync::Arc<Vec<u8>>, u32, u32), PlatformError> {
+    crate::macos::burst_stream::global_burst_pool().touch_lease(window_id);
     let overlay_info = crate::macos::apps::child_overlay_windows_above(window_id)
         .filter(|(_, overlays)| !overlays.is_empty());
 
@@ -432,6 +433,7 @@ pub fn capture_window_with_options(
     include_raw_rgba: bool,
     fast_jpeg: bool,
 ) -> Result<CapturedWindowImage, PlatformError> {
+    crate::macos::burst_stream::global_burst_pool().touch_lease(window_id);
     let overlay_info = crate::macos::apps::child_overlay_windows_above(window_id)
         .filter(|(_, overlays)| !overlays.is_empty());
 

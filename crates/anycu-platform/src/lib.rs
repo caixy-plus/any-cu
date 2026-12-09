@@ -153,6 +153,8 @@ pub trait DesktopBackend: Send + Sync {
     ) -> Option<u64> {
         None
     }
+    /// Immediately stops any active transient capture streams (e.g. on Pause / EmergencyStop).
+    fn release_active_capture_sessions(&self) {}
 }
 
 #[async_trait]
