@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+            bin: target/release/anycu
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            bin: target/release/anycu
+            archive_ext: tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            bin: target/release/anycu.exe
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: crates/anycu-ui/frontend/pnpm-lock.yaml
+
+      - name: Verify manifest version matches tag
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          echo "Tag version: ${TAG_VER}, Cargo.toml version: ${CARGO_VER}"
+          if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
+            echo "Manifest version mismatch!" >&2
+            exit 1
+          fi
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Build Tauri frontend
+        run: |
+          pnpm --dir crates/anycu-ui/frontend install --frozen-lockfile
+          pnpm --dir crates/anycu-ui/frontend build
+
+      - name: Run workspace tests and clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release -p anycu
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp "${{ matrix.bin }}" README.md README_ZH.md LICENSE dist/stage/
+          chmod +x dist/stage/anycu
+          tar -czf "dist/anycu-${GITHUB_REF_NAME}-${{ matrix.platform }}.tar.gz" -C dist/stage .
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item "${{ matrix.bin }}", "README.md", "README_ZH.md", "LICENSE" -Destination "dist/stage/"
+          Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/anycu-$($env:GITHUB_REF_NAME)-${{ matrix.platform }}.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/anycu-*.*
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum anycu-* > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: anyCu ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            release-assets/anycu-*
+            release-assets/SHA256SUMS.txt
