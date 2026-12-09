@@ -23,6 +23,7 @@ pub use protocol::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, BrowserTabAction,
     DaemonEvent, DaemonRequest, DaemonResponse, HudEvent, HudStateKind, MouseButton, ObserveResult,
     PasteFormat, PreviewFrame, ScriptMeta, ScriptReceipt, TargetLocator, WorkspaceAction,
+    normalize_scroll_axes, sanitize_inline_image_base64,
 };
 pub use snapshot::{SnapshotError, SnapshotStore};
 pub use som::render_som_annotated_jpeg;

@@ -11,8 +11,8 @@ use anycu_core::{
     PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, PolicyDecision,
     Rect, SnapshotError, SnapshotStore, SystemPermissionsReport, TargetId, TargetLocator,
     TargetSummary, WorkspaceAction, compute_grid_signature, default_playbooks_dir,
-    diff_dirty_roi, find_nodes, load_playbook_from, render_som_annotated_jpeg, render_tree,
-    save_playbook_to, substitute_playbook_params,
+    diff_dirty_roi, find_nodes, load_playbook_from, normalize_scroll_axes,
+    render_som_annotated_jpeg, render_tree, save_playbook_to, substitute_playbook_params,
 };
 use anycu_platform::{
     DesktopBackend, DesktopObserveOptions, IsolatedWorkspaceProvider, PlatformError,
@@ -783,31 +783,27 @@ impl AnyCuEngine {
             None
         };
 
+        let base_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
+            self.desktop.window_bounds(*window_id)
+        } else {
+            None
+        };
+        let screenshot_view_bounds = base_bounds.map(|wb| compute_view_bounds(wb, rect));
+
         if som
             && let (Some(rgba), Some(t)) = (rgba_bytes.as_deref(), tree.as_ref())
             && width > 0
             && height > 0
         {
-            let base_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
-                self.desktop.window_bounds(*window_id)
-            } else {
-                None
-            }
-            .unwrap_or(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f64::from(width),
-                height: f64::from(height),
+            let view_bounds = screenshot_view_bounds.unwrap_or_else(|| {
+                let fallback = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: f64::from(width),
+                    height: f64::from(height),
+                };
+                compute_view_bounds(fallback, rect)
             });
-            let view_bounds = match rect {
-                Some(c) => Rect {
-                    x: base_bounds.x + c.x,
-                    y: base_bounds.y + c.y,
-                    width: c.width.max(1.0),
-                    height: c.height.max(1.0),
-                },
-                None => base_bounds,
-            };
             let sx = f64::from(width) / view_bounds.width.max(1.0);
             let sy = f64::from(height) / view_bounds.height.max(1.0);
             let mut candidates = Vec::new();
@@ -892,9 +888,20 @@ impl AnyCuEngine {
         let image_png_base64 = png_bytes
             .as_ref()
             .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
-        let screenshot_id = png_bytes
-            .as_ref()
-            .map(|_| snapshots.insert_screenshot(target.clone(), width, height, 1.0, rect));
+        let scale_factor = screenshot_view_bounds
+            .filter(|vb| vb.width > 0.0 && width > 0)
+            .map(|vb| f64::from(width) / vb.width)
+            .unwrap_or(1.0);
+        let screenshot_id = png_bytes.as_ref().map(|_| {
+            snapshots.insert_screenshot_with_bounds(
+                target.clone(),
+                width,
+                height,
+                scale_factor,
+                rect,
+                screenshot_view_bounds,
+            )
+        });
 
         if matches!(
             target,
@@ -1023,10 +1030,39 @@ impl AnyCuEngine {
             Err(resp) => return resp,
         };
 
+        let req = if let ActionRequest::Drag {
+            target: drag_target,
+            from,
+            to,
+            screenshot_id,
+            steps,
+        } = req
+        {
+            let (mapped_from, mapped_to) = {
+                let snapshots = self.snapshots.lock().await;
+                if let Ok(rec) = snapshots.verify_screenshot(&screenshot_id, &target) {
+                    (rec.map_point(from.x, from.y), rec.map_point(to.x, to.y))
+                } else {
+                    (from, to)
+                }
+            };
+            ActionRequest::Drag {
+                target: drag_target,
+                from: mapped_from,
+                to: mapped_to,
+                screenshot_id,
+                steps,
+            }
+        } else {
+            req
+        };
+
         let click_check_before = if let ActionRequest::Click {
             channel_pref: ActionChannelPreference::Auto,
+            locator,
             ..
         } = &req
+            && !matches!(locator, TargetLocator::Coords { .. })
             && let TargetId::DesktopWindow { window_id, .. } = &target
             && resolved_rect.is_some()
             && !self.desktop.is_screen_locked()
@@ -1144,24 +1180,37 @@ impl AnyCuEngine {
             let highlight_norm = if let TargetId::DesktopWindow { window_id, .. } = &target
                 && let Some(win_bounds) = self.desktop.window_bounds(*window_id)
             {
-                let act_rect = resolved_rect.or_else(|| match &req {
-                    ActionRequest::Click {
-                        locator: TargetLocator::Coords { x, y, .. },
-                        ..
-                    } => Some(Rect {
-                        x: x - 14.0,
-                        y: y - 14.0,
-                        width: 28.0,
-                        height: 28.0,
-                    }),
-                    ActionRequest::Drag { from, to, .. } => Some(Rect {
-                        x: from.x.min(to.x),
-                        y: from.y.min(to.y),
-                        width: (from.x - to.x).abs().max(8.0),
-                        height: (from.y - to.y).abs().max(8.0),
-                    }),
-                    _ => None,
-                });
+                let act_rect = resolved_rect
+                    .map(|r| {
+                        if r.width <= 1.0 && r.height <= 1.0 {
+                            Rect {
+                                x: r.x - 14.0,
+                                y: r.y - 14.0,
+                                width: 28.0,
+                                height: 28.0,
+                            }
+                        } else {
+                            r
+                        }
+                    })
+                    .or_else(|| match &req {
+                        ActionRequest::Click {
+                            locator: TargetLocator::Coords { x, y, .. },
+                            ..
+                        } => Some(Rect {
+                            x: x - 14.0,
+                            y: y - 14.0,
+                            width: 28.0,
+                            height: 28.0,
+                        }),
+                        ActionRequest::Drag { from, to, .. } => Some(Rect {
+                            x: from.x.min(to.x),
+                            y: from.y.min(to.y),
+                            width: (from.x - to.x).abs().max(8.0),
+                            height: (from.y - to.y).abs().max(8.0),
+                        }),
+                        _ => None,
+                    });
                 act_rect.and_then(|r| compute_highlight_norm(win_bounds, r))
             } else {
                 None
@@ -1396,12 +1445,25 @@ impl AnyCuEngine {
                     .map_err(map_snap_err)?;
                 Ok((node.backend_key.clone(), node.bounds))
             }
-            TargetLocator::Coords { screenshot_id, .. } => {
+            TargetLocator::Coords {
+                x,
+                y,
+                screenshot_id,
+            } => {
                 let snapshots = self.snapshots.lock().await;
-                snapshots
+                let rec = snapshots
                     .verify_screenshot(screenshot_id, target)
                     .map_err(map_snap_err)?;
-                Ok((None, None))
+                let pt = rec.map_point(*x, *y);
+                Ok((
+                    None,
+                    Some(Rect {
+                        x: pt.x,
+                        y: pt.y,
+                        width: 0.0,
+                        height: 0.0,
+                    }),
+                ))
             }
             TargetLocator::Semantic {
                 role,
@@ -1796,6 +1858,42 @@ impl ScriptHost for EngineScriptHost {
                         request: ActionRequest::Workspace { workspace_action },
                     }
                 } else {
+                    if !map.contains_key("locator")
+                        && matches!(
+                            method,
+                            "click" | "type_text" | "set_value" | "paste" | "scroll" | "select"
+                        )
+                        && (map.contains_key("x") || map.contains_key("y"))
+                        && !map.contains_key("screenshot_id")
+                    {
+                        return Err(
+                            "coordinate locator requires a fresh screenshot_id from observe() (or use ref_id + snapshot_id)"
+                                .into(),
+                        );
+                    }
+                    if method == "scroll"
+                        && let Some(dir) = map
+                            .get("direction")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    {
+                        let (norm_page, norm_dx, norm_dy) = normalize_scroll_axes(
+                            Some(&dir),
+                            map.get("page").and_then(|v| v.as_f64()),
+                            map.get("dx").and_then(|v| v.as_f64()),
+                            map.get("dy").and_then(|v| v.as_f64()),
+                        )?;
+                        map.insert(
+                            "page".into(),
+                            norm_page.map_or(Value::Null, |v| json!(v)),
+                        );
+                        if let Some(vx) = norm_dx {
+                            map.insert("dx".into(), json!(vx));
+                        }
+                        if let Some(vy) = norm_dy {
+                            map.insert("dy".into(), json!(vy));
+                        }
+                    }
                     map.insert("action".into(), Value::String(method.into()));
                     if !map.contains_key("locator")
                         && let Some(loc) = build_locator_from_flat(&map)
@@ -1818,7 +1916,10 @@ impl ScriptHost for EngineScriptHost {
 }
 
 fn build_locator_from_flat(map: &serde_json::Map<String, Value>) -> Option<Value> {
-    if let (Some(ref_id), Some(snap)) = (map.get("ref"), map.get("snapshot_id")) {
+    if let (Some(ref_id), Some(snap)) = (
+        map.get("ref_id").or_else(|| map.get("ref")),
+        map.get("snapshot_id"),
+    ) {
         return Some(json!({ "op": "ref", "ref_id": ref_id, "snapshot_id": snap }));
     }
     if let (Some(x), Some(y), Some(shot)) =
@@ -1842,6 +1943,24 @@ fn build_locator_from_flat(map: &serde_json::Map<String, Value>) -> Option<Value
         }));
     }
     None
+}
+
+fn compute_view_bounds(base_bounds: Rect, crop: Option<Rect>) -> Rect {
+    match crop {
+        Some(c) => {
+            let cx = c.x.clamp(0.0, base_bounds.width.max(0.0));
+            let cy = c.y.clamp(0.0, base_bounds.height.max(0.0));
+            let max_w = (base_bounds.width - cx).max(1.0);
+            let max_h = (base_bounds.height - cy).max(1.0);
+            Rect {
+                x: base_bounds.x + cx,
+                y: base_bounds.y + cy,
+                width: c.width.clamp(1.0, max_w),
+                height: c.height.clamp(1.0, max_h),
+            }
+        }
+        None => base_bounds,
+    }
 }
 
 /// Computes a normalized `[0.0, 1.0]` highlight rectangle relative to `window_bounds` for HUD preview.

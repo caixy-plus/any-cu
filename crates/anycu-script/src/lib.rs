@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anycu_core::{ScriptMeta, ScriptReceipt};
+use anycu_core::{ScriptMeta, ScriptReceipt, sanitize_inline_image_base64};
 use async_trait::async_trait;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Value,
@@ -229,7 +229,12 @@ if (!globalThis.__anycu_sdk_installed) {
         await globalThis.anycu.sleep(intervalMs);
       }
     },
-    showImage: (pngBase64) => globalThis.__anycu_show_image(String(pngBase64 ?? "")),
+    showImage: (input) => {
+      const raw = typeof input === "string"
+        ? input
+        : (input && typeof input === "object" ? (input.image_png_base64 || input.data || "") : "");
+      return globalThis.__anycu_show_image(String(raw ?? ""));
+    },
     waitSettled: (target, opts = {}) => invoke("wait_settled", { target, ...(opts ?? {}) }),
     savePlaybook: (name, spec = {}) => invoke("save_playbook", { ...(spec ?? {}), name }),
     batch: async (target, steps = [], opts = {}) => {
@@ -353,11 +358,11 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.click({ target, ref_id|ref, snapshot_id } | { target, x, y, screenshot_id, channel_pref? } | { target, selector | role | name })",
       "- await anycu.typeText({ target, text, ref_id?, snapshot_id?, clear?, submit? })",
       "- await anycu.setValue({ target, ref_id, snapshot_id, value, autosubmit? })",
-      "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files' })",
+      "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files', ref_id?, snapshot_id?, x?, y?, screenshot_id? })",
       "- await anycu.pressKey({ target, keys })",
-      "- await anycu.scroll({ target, page?, dx?, dy?, ref_id?, snapshot_id? })",
+      "- await anycu.scroll({ target, direction?: 'up'|'down'|'left'|'right', page?, dx?, dy?, x?, y?, screenshot_id?, ref_id?, snapshot_id? }) // direction:'up' or page:+1 or dy:-px scrolls UP; direction:'down' or page:-1 or dy:+px scrolls DOWN",
       "- await anycu.select({ target, ref_id, snapshot_id, value })",
-      "- await anycu.drag({ target, from, to, screenshot_id, steps? })",
+      "- await anycu.drag({ target, from, to, screenshot_id, steps? }) // (x, y, screenshot_id) uses direct image pixels; anyCu auto-maps scaling & crop offsets",
       "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... }) // open/attach accept profile: 'isolated' (default, no prompt) | 'native' (main Chrome)",
       "- await anycu.browserEval({ target, code })",
       "- await anycu.waitSettled(target, { min_quiet_ms?: 28, timeout_ms?: 450 })",
@@ -367,7 +372,7 @@ if (!globalThis.__anycu_sdk_installed) {
       "- anycu.findNodes(obs, { role?, name?, label?, value?, identifier?, placeholder?, contains?, limit? })",
       "- await anycu.waitFor(target, query, { timeout_ms?, interval_ms?, mode? })",
       "- await anycu.isScreenLocked() / await anycu.waitUntilUnlocked({ timeout_ms?, interval_ms? })",
-      "- anycu.showImage(pngBase64)"
+      "- anycu.showImage(base64OrObservation)"
     ].join("\n")
   };
 }
@@ -766,8 +771,10 @@ impl InnerKernel {
 
                 let show_img = Func::from(move |b64: String| -> rquickjs::Result<()> {
                     let mut cap = capture_img.lock().unwrap();
-                    if cap.images_png_base64.len() < MAX_IMAGES && !b64.is_empty() {
-                        cap.images_png_base64.push(b64);
+                    if cap.images_png_base64.len() < MAX_IMAGES
+                        && let Some((clean, _mime)) = sanitize_inline_image_base64(&b64)
+                    {
+                        cap.images_png_base64.push(clean);
                     }
                     Ok(())
                 });
@@ -792,14 +799,35 @@ impl InnerKernel {
 
                             match res {
                                 Ok(val) => {
+                                    let is_resp_error =
+                                        val.get("resp").and_then(|v| v.as_str()) == Some("error");
+                                    let ok = if is_resp_error {
+                                        false
+                                    } else {
+                                        val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true)
+                                    };
                                     let verified = val.get("verified").and_then(|v| v.as_bool());
-                                    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                                    let verified = if ok {
+                                        verified
+                                    } else {
+                                        verified.or(Some(false))
+                                    };
+                                    let error = if ok {
+                                        None
+                                    } else {
+                                        val.get("message")
+                                            .or_else(|| val.get("delivery_note"))
+                                            .or_else(|| val.get("error"))
+                                            .and_then(|v| v.as_str())
+                                            .map(ToString::to_string)
+                                    };
                                     cap.lock().unwrap().push_receipt(ScriptReceipt {
                                         method,
                                         target: target_label,
                                         elapsed_ms: elapsed,
                                         ok,
                                         verified,
+                                        error,
                                     });
                                     rquickjs::Result::Ok(
                                         serde_json::to_string(&val).unwrap_or("null".into()),
@@ -812,6 +840,7 @@ impl InnerKernel {
                                         elapsed_ms: elapsed,
                                         ok: false,
                                         verified: Some(false),
+                                        error: Some(err_msg.clone()),
                                     });
                                     rquickjs::Result::Ok(
                                         json!({ "ok": false, "error": err_msg }).to_string(),
@@ -1344,5 +1373,85 @@ mod tests {
         assert!(rewritten.starts_with("var msg = 'const x = 1;';"));
         assert!(rewritten.contains("const z = 3;"));
         assert!(rewritten.contains("var arr = [1];"));
+    }
+
+    #[tokio::test]
+    async fn show_image_strips_data_uri_prefix_and_accepts_observe_object() {
+        struct NoopHost;
+        #[async_trait]
+        impl ScriptHost for NoopHost {
+            async fn call(&self, _method: &str, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let mut kernel = ScriptKernel::new(Arc::new(NoopHost)).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                anycu.showImage('data:image/jpeg;base64,/9j/4AAQSkZJ');
+                anycu.showImage({ image_png_base64: 'iVBORw0KGgo=' });
+                anycu.showImage('截图失败');
+                anycu.showImage('not-an-image');
+                anycu.showImage('AAAAAAAA');
+                anycu.showImage('   ');
+                "#,
+                ScriptScope::Cell,
+                None,
+            )
+            .await;
+
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.images_png_base64, vec!["/9j/4AAQSkZJ", "iVBORw0KGgo="]);
+    }
+
+    #[tokio::test]
+    async fn error_response_marks_receipt_not_ok_with_error_message() {
+        struct ErrorRespHost;
+        #[async_trait]
+        impl ScriptHost for ErrorRespHost {
+            async fn call(
+                &self,
+                method: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                if method == "click" {
+                    Ok(json!({
+                        "resp": "error",
+                        "code": "stale_snapshot",
+                        "message": "stale or unknown screenshot_id: img_1",
+                    }))
+                } else {
+                    Err("coordinate locator requires a fresh screenshot_id".into())
+                }
+            }
+        }
+
+        let mut kernel = ScriptKernel::new(Arc::new(ErrorRespHost)).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const c = await anycu.click({ target: { kind: 'desktop_window', app_id: 'a', pid: 1, window_id: 2 }, x: 10, y: 10, screenshot_id: 'img_1' });
+                const s = await anycu.scroll({ target: { kind: 'desktop_window', app_id: 'a', pid: 1, window_id: 2 }, x: 10, y: 10 });
+                return { c, s };
+                "#,
+                ScriptScope::Cell,
+                None,
+            )
+            .await;
+
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.meta.receipts.len(), 2);
+        assert!(!out.meta.receipts[0].ok);
+        assert_eq!(out.meta.receipts[0].verified, Some(false));
+        assert_eq!(
+            out.meta.receipts[0].error.as_deref(),
+            Some("stale or unknown screenshot_id: img_1")
+        );
+        assert!(!out.meta.receipts[1].ok);
+        assert_eq!(
+            out.meta.receipts[1].error.as_deref(),
+            Some("coordinate locator requires a fresh screenshot_id")
+        );
     }
 }

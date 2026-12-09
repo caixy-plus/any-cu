@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::tree::{UiNode, UiTree};
-use crate::types::{Rect, ScreenshotId, SnapshotId, TargetId};
+use crate::types::{Point, Rect, ScreenshotId, SnapshotId, TargetId};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -34,7 +34,26 @@ pub struct ScreenshotRecord {
     pub height: u32,
     pub scale_factor: f64,
     pub crop: Option<Rect>,
+    pub view_bounds: Option<Rect>,
     pub created_at: Instant,
+}
+
+impl ScreenshotRecord {
+    /// Maps `(x, y)` in this screenshot's pixel space (`0..width`, `0..height`) back to desktop
+    /// screen coordinates using `view_bounds`, or passes `(x, y)` through when unbounded.
+    pub fn map_point(&self, x: f64, y: f64) -> Point {
+        if let Some(vb) = self.view_bounds
+            && self.width > 0
+            && self.height > 0
+        {
+            Point {
+                x: vb.x + x * (vb.width / f64::from(self.width)),
+                y: vb.y + y * (vb.height / f64::from(self.height)),
+            }
+        } else {
+            Point { x, y }
+        }
+    }
 }
 
 /// Manages grounded snapshot & screenshot IDs with TTL expiration and per-target latest tracking.
@@ -92,6 +111,18 @@ impl SnapshotStore {
         scale_factor: f64,
         crop: Option<Rect>,
     ) -> ScreenshotId {
+        self.insert_screenshot_with_bounds(target, width, height, scale_factor, crop, None)
+    }
+
+    pub fn insert_screenshot_with_bounds(
+        &mut self,
+        target: TargetId,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        crop: Option<Rect>,
+        view_bounds: Option<Rect>,
+    ) -> ScreenshotId {
         let now = Instant::now();
         self.prune_expired(now);
         let id = ScreenshotId(format!("img_{}", self.next_seq));
@@ -106,6 +137,7 @@ impl SnapshotStore {
                 height,
                 scale_factor,
                 crop,
+                view_bounds,
                 created_at: now,
             },
         );
@@ -227,5 +259,65 @@ mod tests {
             store.verify_snapshot(&snap, &target_a()),
             Err(SnapshotError::StaleSnapshot(_))
         ));
+    }
+
+    #[test]
+    fn screenshot_map_point_handles_scaled_cropped_and_unbounded_frames() {
+        let mut store = SnapshotStore::new(Duration::from_secs(30));
+
+        // 1) Scaled fast_jpeg full-window frame (1280x754 covering (0, 34, 1512x891)).
+        let scaled_id = store.insert_screenshot_with_bounds(
+            target_a(),
+            1280,
+            754,
+            1280.0 / 1512.0,
+            None,
+            Some(Rect {
+                x: 0.0,
+                y: 34.0,
+                width: 1512.0,
+                height: 891.0,
+            }),
+        );
+        let scaled_rec = store.verify_screenshot(&scaled_id, &target_a()).unwrap();
+        let mapped_scaled = scaled_rec.map_point(640.0, 377.0);
+        assert!((mapped_scaled.x - 756.0).abs() < 0.01);
+        assert!((mapped_scaled.y - (34.0 + 445.5)).abs() < 0.01);
+
+        // 2) Cropped Retina 2x frame (1200x1582 covering (100, 134, 600x791)).
+        let cropped_id = store.insert_screenshot_with_bounds(
+            target_a(),
+            1200,
+            1582,
+            2.0,
+            Some(Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 600.0,
+                height: 791.0,
+            }),
+            Some(Rect {
+                x: 100.0,
+                y: 134.0,
+                width: 600.0,
+                height: 791.0,
+            }),
+        );
+        let cropped_rec = store.verify_screenshot(&cropped_id, &target_a()).unwrap();
+        let mapped_cropped = cropped_rec.map_point(300.0, 400.0);
+        assert!((mapped_cropped.x - 250.0).abs() < 0.01);
+        assert!((mapped_cropped.y - 334.0).abs() < 0.01);
+
+        // 3) Unbounded screenshot (e.g. BrowserTab): coordinates pass through unchanged.
+        let unbounded_id = store.insert_screenshot(target_b(), 1280, 800, 1.0, None);
+        let unbounded_rec = store.verify_screenshot(&unbounded_id, &target_b()).unwrap();
+        let mapped_unbounded = unbounded_rec.map_point(412.5, 290.0);
+        assert_eq!(
+            mapped_unbounded,
+            Point {
+                x: 412.5,
+                y: 290.0
+            }
+        );
     }
 }

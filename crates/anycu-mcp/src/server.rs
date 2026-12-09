@@ -4,7 +4,8 @@ use std::sync::Arc;
 use anycu_core::{
     ActionChannelPreference, ActionRequest, BrowserTabAction, DaemonRequest, DaemonResponse,
     MouseButton, ObservationMode, ObservationView, PasteFormat, Point, Rect, ScreenshotId,
-    SnapshotId, TargetId, TargetLocator, WorkspaceAction,
+    SnapshotId, TargetId, TargetLocator, WorkspaceAction, normalize_scroll_axes,
+    sanitize_inline_image_base64,
 };
 use anycu_daemon::{AnyCuEngine, send_ipc_request};
 use async_trait::async_trait;
@@ -81,6 +82,142 @@ impl AnyCuMcpServer {
             .await
             .map_err(|e| McpError::internal_error(format!("anyCu daemon IPC error: {e}"), None))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn home_dir_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_protected_user_folder(path: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    let check = |candidate: &std::path::Path| -> bool {
+        if let Some(h) = home {
+            for sub in ["Downloads", "Desktop", "Documents", "Library/Mobile Documents"] {
+                if candidate.starts_with(h.join(sub)) {
+                    return true;
+                }
+            }
+        }
+        let mut comps = candidate.components().filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        });
+        matches!(
+            (comps.next(), comps.next(), comps.next()),
+            (Some("Users"), Some(_), Some("Downloads" | "Desktop" | "Documents"))
+        )
+    };
+    if check(path) {
+        return true;
+    }
+    path.canonicalize().is_ok_and(|canon| check(&canon))
+}
+
+#[cfg(target_os = "macos")]
+fn prune_old_staging_dirs(staging_root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(staging_root) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(600);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age > max_age)
+        {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stage_paste_files_with_roots(
+    raw: &str,
+    home: Option<&std::path::Path>,
+    staging_root: Option<&std::path::Path>,
+) -> String {
+    let trimmed = raw.trim();
+    let is_json = trimmed.starts_with('[');
+    let inputs: Vec<String> = if is_json {
+        match serde_json::from_str::<Vec<String>>(trimmed) {
+            Ok(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Err(_) => return raw.to_string(),
+        }
+    } else {
+        raw.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if inputs.is_empty() {
+        return raw.to_string();
+    }
+
+    let owned_root = staging_root
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".anycu").join("paste-staging")));
+    let Some(root) = owned_root else {
+        return raw.to_string();
+    };
+
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut staged_any = false;
+    let mut out_paths = Vec::with_capacity(inputs.len());
+
+    for (idx, item) in inputs.iter().enumerate() {
+        let src = PathBuf::from(item);
+        if is_macos_protected_user_folder(&src, home)
+            && src.is_file()
+            && let Some(fname) = src.file_name()
+        {
+            if !staged_any {
+                prune_old_staging_dirs(&root);
+            }
+            let dir = root.join(format!("{unix_ms}_{pid}_{idx}"));
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let dst = dir.join(fname);
+                if std::fs::copy(&src, &dst).is_ok() {
+                    staged_any = true;
+                    out_paths.push(dst.to_string_lossy().to_string());
+                    continue;
+                }
+            }
+        }
+        out_paths.push(item.clone());
+    }
+
+    if !staged_any {
+        return raw.to_string();
+    }
+    if is_json {
+        serde_json::to_string(&out_paths).unwrap_or_else(|_| raw.to_string())
+    } else {
+        out_paths.join("\n")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stage_paste_files_for_daemon(raw: &str) -> String {
+    let home = home_dir_path();
+    stage_paste_files_with_roots(raw, home.as_deref(), None)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stage_paste_files_for_daemon(raw: &str) -> String {
+    raw.to_string()
 }
 
 fn json_result(val: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
@@ -208,6 +345,10 @@ pub struct PasteParams {
     pub format: Option<PasteFormat>,
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub screenshot_id: Option<String>,
+    pub selector: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -222,8 +363,20 @@ pub struct ScrollParams {
     pub target: TargetId,
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
+    /// Target X pixel coordinate in the referenced `screenshot_id` image.
+    pub x: Option<f64>,
+    /// Target Y pixel coordinate in the referenced `screenshot_id` image.
+    pub y: Option<f64>,
+    /// Fresh `screenshot_id` from `observe` (required when passing `x` and `y`).
+    pub screenshot_id: Option<String>,
+    pub selector: Option<String>,
+    /// Explicit scroll direction: `"up"` (toward top/newer items), `"down"` (toward bottom/older items), `"left"`, or `"right"`. Recommended to avoid sign ambiguity.
+    pub direction: Option<String>,
+    /// Pages to scroll: positive (`+1`) scrolls UP toward top; negative (`-1`, default) scrolls DOWN toward bottom.
     pub page: Option<f64>,
+    /// Horizontal pixel delta (DOM `deltaX` convention: `-dx` left, `+dx` right).
     pub dx: Option<f64>,
+    /// Vertical pixel delta (DOM `deltaY` convention across desktop & browser: `-dy` scrolls UP toward top, `+dy` scrolls DOWN toward bottom).
     pub dy: Option<f64>,
 }
 
@@ -379,7 +532,7 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if p.ref_id.is_some() || p.x.is_some() || p.selector.is_some() {
+        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
             Some(build_locator(
                 p.ref_id,
                 p.snapshot_id,
@@ -431,26 +584,36 @@ impl AnyCuMcpServer {
         json_result(&resp)
     }
 
-    #[tool(description = "Clipboard-guarded background paste supporting Unicode/CJK/Markdown/HTML without overwriting user's newer copies.")]
+    #[tool(description = "Clipboard-guarded background paste supporting Unicode/CJK/Markdown/HTML/files without overwriting user's newer copies. Optionally focuses a grounded ref or (x, y, screenshot_id) point before pasting.")]
     async fn paste(
         &self,
         Parameters(p): Parameters<PasteParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if let (Some(r), Some(s)) = (p.ref_id, p.snapshot_id) {
-            Some(TargetLocator::Ref {
-                ref_id: r,
-                snapshot_id: SnapshotId(s),
-            })
+        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
+            Some(build_locator(
+                p.ref_id,
+                p.snapshot_id,
+                p.x,
+                p.y,
+                p.screenshot_id,
+                p.selector,
+            )?)
         } else {
             None
+        };
+        let format = p.format.unwrap_or_default();
+        let text = if format == PasteFormat::Files {
+            stage_paste_files_for_daemon(&p.text)
+        } else {
+            p.text
         };
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::Paste {
                     target: p.target,
                     locator,
-                    text: p.text,
-                    format: p.format.unwrap_or_default(),
+                    text,
+                    format,
                 },
             })
             .await?;
@@ -473,27 +636,34 @@ impl AnyCuMcpServer {
         json_result(&resp)
     }
 
-    #[tool(description = "Scroll a background window or browser tab by page count (+up/-down) or pixel deltas.")]
+    #[tool(description = "Scroll a background window or browser tab (`direction: 'up'|'down'|'left'|'right'`, `page: +1 up / -1 down`, or `dy: -px up / +px down`), optionally at a grounded ref or (x, y, screenshot_id) point.")]
     async fn scroll(
         &self,
         Parameters(p): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if let (Some(r), Some(s)) = (p.ref_id, p.snapshot_id) {
-            Some(TargetLocator::Ref {
-                ref_id: r,
-                snapshot_id: SnapshotId(s),
-            })
+        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
+            Some(build_locator(
+                p.ref_id,
+                p.snapshot_id,
+                p.x,
+                p.y,
+                p.screenshot_id,
+                p.selector,
+            )?)
         } else {
             None
         };
+        let (page, dx, dy) =
+            normalize_scroll_axes(p.direction.as_deref(), p.page, p.dx, p.dy)
+                .map_err(|msg| McpError::invalid_params(msg, None))?;
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::Scroll {
                     target: p.target,
                     locator,
-                    page: p.page,
-                    dx: p.dx,
-                    dy: p.dy,
+                    page,
+                    dx,
+                    dy,
                 },
             })
             .await?;
@@ -623,7 +793,9 @@ impl AnyCuMcpServer {
                     serde_json::to_string_pretty(&payload).unwrap_or_default(),
                 ));
                 for b64 in images_png_base64 {
-                    blocks.push(ContentBlock::image(b64, "image/png"));
+                    if let Some((clean_b64, mime)) = sanitize_inline_image_base64(&b64) {
+                        blocks.push(ContentBlock::image(clean_b64, mime));
+                    }
                 }
                 if ok {
                     Ok(CallToolResult::success(blocks))
@@ -701,5 +873,93 @@ impl ServerHandler for AnyCuMcpServer {
             }
             other => Err(McpError::resource_not_found(other.to_string(), None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anycu_core::sanitize_inline_image_base64;
+
+    #[test]
+    fn mcp_script_image_sanitizer_strips_data_uri_infers_magic_mime_and_drops_garbage() {
+        assert_eq!(
+            sanitize_inline_image_base64("data:image/jpeg;base64,/9j/4AAQ"),
+            Some(("/9j/4AAQ".to_string(), "image/jpeg"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("/9j/4AAQ"),
+            Some(("/9j/4AAQ".to_string(), "image/jpeg"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("iVBORw0KGgo="),
+            Some(("iVBORw0KGgo=".to_string(), "image/png"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("UklGRh4="),
+            Some(("UklGRh4=".to_string(), "image/webp"))
+        );
+        assert_eq!(sanitize_inline_image_base64("截图失败"), None);
+        assert_eq!(sanitize_inline_image_base64("not-a-valid-image"), None);
+        assert_eq!(sanitize_inline_image_base64("   "), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stage_paste_files_preserves_cjk_basename_and_leaves_unprotected_paths_untouched() {
+        let base = std::env::temp_dir().join(format!("anycu_stage_test_{}", std::process::id()));
+        let fake_home = base.join("home");
+        let downloads = fake_home.join("Downloads");
+        let outside = base.join("outside");
+        let staging_root = fake_home.join(".anycu").join("paste-staging");
+        std::fs::create_dir_all(&downloads).expect("create fake Downloads");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+
+        let protected_file = downloads.join("交友与维持长期友谊最佳实践教学指南.docx");
+        let outside_file = outside.join("plain.txt");
+        std::fs::write(&protected_file, b"docx payload").expect("write protected file");
+        std::fs::write(&outside_file, b"outside payload").expect("write outside file");
+
+        // Single protected file -> staged copy with identical CJK basename
+        let staged_single = super::stage_paste_files_with_roots(
+            &protected_file.to_string_lossy(),
+            Some(&fake_home),
+            Some(&staging_root),
+        );
+        let staged_path = std::path::PathBuf::from(&staged_single);
+        assert!(staged_path.starts_with(&staging_root));
+        assert_eq!(
+            staged_path.file_name().and_then(|n| n.to_str()),
+            Some("交友与维持长期友谊最佳实践教学指南.docx")
+        );
+        assert_eq!(
+            std::fs::read(&staged_path).expect("read staged file"),
+            b"docx payload"
+        );
+
+        // JSON array containing protected + unprotected files -> only protected path staged
+        let json_in = serde_json::to_string(&vec![
+            protected_file.to_string_lossy().to_string(),
+            outside_file.to_string_lossy().to_string(),
+        ])
+        .expect("serialize json input");
+        let staged_json = super::stage_paste_files_with_roots(
+            &json_in,
+            Some(&fake_home),
+            Some(&staging_root),
+        );
+        let parsed: Vec<String> = serde_json::from_str(&staged_json).expect("parse json output");
+        assert_eq!(parsed.len(), 2);
+        assert!(std::path::Path::new(&parsed[0]).starts_with(&staging_root));
+        assert_eq!(parsed[1], outside_file.to_string_lossy());
+
+        // Single unprotected file -> untouched
+        let untouched = super::stage_paste_files_with_roots(
+            &outside_file.to_string_lossy(),
+            Some(&fake_home),
+            Some(&staging_root),
+        );
+        assert_eq!(untouched, outside_file.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

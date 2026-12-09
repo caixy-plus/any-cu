@@ -5,7 +5,7 @@ use anycu_browser::BrowserManager;
 use anycu_core::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AppInfo, ChannelKind,
     DaemonRequest, DaemonResponse, GridSignature, ObservationMode, PermissionKind, PermissionStatus,
-    Rect, SystemPermissionsReport, TargetId, TargetLocator, UiNode, UiTree, WindowInfo,
+    Point, Rect, SystemPermissionsReport, TargetId, TargetLocator, UiNode, UiTree, WindowInfo,
     WorkspaceAction,
 };
 use anycu_daemon::{
@@ -1051,4 +1051,256 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
         *backend.calls.lock().unwrap(),
         vec![ActionChannelPreference::Auto, ActionChannelPreference::BgMsg]
     );
+}
+
+#[tokio::test]
+async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_reject_ungrounded_scroll() {
+    #[derive(Clone)]
+    struct RecordedCall {
+        rect: Option<Rect>,
+        drag: Option<(Point, Point)>,
+    }
+
+    struct CoordsCaptureBackend {
+        recorded: std::sync::Mutex<Vec<RecordedCall>>,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for CoordsCaptureBackend {
+        async fn list_apps(&self, _: bool) -> Result<Vec<AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        fn window_bounds(&self, _: u64) -> Option<Rect> {
+            Some(Rect {
+                x: 0.0,
+                y: 34.0,
+                width: 1512.0,
+                height: 891.0,
+            })
+        }
+        async fn launch_app_background(&self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        async fn observe_window(
+            &self,
+            _pid: u32,
+            _window_id: u64,
+            _mode: ObservationMode,
+            crop: Option<Rect>,
+            _include_raw_rgba: bool,
+        ) -> Result<DesktopObserveData, PlatformError> {
+            let (w, h) = if crop.is_some() {
+                (1200, 1000)
+            } else {
+                (1280, 754)
+            };
+            Ok(DesktopObserveData {
+                tree: None,
+                png_bytes: Some(vec![0x89, b'P', b'N', b'G']),
+                image_mime: Some("image/png".into()),
+                rgba_bytes: None,
+                width: w,
+                height: h,
+                screen_locked: false,
+                window_minimized: false,
+            })
+        }
+        async fn execute_action(
+            &self,
+            req: &ActionRequest,
+            _: Option<&str>,
+            resolved_rect: Option<Rect>,
+        ) -> ActionReceipt {
+            let mut guard = self.recorded.lock().unwrap();
+            match req {
+                ActionRequest::Click { .. } | ActionRequest::Scroll { .. } => {
+                    guard.push(RecordedCall {
+                        rect: resolved_rect,
+                        drag: None,
+                    });
+                }
+                ActionRequest::Drag { from, to, .. } => {
+                    guard.push(RecordedCall {
+                        rect: resolved_rect,
+                        drag: Some((*from, *to)),
+                    });
+                }
+                _ => {}
+            }
+            ActionReceipt::success(ChannelKind::BgMsg, 1, true)
+        }
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport { items: vec![] }
+        }
+        fn open_permission_settings(&self, _: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn request_system_permission(&self, _: PermissionKind) -> bool {
+            true
+        }
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+    }
+
+    let backend = Arc::new(CoordsCaptureBackend {
+        recorded: std::sync::Mutex::new(Vec::new()),
+    });
+    let engine = AnyCuEngine::new(
+        backend.clone(),
+        Arc::new(BrowserManager::new()),
+        Arc::new(MockWorkspaceProvider),
+    );
+    let target = TargetId::DesktopWindow {
+        app_id: "com.tencent.xinWeChat".into(),
+        pid: 77723,
+        window_id: 48024,
+    };
+
+    // 1) Scaled full-window frame (1280x754 covering (0, 34, 1512x891)).
+    let DaemonResponse::Observed(obs_full) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Image,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: true,
+            offset: 0,
+            limit: 120,
+            fast_jpeg: true,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("expected Observed");
+    };
+    let full_shot = obs_full.screenshot_id.expect("screenshot_id");
+
+    let click_resp = engine
+        .dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target: target.clone(),
+                locator: TargetLocator::Coords {
+                    x: 640.0,
+                    y: 377.0,
+                    screenshot_id: full_shot.clone(),
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: Default::default(),
+            },
+        })
+        .await;
+    assert!(matches!(click_resp, DaemonResponse::Action(r) if r.ok));
+
+    let scroll_resp = engine
+        .dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Scroll {
+                target: target.clone(),
+                locator: Some(TargetLocator::Coords {
+                    x: 160.0,
+                    y: 377.0,
+                    screenshot_id: full_shot,
+                }),
+                page: Some(1.0),
+                dx: None,
+                dy: Some(300.0),
+            },
+        })
+        .await;
+    assert!(matches!(scroll_resp, DaemonResponse::Action(r) if r.ok));
+
+    // 2) Cropped Retina 2x frame (1200x1000 covering crop (100, 100, 600x500) -> screen (100, 134, 600x500)).
+    let DaemonResponse::Observed(obs_crop) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Image,
+            view: Default::default(),
+            filter: None,
+            rect: Some(Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 600.0,
+                height: 500.0,
+            }),
+            disable_diff: true,
+            offset: 0,
+            limit: 120,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("expected Observed");
+    };
+    let crop_shot = obs_crop.screenshot_id.expect("crop screenshot_id");
+
+    let drag_resp = engine
+        .dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Drag {
+                target: target.clone(),
+                from: Point { x: 200.0, y: 100.0 },
+                to: Point { x: 400.0, y: 300.0 },
+                screenshot_id: crop_shot,
+                steps: 10,
+            },
+        })
+        .await;
+    assert!(matches!(drag_resp, DaemonResponse::Action(r) if r.ok));
+
+    let calls = backend.recorded.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    let click_rect = calls[0].rect.expect("click resolved_rect");
+    assert!((click_rect.x - 756.0).abs() < 0.01);
+    assert!((click_rect.y - (34.0 + 445.5)).abs() < 0.01);
+
+    let scroll_rect = calls[1].rect.expect("scroll resolved_rect");
+    assert!((scroll_rect.x - 189.0).abs() < 0.01);
+    assert!((scroll_rect.y - (34.0 + 445.5)).abs() < 0.01);
+
+    let (from_pt, to_pt) = calls[2].drag.expect("drag points");
+    assert!((from_pt.x - 200.0).abs() < 0.01);
+    assert!((from_pt.y - 184.0).abs() < 0.01);
+    assert!((to_pt.x - 300.0).abs() < 0.01);
+    assert!((to_pt.y - 284.0).abs() < 0.01);
+
+    // 3) Ungrounded scroll with x/y missing screenshot_id inside run_script must fail receipt with error.
+    let script_resp = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: r#"
+                return await anycu.scroll({
+                    target: { kind: 'desktop_window', app_id: 'com.tencent.xinWeChat', pid: 77723, window_id: 48024 },
+                    x: 200,
+                    y: 400,
+                    dy: 300
+                });
+            "#
+            .into(),
+            scope: Some("cell".into()),
+            timeout_ms: Some(3000),
+        })
+        .await;
+    match script_resp {
+        DaemonResponse::ScriptResult { ok, value, meta, .. } => {
+            assert!(ok);
+            assert_eq!(value["ok"], serde_json::json!(false));
+            assert_eq!(meta.receipts.len(), 1);
+            assert!(!meta.receipts[0].ok);
+            assert!(
+                meta.receipts[0]
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("screenshot_id")
+            );
+        }
+        other => panic!("expected ScriptResult, got {other:?}"),
+    }
 }

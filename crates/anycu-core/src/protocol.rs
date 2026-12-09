@@ -303,6 +303,8 @@ pub struct ScriptReceipt {
     pub elapsed_ms: u64,
     pub ok: bool,
     pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -503,4 +505,188 @@ pub enum HudEvent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DaemonEvent {
     Hud(HudEvent),
+}
+
+/// Normalized `(page, dx, dy)` scroll axes in unified DOM `deltaX`/`deltaY` direction.
+pub type NormalizedScrollAxes = (Option<f64>, Option<f64>, Option<f64>);
+
+/// Normalizes optional `direction` (`"up" | "down" | "left" | "right"`) into `(page, dx, dy)`
+/// using the unified cross-platform convention:
+/// - `page > 0` scrolls UP toward top, `page < 0` scrolls DOWN toward bottom
+/// - `dy < 0` scrolls UP toward top, `dy > 0` scrolls DOWN toward bottom (DOM `deltaY` convention)
+/// - `dx < 0` scrolls LEFT, `dx > 0` scrolls RIGHT (DOM `deltaX` convention)
+pub fn normalize_scroll_axes(
+    direction: Option<&str>,
+    page: Option<f64>,
+    dx: Option<f64>,
+    dy: Option<f64>,
+) -> Result<NormalizedScrollAxes, String> {
+    let Some(dir_raw) = direction.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((page, dx, dy));
+    };
+    let mag = dy
+        .or(dx)
+        .map(f64::abs)
+        .filter(|v| *v > 0.0)
+        .or_else(|| page.map(|p| p.abs() * 400.0).filter(|v| *v > 0.0))
+        .unwrap_or(480.0);
+    match dir_raw.to_ascii_lowercase().as_str() {
+        "up" => Ok((None, Some(dx.unwrap_or(0.0)), Some(-mag))),
+        "down" => Ok((None, Some(dx.unwrap_or(0.0)), Some(mag))),
+        "left" => Ok((None, Some(-mag), Some(dy.unwrap_or(0.0)))),
+        "right" => Ok((None, Some(mag), Some(dy.unwrap_or(0.0)))),
+        other => Err(format!(
+            "invalid scroll direction `{other}`: expected \"up\", \"down\", \"left\", or \"right\""
+        )),
+    }
+}
+
+fn is_valid_base64_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || bytes.len() % 4 == 1 {
+        return false;
+    }
+    let mut padding = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return false;
+            }
+            if idx < bytes.len().saturating_sub(2) {
+                return false;
+            }
+        } else {
+            if padding > 0 {
+                return false;
+            }
+            if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+                return false;
+            }
+        }
+    }
+    if padding > 0 && !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    true
+}
+
+/// Strip optional `data:<mime>;base64,` URI prefixes and ASCII whitespace, validate base64 syntax,
+/// and verify the image magic header, returning `(clean_base64, mime_type)`.
+pub fn sanitize_inline_image_base64(raw: &str) -> Option<(String, &'static str)> {
+    let trimmed = raw.trim();
+    let trimmed_bytes = trimmed.as_bytes();
+    let (declared_mime, payload) =
+        if trimmed_bytes.len() >= 5 && trimmed_bytes[..5].eq_ignore_ascii_case(b"data:") {
+            let lower = trimmed.to_ascii_lowercase();
+            let idx = lower.find(";base64,")?;
+            let header = lower[5..idx]
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (Some(header), &trimmed[idx + ";base64,".len()..])
+        } else {
+            (None, trimmed)
+        };
+
+    let cleaned: String = payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if !is_valid_base64_str(&cleaned) {
+        return None;
+    }
+
+    let mime = if cleaned.starts_with("/9j/") {
+        "image/jpeg"
+    } else if cleaned.starts_with("iVBOR") {
+        "image/png"
+    } else if cleaned.starts_with("UklGR") {
+        "image/webp"
+    } else if cleaned.starts_with("R0lGOD") {
+        "image/gif"
+    } else if cleaned.starts_with("Qk0")
+        || cleaned.starts_with("Qk1")
+        || cleaned.starts_with("Qk2")
+        || cleaned.starts_with("Qk3")
+    {
+        "image/bmp"
+    } else if declared_mime.as_deref() == Some("image/svg+xml")
+        && (cleaned.starts_with("PHN2Zw")
+            || cleaned.starts_with("PHN2Zy")
+            || cleaned.starts_with("PHN2Zz")
+            || cleaned.starts_with("PD94bWw"))
+    {
+        "image/svg+xml"
+    } else {
+        return None;
+    };
+
+    Some((cleaned, mime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_scroll_axes, sanitize_inline_image_base64};
+
+    #[test]
+    fn normalize_scroll_axes_unifies_directions_and_magnitudes() {
+        assert_eq!(
+            normalize_scroll_axes(Some("up"), None, None, Some(1500.0)).unwrap(),
+            (None, Some(0.0), Some(-1500.0))
+        );
+        assert_eq!(
+            normalize_scroll_axes(Some("down"), Some(2.0), None, None).unwrap(),
+            (None, Some(0.0), Some(800.0))
+        );
+        assert_eq!(
+            normalize_scroll_axes(Some("left"), None, Some(300.0), None).unwrap(),
+            (None, Some(-300.0), Some(0.0))
+        );
+        assert_eq!(
+            normalize_scroll_axes(None, Some(1.0), None, None).unwrap(),
+            (Some(1.0), None, None)
+        );
+        assert!(normalize_scroll_axes(Some("diagonal"), None, None, None).is_err());
+    }
+
+    #[test]
+    fn sanitize_inline_image_base64_validates_magic_strips_prefix_and_avoids_utf8_panic() {
+        assert_eq!(
+            sanitize_inline_image_base64("data:image/png;base64,/9j/4AAQ\nSkZJ"),
+            Some(("/9j/4AAQSkZJ".to_string(), "image/jpeg"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("iVBORw0KGgo="),
+            Some(("iVBORw0KGgo=".to_string(), "image/png"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("UklGRh4="),
+            Some(("UklGRh4=".to_string(), "image/webp"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("R0lGODlh"),
+            Some(("R0lGODlh".to_string(), "image/gif"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("Qk06AAAA"),
+            Some(("Qk06AAAA".to_string(), "image/bmp"))
+        );
+        assert_eq!(
+            sanitize_inline_image_base64("data:image/svg+xml;base64,PHN2Zz4="),
+            Some(("PHN2Zz4=".to_string(), "image/svg+xml"))
+        );
+
+        // Multi-byte UTF-8 strings must never panic and must return None.
+        assert_eq!(sanitize_inline_image_base64("截图失败"), None);
+        assert_eq!(sanitize_inline_image_base64("你好世界"), None);
+
+        // Invalid base64, non-image payloads, and malformed data URIs must be rejected.
+        assert_eq!(sanitize_inline_image_base64("not-a-valid-image-at-all"), None);
+        assert_eq!(sanitize_inline_image_base64("AAAAAAAA"), None);
+        assert_eq!(sanitize_inline_image_base64("data:image/png,iVBORw0KGgo="), None);
+        assert_eq!(sanitize_inline_image_base64("   "), None);
+    }
 }
