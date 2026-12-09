@@ -19,11 +19,12 @@ use crate::commands::{
     AppUiState, PreviewFramePayload, encode_rgba_to_png_base64, open_or_focus_dashboard,
     tick_handoff_impl,
 };
-use crate::hud_state::{HUD_COLLAPSED_HEIGHT, HUD_WIDTH, RecentActionRow};
-use crate::panel_ext::{
-    configure_nonactivating_floating_panel, configure_privacy_curtain_window,
-    position_hud_top_right, set_hud_visible_animated,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::hud_state::{HUD_COLLAPSED_HEIGHT, HUD_WIDTH};
+use crate::hud_state::RecentActionRow;
+#[cfg(not(target_os = "macos"))]
+use crate::panel_ext::{configure_nonactivating_floating_panel, position_hud_top_right};
+use crate::panel_ext::{configure_privacy_curtain_window, set_hud_visible_animated};
 
 pub use mcp_snippets::{McpClientKind, render_mcp_config_json};
 
@@ -87,25 +88,28 @@ pub fn run_gui_app(engine: Arc<AnyCuEngine>, open_dashboard_on_start: bool) {
                 .expect("initialize system tray icon");
             *state.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray_handles);
 
-            // Non-activating floating HUD capsule (hidden when idle -> 0 FPS overhead).
-            let hud_win = WebviewWindowBuilder::new(
-                &handle,
-                "hud",
-                WebviewUrl::App("index.html?view=hud".into()),
-            )
-            .title("anyCu HUD")
-            .inner_size(HUD_WIDTH, HUD_COLLAPSED_HEIGHT)
-            .decorations(false)
-            .transparent(true)
-            .visible(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .build()?;
+            // Non-activating floating HUD capsule (Windows/Linux; macOS uses native menu bar status & ScreenCaptureKit preview).
+            #[cfg(not(target_os = "macos"))]
+            {
+                let hud_win = WebviewWindowBuilder::new(
+                    &handle,
+                    "hud",
+                    WebviewUrl::App("index.html?view=hud".into()),
+                )
+                .title("anyCu HUD")
+                .inner_size(HUD_WIDTH, HUD_COLLAPSED_HEIGHT)
+                .decorations(false)
+                .transparent(true)
+                .visible(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .build()?;
 
-            configure_nonactivating_floating_panel(&hud_win);
-            position_hud_top_right(&hud_win, HUD_WIDTH, HUD_COLLAPSED_HEIGHT);
+                configure_nonactivating_floating_panel(&hud_win);
+                position_hud_top_right(&hud_win, HUD_WIDTH, HUD_COLLAPSED_HEIGHT);
+            }
 
             // Klip Light Glass Control Center Dashboard.
             let initial_tab = if open_dashboard_on_start
@@ -220,6 +224,15 @@ fn tick_idle_checks(app: &AppHandle<Wry>, state: &AppUiState) {
     if let Some(snap) = should_hide {
         if let Some(hud_win) = app.get_webview_window("hud") {
             set_hud_visible_animated(&hud_win, false);
+        }
+        if let Some(tray) = state
+            .tray
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            tray.set_state(HudStateKind::Idle);
+            tray.set_tooltip("anyCu — 零抢占 Computer Use");
         }
         let _ = app.emit("anycu://hud-status", snap);
     }
@@ -354,6 +367,19 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
         } => {
             if let Some(tray) = &tray_opt {
                 tray.set_state(next_state);
+                let tip = match next_state {
+                    HudStateKind::ActiveDesktop | HudStateKind::ActiveBrowser => {
+                        if let Some(lbl) = &target_label {
+                            format!("anyCu · {lbl} · {summary}")
+                        } else {
+                            format!("anyCu · {summary}")
+                        }
+                    }
+                    HudStateKind::PermissionAlert => format!("anyCu · {summary}"),
+                    HudStateKind::Paused => "anyCu — 已暂停".into(),
+                    HudStateKind::Idle => "anyCu — 零抢占 Computer Use".into(),
+                };
+                tray.set_tooltip(&tip);
             }
             let (became_visible, snap) = {
                 let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());

@@ -22,7 +22,6 @@ import type {
   BrowserActionResult,
   DashboardTab,
   DetectedBrowserSummary,
-  McpClientInfo,
   PermissionKind,
   ProbeResultPayload,
   RecentActionRow,
@@ -67,8 +66,7 @@ export function DashboardApp({
   const [targets, setTargets] = useState<TargetSummary[]>([]);
   const [loadingTargets, setLoadingTargets] = useState(false);
   const [targetFilter, setTargetFilter] = useState<TargetFilter>("all");
-  const [mcpClients, setMcpClients] = useState<McpClientInfo[]>([]);
-  const [selectedMcpId, setSelectedMcpId] = useState("antigravity");
+  const [mcpConfigJson, setMcpConfigJson] = useState("");
   const [recentRows, setRecentRows] = useState<RecentActionRow[]>([]);
   const [notice, setNotice] = useState<{
     text: string;
@@ -133,10 +131,7 @@ export function DashboardApp({
         setHudState(boot.hud_state);
         setPermissions(boot.permissions);
         setBrowsers(boot.browsers);
-        setMcpClients(boot.mcp_clients);
-        if (boot.mcp_clients.length > 0) {
-          setSelectedMcpId((cur) => cur || boot.mcp_clients[0].id);
-        }
+        setMcpConfigJson(boot.mcp_config_json);
         setRecentRows(boot.hud.recent_rows ?? []);
       })
       .catch(() => {});
@@ -303,16 +298,9 @@ export function DashboardApp({
             handleEmergencyStop();
             return;
           case "c":
-            if (activeTab === "mcp") {
-              const client =
-                mcpClients.find((c) => c.id === selectedMcpId) ?? mcpClients[0];
-              if (client) {
-                ev.preventDefault();
-                handleCopyText(
-                  client.snippet,
-                  `已复制 ${client.label} MCP 配置到剪贴板 ✓`
-                );
-              }
+            if (activeTab === "mcp" && !window.getSelection()?.toString() && mcpConfigJson) {
+              ev.preventDefault();
+              handleCopyText(mcpConfigJson, "已复制 MCP 配置到剪贴板 ✓");
             }
             return;
         }
@@ -341,8 +329,7 @@ export function DashboardApp({
     handleProbeAll,
     handleRefreshTargets,
     handleTogglePause,
-    mcpClients,
-    selectedMcpId,
+    mcpConfigJson,
     switchTab,
   ]);
 
@@ -448,6 +435,7 @@ export function DashboardApp({
         <div key={activeTab} className={`${tabSlideClass} h-full w-full`}>
           {activeTab === "overview" && (
             <OverviewTab
+              isMacos={isMacOs}
               paused={paused}
               privacyCurtain={privacyCurtainActive}
               permissions={permissions}
@@ -479,6 +467,7 @@ export function DashboardApp({
           )}
           {activeTab === "targets" && (
             <TargetsTab
+              isMacos={isMacOs}
               browsers={browsers}
               filteredTargets={filteredTargets}
               targetFilter={targetFilter}
@@ -491,14 +480,9 @@ export function DashboardApp({
           )}
           {activeTab === "mcp" && (
             <McpTab
-              clients={mcpClients}
-              selectedClientId={selectedMcpId}
-              onSelectClient={setSelectedMcpId}
-              onCopyConfig={(c) =>
-                handleCopyText(
-                  c.snippet,
-                  `已复制 ${c.label} MCP 配置到剪贴板 ✓`
-                )
+              configJson={mcpConfigJson}
+              onCopyConfig={(json) =>
+                handleCopyText(json, "已复制 MCP 配置到剪贴板 ✓")
               }
             />
           )}

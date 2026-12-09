@@ -8,6 +8,7 @@ import type {
 import { channelBadge } from "../types";
 
 interface OverviewTabProps {
+  isMacos?: boolean;
   paused: boolean;
   privacyCurtain: boolean;
   permissions: SystemPermissionsReport;
@@ -27,6 +28,7 @@ const INVARIANTS = [
 ];
 
 export function OverviewTab({
+  isMacos = false,
   paused,
   privacyCurtain,
   permissions,
@@ -194,7 +196,9 @@ export function OverviewTab({
 
           {recentRows.length === 0 ? (
             <div className="px-[14px] py-[22px] text-center text-[11.5px] leading-[1.5] text-[#64748b]">
-              暂无执行记录。智能体通过 MCP 发起操作时，右上角悬浮胶囊会自动浮现，完成后 4 秒自动隐去。
+              {isMacos
+                ? "暂无执行记录。智能体通过 MCP 发起操作时，可通过 macOS 系统状态栏图标及系统录屏预览查看实时状态。"
+                : "暂无执行记录。智能体通过 MCP 发起操作时，右上角悬浮胶囊会自动浮现，完成后 4 秒自动隐去。"}
             </div>
           ) : (
             recentRows.slice(0, 5).map((row, idx) => (

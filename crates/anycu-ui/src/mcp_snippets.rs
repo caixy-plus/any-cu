@@ -53,6 +53,19 @@ impl McpClientKind {
     }
 }
 
+pub fn render_universal_mcp_config_json(binary_path: &Path) -> String {
+    let exe = binary_path.to_string_lossy();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "anycu": {
+                "command": exe.as_ref(),
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
 pub fn render_mcp_config_json(client: McpClientKind, binary_path: &Path) -> String {
     let exe = binary_path.to_string_lossy();
     match client {
@@ -70,27 +83,9 @@ pub fn render_mcp_config_json(client: McpClientKind, binary_path: &Path) -> Stri
         }))
         .unwrap_or_default(),
         McpClientKind::Claude | McpClientKind::Cursor | McpClientKind::Antigravity => {
-            serde_json::to_string_pretty(&serde_json::json!({
-                "mcpServers": {
-                    "anycu": {
-                        "command": exe.as_ref(),
-                        "args": ["mcp"]
-                    }
-                }
-            }))
-            .unwrap_or_default()
+            render_universal_mcp_config_json(binary_path)
         }
     }
-}
-
-pub fn detect_mcp_installed(client: McpClientKind) -> bool {
-    let Some(path) = client.config_hint_path() else {
-        return false;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    raw.contains("anycu")
 }
 
 #[cfg(test)]
@@ -100,6 +95,12 @@ mod tests {
     #[test]
     fn generates_valid_snippets_for_all_clients() {
         let bin = Path::new("/usr/local/bin/anycu");
+        let universal: serde_json::Value =
+            serde_json::from_str(&render_universal_mcp_config_json(bin))
+                .expect("universal MCP JSON should parse");
+        assert_eq!(universal["mcpServers"]["anycu"]["command"], "/usr/local/bin/anycu");
+        assert_eq!(universal["mcpServers"]["anycu"]["args"], serde_json::json!(["mcp"]));
+
         assert_eq!(McpClientKind::all().len(), 5);
         for &client in McpClientKind::all() {
             let out = render_mcp_config_json(client, bin);

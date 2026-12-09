@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use crate::hud_state::{
     HUD_COLLAPSED_HEIGHT, HUD_EXPANDED_HEIGHT, HUD_WIDTH, HudRuntimeState, HudSnapshot,
 };
-use crate::mcp_snippets::{McpClientKind, detect_mcp_installed, render_mcp_config_json};
+use crate::mcp_snippets::render_universal_mcp_config_json;
 use crate::panel_ext::{resize_hud_anchored_top, set_hud_visible_animated};
 use crate::tray::TrayHandles;
 
@@ -37,15 +37,6 @@ impl AppUiState {
             tray: Mutex::new(None),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct McpClientInfo {
-    pub id: String,
-    pub label: String,
-    pub hint_path: String,
-    pub installed: bool,
-    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,7 +67,7 @@ pub struct BootstrapState {
     pub summary: String,
     pub permissions: SystemPermissionsReport,
     pub browsers: Vec<BrowserSummaryDto>,
-    pub mcp_clients: Vec<McpClientInfo>,
+    pub mcp_config_json: String,
     pub hud: HudSnapshot,
 }
 
@@ -228,6 +219,9 @@ pub fn emit_hud_status(app: &AppHandle<Wry>, state: &AppUiState) {
 }
 
 pub fn set_hud_expanded_impl(app: &AppHandle<Wry>, state: &AppUiState, expanded: bool) -> bool {
+    let Some(hud_win) = app.get_webview_window("hud") else {
+        return false;
+    };
     let (changed, became_visible, active_target) = {
         let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
         if guard.visibility.expanded == expanded {
@@ -240,17 +234,15 @@ pub fn set_hud_expanded_impl(app: &AppHandle<Wry>, state: &AppUiState, expanded:
         return expanded;
     }
 
-    if let Some(hud_win) = app.get_webview_window("hud") {
-        if became_visible {
-            set_hud_visible_animated(&hud_win, true);
-        }
-        let target_height = if expanded {
-            HUD_EXPANDED_HEIGHT
-        } else {
-            HUD_COLLAPSED_HEIGHT
-        };
-        resize_hud_anchored_top(&hud_win, HUD_WIDTH, target_height);
+    if became_visible {
+        set_hud_visible_animated(&hud_win, true);
     }
+    let target_height = if expanded {
+        HUD_EXPANDED_HEIGHT
+    } else {
+        HUD_COLLAPSED_HEIGHT
+    };
+    resize_hud_anchored_top(&hud_win, HUD_WIDTH, target_height);
 
     state.engine.spawn_dispatch(DaemonRequest::SetPreviewSubscription {
         target: active_target,
@@ -261,6 +253,9 @@ pub fn set_hud_expanded_impl(app: &AppHandle<Wry>, state: &AppUiState, expanded:
 }
 
 pub fn toggle_hud_pinned_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool {
+    let Some(hud_win) = app.get_webview_window("hud") else {
+        return false;
+    };
     let (pinned, vis, need_collapse) = {
         let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
         let was_expanded = guard.visibility.expanded;
@@ -270,9 +265,7 @@ pub fn toggle_hud_pinned_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool 
     if need_collapse {
         set_hud_expanded_impl(app, state, false);
     }
-    if let Some(hud_win) = app.get_webview_window("hud") {
-        set_hud_visible_animated(&hud_win, vis);
-    }
+    set_hud_visible_animated(&hud_win, vis);
     if let Some(tray) = state
         .tray
         .lock()
@@ -286,6 +279,9 @@ pub fn toggle_hud_pinned_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool 
 }
 
 pub fn preview_target_impl(app: &AppHandle<Wry>, state: &AppUiState, target: TargetId) {
+    let Some(hud_win) = app.get_webview_window("hud") else {
+        return;
+    };
     let (became_visible, already_expanded) = {
         let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_target = Some(target.clone());
@@ -296,7 +292,7 @@ pub fn preview_target_impl(app: &AppHandle<Wry>, state: &AppUiState, target: Tar
         };
         (became_visible, guard.visibility.expanded)
     };
-    if became_visible && let Some(hud_win) = app.get_webview_window("hud") {
+    if became_visible {
         set_hud_visible_animated(&hud_win, true);
     }
     if !already_expanded {
@@ -332,37 +328,11 @@ pub fn encode_rgba_to_png_base64(width: u32, height: u32, rgba: Vec<u8>) -> Opti
     Some(BASE64.encode(png_bytes))
 }
 
-fn collect_mcp_clients() -> Vec<McpClientInfo> {
-    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("anycu"));
-    McpClientKind::all()
-        .iter()
-        .map(|&client| {
-            let id = match client {
-                McpClientKind::Antigravity => "antigravity",
-                McpClientKind::Claude => "claude",
-                McpClientKind::Cursor => "cursor",
-                McpClientKind::Codex => "codex",
-                McpClientKind::Opencode => "opencode",
-            };
-            McpClientInfo {
-                id: id.into(),
-                label: client.label().into(),
-                hint_path: client
-                    .config_hint_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "客户端 MCP 配置文件".into()),
-                installed: detect_mcp_installed(client),
-                snippet: render_mcp_config_json(client, &exe),
-            }
-        })
-        .collect()
-}
-
 #[tauri::command]
 pub fn get_bootstrap_state(state: State<'_, AppUiState>) -> BootstrapState {
-    let exe_path = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "anycu".into());
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("anycu"));
+    let exe_path = current_exe.display().to_string();
+    let mcp_config_json = render_universal_mcp_config_json(&current_exe);
     let ipc_socket = if cfg!(windows) {
         "anycu-daemon.sock".to_string()
     } else {
@@ -390,7 +360,7 @@ pub fn get_bootstrap_state(state: State<'_, AppUiState>) -> BootstrapState {
         summary: hud_snap.summary.clone(),
         permissions,
         browsers,
-        mcp_clients: collect_mcp_clients(),
+        mcp_config_json,
         hud: hud_snap,
     }
 }

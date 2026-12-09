@@ -75,14 +75,6 @@ export interface RecentActionRow {
   elapsed_ms: number | null;
 }
 
-export interface McpClientInfo {
-  id: string;
-  label: string;
-  hint_path: string;
-  installed: boolean;
-  snippet: string;
-}
-
 export interface HudSnapshot {
   state: HudStateKind;
   paused: boolean;
@@ -106,7 +98,7 @@ export interface BootstrapState {
   summary: string;
   permissions: SystemPermissionsReport;
   browsers: DetectedBrowserSummary[];
-  mcp_clients: McpClientInfo[];
+  mcp_config_json: string;
   hud: HudSnapshot;
 }
 

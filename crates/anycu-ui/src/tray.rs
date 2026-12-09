@@ -9,7 +9,7 @@ use crate::commands;
 #[derive(Clone)]
 pub struct TrayHandles {
     tray: TrayIcon<Wry>,
-    item_toggle_hud: MenuItem<Wry>,
+    item_toggle_hud: Option<MenuItem<Wry>>,
     item_privacy_curtain: MenuItem<Wry>,
     item_pause: MenuItem<Wry>,
     item_perm_summary: MenuItem<Wry>,
@@ -17,11 +17,17 @@ pub struct TrayHandles {
 
 impl TrayHandles {
     pub fn set_hud_pinned(&self, pinned: bool) {
-        let _ = self.item_toggle_hud.set_text(if pinned {
-            "悬浮胶囊：已固定显示 ✓"
-        } else {
-            "悬浮胶囊：仅工作时自动显示"
-        });
+        if let Some(item) = &self.item_toggle_hud {
+            let _ = item.set_text(if pinned {
+                "悬浮胶囊：已固定显示 ✓"
+            } else {
+                "悬浮胶囊：仅工作时自动显示"
+            });
+        }
+    }
+
+    pub fn set_tooltip(&self, tip: &str) {
+        let _ = self.tray.set_tooltip(Some(tip));
     }
 
     pub fn set_privacy_curtain(&self, enabled: bool) {
@@ -57,14 +63,19 @@ pub fn init_tray(
     let item_open_dashboard =
         MenuItem::with_id(app, "open_dashboard", "打开主控面板", true, None::<&str>)
             .map_err(|e| e.to_string())?;
-    let item_toggle_hud = MenuItem::with_id(
-        app,
-        "toggle_hud",
-        "悬浮胶囊：仅工作时自动显示",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let item_toggle_hud = Some(
+        MenuItem::with_id(
+            app,
+            "toggle_hud",
+            "悬浮胶囊：仅工作时自动显示",
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    #[cfg(target_os = "macos")]
+    let item_toggle_hud: Option<MenuItem<Wry>> = None;
     let item_privacy_curtain = MenuItem::with_id(
         app,
         "toggle_curtain",
@@ -115,9 +126,11 @@ pub fn init_tray(
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
 
-    let menu = MenuBuilder::new(app)
-        .item(&item_open_dashboard)
-        .item(&item_toggle_hud)
+    let mut menu_builder = MenuBuilder::new(app).item(&item_open_dashboard);
+    if let Some(toggle_hud) = &item_toggle_hud {
+        menu_builder = menu_builder.item(toggle_hud);
+    }
+    let menu = menu_builder
         .item(&item_privacy_curtain)
         .item(&item_pause)
         .item(&item_stop_all)

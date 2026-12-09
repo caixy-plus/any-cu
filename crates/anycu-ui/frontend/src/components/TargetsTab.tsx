@@ -7,6 +7,7 @@ import type {
 import { channelBadge, targetKey } from "../types";
 
 interface TargetsTabProps {
+  isMacos?: boolean;
   browsers: DetectedBrowserSummary[];
   filteredTargets: TargetSummary[];
   targetFilter: TargetFilter;
@@ -18,6 +19,7 @@ interface TargetsTabProps {
 }
 
 export function TargetsTab({
+  isMacos = false,
   browsers,
   filteredTargets,
   targetFilter,
@@ -42,7 +44,9 @@ export function TargetsTab({
               在线窗口与无扩展浏览器
             </h1>
             <p className="m-0 text-[11.5px] text-[#64748b]">
-              点「胶囊预览」可把任意后台窗口/菜单栏项调入右上角浮窗
+              {isMacos
+                ? "通过 macOS 系统状态栏录屏指示器可随时预览后台捕获窗口"
+                : "点「胶囊预览」可把任意后台窗口/菜单栏项调入右上角浮窗"}
             </p>
           </div>
           <div className="flex items-center gap-[7px]">
@@ -150,13 +154,15 @@ export function TargetsTab({
                       {sub ? ` — ${sub}` : ""}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onPreviewTarget(t.target)}
-                    className="shrink-0 cursor-pointer rounded-[6px] border border-black/[0.09] bg-white px-[9px] py-[3.5px] text-[11px] text-[#1e293b] transition hover:bg-[#f1f5f9]"
-                  >
-                    胶囊预览
-                  </button>
+                  {!isMacos && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewTarget(t.target)}
+                      className="shrink-0 cursor-pointer rounded-[6px] border border-black/[0.09] bg-white px-[9px] py-[3.5px] text-[11px] text-[#1e293b] transition hover:bg-[#f1f5f9]"
+                    >
+                      胶囊预览
+                    </button>
+                  )}
                 </div>
               );
             })

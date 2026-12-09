@@ -29,7 +29,18 @@ export async function getBootstrapState(): Promise<BootstrapState> {
       summary: "空闲待命中 · 零抢占",
       permissions: { items: [] },
       browsers: [],
-      mcp_clients: [],
+      mcp_config_json: JSON.stringify(
+        {
+          mcpServers: {
+            anycu: {
+              command: "/Applications/anyCu.app/Contents/MacOS/anycu",
+              args: ["mcp"],
+            },
+          },
+        },
+        null,
+        2
+      ),
       hud: {
         state: "idle",
         paused: false,
