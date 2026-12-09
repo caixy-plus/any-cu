@@ -17,9 +17,11 @@ use anycu_daemon::AnyCuEngine;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use tokio::sync::broadcast::error::RecvError;
 
+#[cfg(target_os = "macos")]
+use crate::commands::push_pip_preview_frame;
 use crate::commands::{
-    AppUiState, hide_pip_preview, open_or_focus_dashboard, push_pip_preview_frame, set_pip_paused,
-    show_pip_preview, tick_handoff_impl,
+    AppUiState, hide_pip_preview, open_or_focus_dashboard, set_pip_paused, show_pip_preview,
+    tick_handoff_impl,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::commands::{PreviewFramePayload, encode_rgba_to_png_base64};
