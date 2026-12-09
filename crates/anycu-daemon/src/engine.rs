@@ -1988,43 +1988,37 @@ impl AnyCuEngine {
                     )
                     .await;
             }
-            let highlight_norm = if let TargetId::DesktopWindow { window_id, .. } = &target
-                && let Some(win_bounds) = self.desktop.window_bounds(*window_id)
-            {
-                let act_rect = resolved_rect
-                    .map(|r| {
-                        if r.width <= 1.0 && r.height <= 1.0 {
-                            Rect {
-                                x: r.x - 14.0,
-                                y: r.y - 14.0,
-                                width: 28.0,
-                                height: 28.0,
-                            }
-                        } else {
-                            r
-                        }
+            let highlight_norm = match &target {
+                TargetId::DesktopWindow { window_id, .. } => self
+                    .desktop
+                    .window_bounds(*window_id)
+                    .and_then(|win_bounds| {
+                        let act_rect = action_coords_rect(&req, resolved_rect);
+                        act_rect.and_then(|r| compute_highlight_norm(win_bounds, r))
+                    }),
+                TargetId::BrowserTab { .. } => {
+                    let tab_bounds = self
+                        .snapshots
+                        .lock()
+                        .await
+                        .latest_screenshot(&target)
+                        .map(|rec| {
+                            rec.view_bounds.unwrap_or_else(|| {
+                                let sf = rec.scale_factor.max(1.0);
+                                Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: f64::from(rec.width) / sf,
+                                    height: f64::from(rec.height) / sf,
+                                }
+                            })
+                        });
+                    tab_bounds.and_then(|tb| {
+                        let act_rect = action_coords_rect(&req, resolved_rect);
+                        act_rect.and_then(|r| compute_highlight_norm(tb, r))
                     })
-                    .or_else(|| match &req {
-                        ActionRequest::Click {
-                            locator: TargetLocator::Coords { x, y, .. },
-                            ..
-                        } => Some(Rect {
-                            x: x - 14.0,
-                            y: y - 14.0,
-                            width: 28.0,
-                            height: 28.0,
-                        }),
-                        ActionRequest::Drag { from, to, .. } => Some(Rect {
-                            x: from.x.min(to.x),
-                            y: from.y.min(to.y),
-                            width: (from.x - to.x).abs().max(8.0),
-                            height: (from.y - to.y).abs().max(8.0),
-                        }),
-                        _ => None,
-                    });
-                act_rect.and_then(|r| compute_highlight_norm(win_bounds, r))
-            } else {
-                None
+                }
+                TargetId::WorkspaceWindow { .. } => None,
             };
             self.preview
                 .set_highlight(Some(target.key()), highlight_norm)
@@ -2934,6 +2928,55 @@ pub fn compute_highlight_norm(window_bounds: Rect, action_rect: Rect) -> Option<
         y: y0,
         width: (x1 - x0).clamp(0.0, 1.0 - x0),
         height: (y1 - y0).clamp(0.0, 1.0 - y0),
+    })
+}
+
+fn action_coords_rect(req: &ActionRequest, resolved_rect: Option<Rect>) -> Option<Rect> {
+    if let Some(r) = resolved_rect {
+        return Some(if r.width <= 1.0 && r.height <= 1.0 {
+            Rect {
+                x: r.x - 14.0,
+                y: r.y - 14.0,
+                width: 28.0,
+                height: 28.0,
+            }
+        } else {
+            r
+        });
+    }
+    let coords = match req {
+        ActionRequest::Click {
+            locator: TargetLocator::Coords { x, y, .. },
+            ..
+        }
+        | ActionRequest::SetValue {
+            locator: TargetLocator::Coords { x, y, .. },
+            ..
+        }
+        | ActionRequest::Select {
+            locator: TargetLocator::Coords { x, y, .. },
+            ..
+        } => Some((*x, *y)),
+        ActionRequest::TypeText {
+            locator: Some(TargetLocator::Coords { x, y, .. }),
+            ..
+        }
+        | ActionRequest::Paste {
+            locator: Some(TargetLocator::Coords { x, y, .. }),
+            ..
+        }
+        | ActionRequest::Scroll {
+            locator: Some(TargetLocator::Coords { x, y, .. }),
+            ..
+        } => Some((*x, *y)),
+        ActionRequest::Drag { to, .. } => Some((to.x, to.y)),
+        _ => None,
+    };
+    coords.map(|(x, y)| Rect {
+        x: x - 14.0,
+        y: y - 14.0,
+        width: 28.0,
+        height: 28.0,
     })
 }
 

@@ -209,6 +209,16 @@ impl SnapshotStore {
         }
     }
 
+    pub fn latest_screenshot(&self, target: &TargetId) -> Option<&ScreenshotRecord> {
+        let key = self.latest_screenshot_by_target.get(&target.key())?;
+        let rec = self.screenshots.get(key)?;
+        if rec.created_at.elapsed() <= self.ttl {
+            Some(rec)
+        } else {
+            None
+        }
+    }
+
     pub fn verify_snapshot(
         &self,
         id: &SnapshotId,

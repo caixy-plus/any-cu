@@ -1929,19 +1929,40 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
         matches!(still_b, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "beta")
     );
 
-    // 6) PreviewHub isolates highlights per target key.
+    // 6) PreviewHub isolates highlights per target key (and keeps concurrent targets independent).
+    engine.preview_hub().set_highlight(None, None).await;
+    let rect_a = Rect {
+        x: 0.1,
+        y: 0.2,
+        width: 0.3,
+        height: 0.4,
+    };
+    let rect_b = Rect {
+        x: 0.5,
+        y: 0.6,
+        width: 0.2,
+        height: 0.2,
+    };
     engine
         .preview_hub()
-        .set_highlight(
-            Some(target_a.key()),
-            Some(Rect {
-                x: 0.1,
-                y: 0.2,
-                width: 0.3,
-                height: 0.4,
-            }),
-        )
+        .set_highlight(Some(target_a.key()), Some(rect_a))
         .await;
-    assert!(engine.preview_hub().highlight_for_target(&target_a.key()).await.is_some());
+    assert_eq!(
+        engine.preview_hub().highlight_for_target(&target_a.key()).await,
+        Some(rect_a)
+    );
     assert!(engine.preview_hub().highlight_for_target(&target_b.key()).await.is_none());
+
+    engine
+        .preview_hub()
+        .set_highlight(Some(target_b.key()), Some(rect_b))
+        .await;
+    assert_eq!(
+        engine.preview_hub().highlight_for_target(&target_a.key()).await,
+        Some(rect_a)
+    );
+    assert_eq!(
+        engine.preview_hub().highlight_for_target(&target_b.key()).await,
+        Some(rect_b)
+    );
 }

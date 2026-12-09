@@ -165,7 +165,6 @@ pub fn show_permission_guide_window(app: &AppHandle<Wry>, kind: PermissionKind) 
 mod mac_pip {
     use std::cell::RefCell;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use anycu_core::PreviewFrame;
     use anycu_daemon::AnyCuEngine;
@@ -177,21 +176,15 @@ mod mac_pip {
         static PIP_PANEL: RefCell<Option<MacOsPipPanel>> = const { RefCell::new(None) };
     }
 
-    pub fn show_on_main(
-        app: &AppHandle<Wry>,
-        engine: Arc<AnyCuEngine>,
-        subscribed: Arc<AtomicBool>,
-        title: String,
-        paused: bool,
-    ) {
+    pub fn show_on_main(app: &AppHandle<Wry>, engine: Arc<AnyCuEngine>) {
         let _ = app.run_on_main_thread(move || {
             let Some(mtm) = objc2::MainThreadMarker::new() else {
                 return;
             };
             PIP_PANEL.with(|slot| {
                 let mut borrow = slot.borrow_mut();
-                let panel = borrow.get_or_insert_with(|| MacOsPipPanel::new(mtm, engine, subscribed));
-                panel.show(&title, paused);
+                let panel = borrow.get_or_insert_with(|| MacOsPipPanel::new(mtm, engine));
+                panel.show();
             });
         });
     }
@@ -201,16 +194,6 @@ mod mac_pip {
             PIP_PANEL.with(|slot| {
                 if let Some(panel) = &*slot.borrow() {
                     panel.update_frame(&frame);
-                }
-            });
-        });
-    }
-
-    pub fn set_paused_on_main(app: &AppHandle<Wry>, paused: bool) {
-        let _ = app.run_on_main_thread(move || {
-            PIP_PANEL.with(|slot| {
-                if let Some(panel) = &*slot.borrow() {
-                    panel.set_paused(paused);
                 }
             });
         });
@@ -230,6 +213,7 @@ mod mac_pip {
 pub fn show_pip_preview(app: &AppHandle<Wry>, state: &AppUiState, title: String, paused: bool) {
     #[cfg(target_os = "macos")]
     {
+        let _ = (title, paused);
         if !state.pip_enabled.load(Ordering::Acquire) {
             return;
         }
@@ -239,13 +223,7 @@ pub fn show_pip_preview(app: &AppHandle<Wry>, state: &AppUiState, title: String,
                 enabled: true,
             });
         }
-        mac_pip::show_on_main(
-            app,
-            Arc::clone(&state.engine),
-            Arc::clone(&state.pip_subscribed),
-            title,
-            paused,
-        );
+        mac_pip::show_on_main(app, Arc::clone(&state.engine));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -269,17 +247,13 @@ pub fn push_pip_preview_frame(app: &AppHandle<Wry>, state: &AppUiState, frame: P
 }
 
 pub fn set_pip_paused(app: &AppHandle<Wry>, paused: bool) {
-    #[cfg(target_os = "macos")]
-    mac_pip::set_paused_on_main(app, paused);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (app, paused);
-    }
+    let _ = (app, paused);
 }
 
 pub fn hide_pip_preview(app: &AppHandle<Wry>, state: &AppUiState) {
     #[cfg(target_os = "macos")]
     {
+        state.engine.preview_hub().set_zoomed_target(None);
         if state.pip_subscribed.swap(false, Ordering::AcqRel) {
             state.engine.spawn_dispatch(DaemonRequest::SetPreviewSubscription {
                 target: None,

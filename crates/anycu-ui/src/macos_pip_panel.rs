@@ -1,155 +1,284 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anycu_core::{DaemonRequest, PreviewFrame, Rect};
+use anycu_core::{PreviewFrame, Rect};
 use anycu_daemon::AnyCuEngine;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControlSize, NSFloatingWindowLevel,
-    NSFont, NSImage, NSImageScaling, NSImageView, NSPanel, NSScreen, NSTextAlignment, NSTextField,
-    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSFloatingWindowLevel, NSImage,
+    NSImageScaling, NSImageView, NSPanel, NSScreen, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{
-    NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+use objc2_foundation::{NSData, NSObjectProtocol, NSPoint, NSRect, NSSize};
+
+use crate::pip_layout::{
+    CARD_HEIGHT, CARD_WIDTH, MAX_STACK_CARDS, PANEL_PAD, PipDeckState, PipRect, PipSceneLayout,
+    encode_rgba_to_bmp_with_pointer, hit_test_card,
 };
 
-const PIP_WIDTH: f64 = 288.0;
-const PIP_HEIGHT: f64 = 188.0;
-const PIP_HEADER_HEIGHT: f64 = 26.0;
+const PULSE_TTL: Duration = Duration::from_millis(2200);
 
-/// Encodes raw top-down `RGBA8` pixels into a top-down 32-bit `BGRA` Windows BMP buffer
-/// (54-byte header + uncompressed BGRA pixels, zero PNG overhead) suitable for instant
-/// `NSImage::initWithData`, stamping a subtle pulse ring centered on `highlight_norm` inside
-/// the preview frame when present (`NO_VIRTUAL_CURSOR_OVERLAY`: strictly inside PiP panel).
-pub(crate) fn encode_rgba_to_bmp_with_pulse(
-    rgba: &[u8],
+struct CachedPreviewFrame {
     width: u32,
     height: u32,
+    rgba: Vec<u8>,
     highlight_norm: Option<Rect>,
-) -> Vec<u8> {
-    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
-        return Vec::new();
-    }
-    let w = width as usize;
-    let h = height as usize;
-    let pixel_bytes = w * h * 4;
-    let total_size = 54 + pixel_bytes;
-    let mut out = Vec::with_capacity(total_size);
+    highlight_changed_at: Instant,
+}
 
-    // BITMAPFILEHEADER (14 bytes)
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(total_size as u32).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
+struct CardSlotViews {
+    wrapper: Retained<NSView>,
+    image_view: Retained<NSImageView>,
+}
 
-    // BITMAPINFOHEADER (40 bytes) — negative height for top-down pixel order
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+struct PipDeckController {
+    engine: Arc<AnyCuEngine>,
+    panel: Retained<NSPanel>,
+    deck: PipDeckState,
+    layout: PipSceneLayout,
+    card_slots: Vec<CardSlotViews>,
+    cached_frames: HashMap<String, CachedPreviewFrame>,
+    drag_down_screen: Option<NSPoint>,
+    drag_start_origin: Option<NSPoint>,
+    drag_hit_target: Option<String>,
+    did_drag: bool,
+}
 
-    // RGBA -> BGRA
-    for chunk in rgba[..pixel_bytes].chunks_exact(4) {
-        out.push(chunk[2]);
-        out.push(chunk[1]);
-        out.push(chunk[0]);
-        out.push(chunk[3]);
-    }
+impl PipDeckController {
+    fn apply_layout(&mut self, mtm: MainThreadMarker) {
+        let screen_rect = visible_screen_for_anchor(mtm, self.deck.anchor);
+        let layout = self.deck.compute_layout(screen_rect);
 
-    if let Some(hl) = highlight_norm {
-        let cx = ((hl.x + hl.width * 0.5).clamp(0.0, 1.0)) * (width as f64);
-        let cy = ((hl.y + hl.height * 0.5).clamp(0.0, 1.0)) * (height as f64);
-        let r_outer = (width.min(height) as f64 * 0.055).clamp(8.0, 18.0);
-        let r_inner = (r_outer - 2.6).max(3.0);
-        let x0 = (cx - r_outer - 1.0).floor().max(0.0) as usize;
-        let x1 = (cx + r_outer + 1.0).ceil().min((width - 1) as f64) as usize;
-        let y0 = (cy - r_outer - 1.0).floor().max(0.0) as usize;
-        let y1 = (cy + r_outer + 1.0).ceil().min((height - 1) as f64) as usize;
-        for py in y0..=y1 {
-            for px in x0..=x1 {
-                let dist = ((px as f64 - cx).powi(2) + (py as f64 - cy).powi(2)).sqrt();
-                if dist >= r_inner && dist <= r_outer {
-                    let off = 54 + (py * w + px) * 4;
-                    // Blend crisp sky-cyan/blue pulse ring (B=255, G=190, R=56)
-                    out[off] = ((out[off] as u16 + 255 * 3) / 4) as u8;
-                    out[off + 1] = ((out[off + 1] as u16 + 190 * 3) / 4) as u8;
-                    out[off + 2] = ((out[off + 2] as u16 + 56 * 3) / 4) as u8;
-                    out[off + 3] = 255;
-                }
+        self.panel.setFrame_display(
+            NSRect::new(
+                NSPoint::new(layout.panel_frame.x, layout.panel_frame.y),
+                NSSize::new(layout.panel_frame.width, layout.panel_frame.height),
+            ),
+            true,
+        );
+
+        let zoomed_key = self.deck.zoomed_target_key().map(str::to_string);
+        for (idx, slot) in self.card_slots.iter().enumerate() {
+            if let Some(card) = layout.cards.get(idx) {
+                let r = card.frame_in_panel;
+                slot.wrapper
+                    .setFrame(NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height)));
+                slot.wrapper.setAlphaValue(card.alpha);
+                slot.wrapper.setHidden(false);
+                slot.image_view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(r.width, r.height),
+                ));
+                let is_zoomed = zoomed_key.as_deref() == Some(card.target_key.as_str());
+                set_card_border_highlight(&slot.image_view, is_zoomed);
+            } else {
+                slot.wrapper.setHidden(true);
             }
+        }
+
+        self.layout = layout;
+    }
+
+    fn render_slot_for_target(&self, target_key: &str) {
+        let Some((slot_idx, _)) = self
+            .layout
+            .cards
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.target_key == target_key)
+        else {
+            return;
+        };
+        let Some(slot) = self.card_slots.get(slot_idx) else {
+            return;
+        };
+        let Some(cached) = self.cached_frames.get(target_key) else {
+            return;
+        };
+        let zoomed = self.deck.zoomed_target_key() == Some(target_key);
+        let show_pulse = cached.highlight_changed_at.elapsed() <= PULSE_TTL;
+        let bmp = encode_rgba_to_bmp_with_pointer(
+            &cached.rgba,
+            cached.width,
+            cached.height,
+            cached.highlight_norm,
+            zoomed,
+            show_pulse,
+        );
+        if bmp.is_empty() {
+            return;
+        }
+        let data = NSData::with_bytes(&bmp);
+        if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &data) {
+            slot.image_view.setImage(Some(&ns_img));
         }
     }
 
-    out
+    fn rerender_all_visible(&self) {
+        let keys: Vec<String> = self
+            .layout
+            .cards
+            .iter()
+            .map(|c| c.target_key.clone())
+            .collect();
+        for key in keys {
+            self.render_slot_for_target(&key);
+        }
+    }
+
+    fn sync_zoomed_to_engine(&self) {
+        self.engine
+            .preview_hub()
+            .set_zoomed_target(self.deck.zoomed_target_key().map(str::to_string));
+    }
 }
 
-pub struct PipActionIvars {
-    engine: Arc<AnyCuEngine>,
-    subscribed: Arc<AtomicBool>,
-    panel: RefCell<Option<Retained<NSPanel>>>,
+pub struct PipDeckViewIvars {
+    ctrl: Rc<RefCell<PipDeckController>>,
 }
 
 define_class!(
-    #[unsafe(super(NSObject))]
+    #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = PipActionIvars]
-    pub struct PipActionTarget;
+    #[ivars = PipDeckViewIvars]
+    pub struct PipDeckView;
 
-    unsafe impl NSObjectProtocol for PipActionTarget {}
+    unsafe impl NSObjectProtocol for PipDeckView {}
 
-    impl PipActionTarget {
-        #[unsafe(method(restoreTucked:))]
-        fn restore_tucked(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            ivars.subscribed.store(false, Ordering::Release);
-            ivars.engine.restore_tucked_windows();
-            ivars.engine.spawn_dispatch(DaemonRequest::SetPreviewSubscription {
-                target: None,
-                enabled: false,
-            });
-            if let Some(panel) = &*ivars.panel.borrow() {
-                panel.orderOut(None);
+    impl PipDeckView {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(shouldDelayWindowOrderingForEvent:))]
+        fn should_delay_window_ordering(&self, _event: &NSEvent) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            let local: NSPoint = unsafe {
+                let superview: *mut NSView = msg_send![self, superview];
+                msg_send![self, convertPoint: point, fromView: superview]
+            };
+            let ctrl = self.ivars().ctrl.borrow();
+            if hit_test_card(&ctrl.layout, local.x, local.y).is_some() {
+                (self as *const Self) as *mut NSView
+            } else {
+                std::ptr::null_mut()
             }
         }
 
-        #[unsafe(method(togglePause:))]
-        fn toggle_pause(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            let next = !ivars.engine.is_paused();
-            ivars
-                .engine
-                .spawn_dispatch(DaemonRequest::SetPaused { paused: next });
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let mtm = MainThreadMarker::from(self);
+            NSApplication::sharedApplication(mtm).preventWindowOrdering();
+
+            let loc_in_win = event.locationInWindow();
+            let local: NSPoint = unsafe { msg_send![self, convertPoint: loc_in_win, fromView: std::ptr::null::<NSView>()] };
+            let screen_pt = NSEvent::mouseLocation();
+
+            let mut ctrl = self.ivars().ctrl.borrow_mut();
+            let panel_origin = ctrl.panel.frame().origin;
+            let hit = hit_test_card(&ctrl.layout, local.x, local.y).map(str::to_string);
+            ctrl.drag_down_screen = Some(screen_pt);
+            ctrl.drag_start_origin = Some(panel_origin);
+            ctrl.drag_hit_target = hit;
+            ctrl.did_drag = false;
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, _event: &NSEvent) {
+            let mtm = MainThreadMarker::from(self);
+            let cur_screen = NSEvent::mouseLocation();
+            let mut ctrl = self.ivars().ctrl.borrow_mut();
+            let (Some(down), Some(start_origin)) = (ctrl.drag_down_screen, ctrl.drag_start_origin)
+            else {
+                return;
+            };
+            let dx = cur_screen.x - down.x;
+            let dy = cur_screen.y - down.y;
+            if !ctrl.did_drag && dx.hypot(dy) < 4.0 {
+                return;
+            }
+            ctrl.did_drag = true;
+
+            let new_origin = NSPoint::new(start_origin.x + dx, start_origin.y + dy);
+            ctrl.panel.setFrameOrigin(new_origin);
+
+            let panel_w = ctrl.panel.frame().size.width;
+            let screen_rect = visible_screen_for_point(mtm, cur_screen);
+            ctrl.deck
+                .set_anchor_from_panel_origin(new_origin.x, new_origin.y, panel_w, screen_rect);
+            let mut updated_layout = ctrl.layout.clone();
+            updated_layout.panel_frame.x = new_origin.x;
+            updated_layout.panel_frame.y = new_origin.y;
+            ctrl.layout = updated_layout;
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            let mtm = MainThreadMarker::from(self);
+            let mut ctrl = self.ivars().ctrl.borrow_mut();
+            let was_drag = ctrl.did_drag;
+            let hit = ctrl.drag_hit_target.take();
+            ctrl.drag_down_screen = None;
+            ctrl.drag_start_origin = None;
+            ctrl.did_drag = false;
+
+            if was_drag {
+                return;
+            }
+            let Some(clicked_key) = hit else {
+                return;
+            };
+            ctrl.deck.on_left_click(&clicked_key);
+            ctrl.sync_zoomed_to_engine();
+            ctrl.apply_layout(mtm);
+            ctrl.rerender_all_visible();
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            let mtm = MainThreadMarker::from(self);
+            NSApplication::sharedApplication(mtm).preventWindowOrdering();
+            let mut ctrl = self.ivars().ctrl.borrow_mut();
+            ctrl.deck.on_right_click();
+            ctrl.sync_zoomed_to_engine();
+            ctrl.apply_layout(mtm);
+            ctrl.rerender_all_visible();
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let mtm = MainThreadMarker::from(self);
+            let delta_y = event.scrollingDeltaY();
+            let mut ctrl = self.ivars().ctrl.borrow_mut();
+            if ctrl.deck.on_scroll_delta(delta_y) {
+                ctrl.sync_zoomed_to_engine();
+                ctrl.apply_layout(mtm);
+                ctrl.rerender_all_visible();
+            }
         }
     }
 );
 
 pub struct MacOsPipPanel {
     panel: Retained<NSPanel>,
-    image_view: Retained<NSImageView>,
-    title_label: Retained<NSTextField>,
-    dot_label: Retained<NSTextField>,
-    pause_btn: Retained<NSButton>,
-    has_positioned: Cell<bool>,
+    ctrl: Rc<RefCell<PipDeckController>>,
 }
 
 impl MacOsPipPanel {
-    pub fn new(
-        mtm: MainThreadMarker,
-        engine: Arc<AnyCuEngine>,
-        subscribed: Arc<AtomicBool>,
-    ) -> Self {
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PIP_WIDTH, PIP_HEIGHT));
+    pub fn new(mtm: MainThreadMarker, engine: Arc<AnyCuEngine>) -> Self {
+        let init_w = CARD_WIDTH + 2.0 * PANEL_PAD;
+        let init_h = CARD_HEIGHT + 2.0 * PANEL_PAD;
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -161,220 +290,217 @@ impl MacOsPipPanel {
         panel.setLevel(NSFloatingWindowLevel);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
+        panel.setHasShadow(false);
         panel.setHidesOnDeactivate(false);
-        panel.setMovableByWindowBackground(true);
+        panel.setMovableByWindowBackground(false);
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
 
-        let content = panel.contentView().expect("NSPanel contentView");
-        content.setWantsLayer(true);
-        unsafe {
-            let layer: *mut AnyObject = msg_send![&*content, layer];
-            if !layer.is_null() {
-                let _: () = msg_send![layer, setCornerRadius: 14.0f64];
-                let _: () = msg_send![layer, setMasksToBounds: true];
-                let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.09, 0.16, 0.94);
-                let cg: *const AnyObject = msg_send![&*bg, CGColor];
-                let _: () = msg_send![layer, setBackgroundColor: cg];
-                let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16);
-                let cg_border: *const AnyObject = msg_send![&*border, CGColor];
-                let _: () = msg_send![layer, setBorderWidth: 1.0f64];
-                let _: () = msg_send![layer, setBorderColor: cg_border];
-            }
+        let deck = PipDeckState::new();
+        let init_screen = visible_screen_for_anchor(mtm, None);
+        let init_layout = deck.compute_layout(init_screen);
+
+        let mut card_slots = Vec::with_capacity(MAX_STACK_CARDS);
+        for _ in 0..MAX_STACK_CARDS {
+            card_slots.push(make_card_slot(mtm));
         }
 
-        let image_view = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PIP_WIDTH, PIP_HEIGHT)),
-        );
-        image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        content.addSubview(&image_view);
-
-        // Translucent compact 26pt top bar overlay
-        let header = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(0.0, PIP_HEIGHT - PIP_HEADER_HEIGHT),
-                NSSize::new(PIP_WIDTH, PIP_HEADER_HEIGHT),
-            ),
-        );
-        header.setWantsLayer(true);
-        unsafe {
-            let layer: *mut AnyObject = msg_send![&*header, layer];
-            if !layer.is_null() {
-                let hbg = NSColor::colorWithSRGBRed_green_blue_alpha(0.05, 0.07, 0.13, 0.78);
-                let cg: *const AnyObject = msg_send![&*hbg, CGColor];
-                let _: () = msg_send![layer, setBackgroundColor: cg];
-            }
-        }
-        content.addSubview(&header);
-
-        let dot_label = make_text(mtm, "●", 10.0, true);
-        dot_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.20, 0.83, 0.60, 1.0,
-        )));
-        dot_label.setFrame(NSRect::new(
-            NSPoint::new(9.0, 6.0),
-            NSSize::new(12.0, 14.0),
-        ));
-        header.addSubview(&dot_label);
-
-        let title_label = make_text(mtm, "anyCu 后台运行中", 11.0, true);
-        title_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.95, 0.97, 1.0, 0.95,
-        )));
-        title_label.setFrame(NSRect::new(
-            NSPoint::new(22.0, 5.0),
-            NSSize::new(152.0, 16.0),
-        ));
-        header.addSubview(&title_label);
-
-        let target_obj = PipActionTarget::alloc(mtm).set_ivars(PipActionIvars {
+        let ctrl = Rc::new(RefCell::new(PipDeckController {
             engine,
-            subscribed,
-            panel: RefCell::new(Some(panel.clone())),
+            panel: panel.clone(),
+            deck,
+            layout: init_layout,
+            card_slots,
+            cached_frames: HashMap::new(),
+            drag_down_screen: None,
+            drag_start_origin: None,
+            drag_hit_target: None,
+            did_drag: false,
+        }));
+
+        let view_obj = PipDeckView::alloc(mtm).set_ivars(PipDeckViewIvars {
+            ctrl: Rc::clone(&ctrl),
         });
-        let target: Retained<PipActionTarget> = unsafe { msg_send![super(target_obj), init] };
+        let deck_view: Retained<PipDeckView> = unsafe { msg_send![super(view_obj), initWithFrame: rect] };
+        {
+            let borrow = ctrl.borrow();
+            for slot in &borrow.card_slots {
+                deck_view.addSubview(&slot.wrapper);
+            }
+        }
+        panel.setContentView(Some(&deck_view));
 
-        let restore_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("还原"),
-                Some(&target),
-                Some(sel!(restoreTucked:)),
-                mtm,
-            )
-        };
-        restore_btn.setBezelStyle(NSBezelStyle::Push);
-        restore_btn.setControlSize(NSControlSize::Mini);
-        restore_btn.setFrame(NSRect::new(
-            NSPoint::new(PIP_WIDTH - 104.0, 4.0),
-            NSSize::new(46.0, 18.0),
-        ));
-        header.addSubview(&restore_btn);
+        Self { panel, ctrl }
+    }
 
-        let pause_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("暂停"),
-                Some(&target),
-                Some(sel!(togglePause:)),
-                mtm,
-            )
-        };
-        pause_btn.setBezelStyle(NSBezelStyle::Push);
-        pause_btn.setControlSize(NSControlSize::Mini);
-        pause_btn.setFrame(NSRect::new(
-            NSPoint::new(PIP_WIDTH - 54.0, 4.0),
-            NSSize::new(46.0, 18.0),
-        ));
-        header.addSubview(&pause_btn);
-
-        // Keep target retained via panel/button lifetime (AppKit target is weak/unretained).
-        std::mem::forget(target);
-
-        Self {
-            panel,
-            image_view,
-            title_label,
-            dot_label,
-            pause_btn,
-            has_positioned: Cell::new(false),
+    pub fn show(&self) {
+        let mtm = MainThreadMarker::from(&*self.panel);
+        let mut ctrl = self.ctrl.borrow_mut();
+        if !ctrl.deck.cards.is_empty() {
+            ctrl.apply_layout(mtm);
+            ctrl.rerender_all_visible();
+            self.panel.orderFrontRegardless();
         }
     }
 
-    pub fn show(&self, title: &str, paused: bool) {
-        self.title_label.setStringValue(&NSString::from_str(title));
-        self.set_paused(paused);
-        if !self.has_positioned.get() {
-            let mtm = MainThreadMarker::from(&*self.panel);
-            if let Some(screen) = NSScreen::mainScreen(mtm) {
-                let visible = screen.visibleFrame();
-                let origin = NSPoint::new(
-                    visible.origin.x + visible.size.width - PIP_WIDTH - 20.0,
-                    visible.origin.y + 20.0,
-                );
-                self.panel.setFrameOrigin(origin);
-            }
-            self.has_positioned.set(true);
+    pub fn update_frame(&self, frame: &PreviewFrame) {
+        let mtm = MainThreadMarker::from(&*self.panel);
+        let key = frame.target.key();
+        let aspect = if frame.height > 0 {
+            Some(f64::from(frame.width) / f64::from(frame.height))
+        } else {
+            None
+        };
+
+        let mut ctrl = self.ctrl.borrow_mut();
+        let now = Instant::now();
+        let prev_highlight = ctrl.cached_frames.get(&key).and_then(|c| c.highlight_norm);
+        let highlight_changed_at = if frame.highlight_norm.is_some()
+            && frame.highlight_norm != prev_highlight
+        {
+            now
+        } else {
+            ctrl.cached_frames
+                .get(&key)
+                .map_or(now, |c| c.highlight_changed_at)
+        };
+
+        ctrl.cached_frames.insert(
+            key.clone(),
+            CachedPreviewFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba.clone(),
+                highlight_norm: frame.highlight_norm,
+                highlight_changed_at,
+            },
+        );
+
+        let layout_changed = ctrl.deck.upsert_active_target(key.clone(), aspect);
+        if layout_changed || ctrl.layout.cards.is_empty() {
+            ctrl.apply_layout(mtm);
+            ctrl.rerender_all_visible();
+        } else {
+            ctrl.render_slot_for_target(&key);
         }
         self.panel.orderFrontRegardless();
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let title = if paused { "继续" } else { "暂停" };
-        self.pause_btn.setTitle(&NSString::from_str(title));
-        let dot_color = if paused {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.44, 0.44, 1.0)
-        } else {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.83, 0.60, 1.0)
-        };
-        self.dot_label.setTextColor(Some(&dot_color));
-    }
-
-    pub fn update_frame(&self, frame: &PreviewFrame) {
-        let bmp = encode_rgba_to_bmp_with_pulse(
-            &frame.rgba,
-            frame.width,
-            frame.height,
-            frame.highlight_norm,
-        );
-        if bmp.is_empty() {
-            return;
-        }
-        let data = NSData::with_bytes(&bmp);
-        if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &data) {
-            self.image_view.setImage(Some(&ns_img));
-        }
-    }
-
     pub fn hide(&self) {
         self.panel.orderOut(None);
+        let mut ctrl = self.ctrl.borrow_mut();
+        ctrl.deck.clear_active_cards();
+        ctrl.cached_frames.clear();
+        ctrl.sync_zoomed_to_engine();
+        for slot in &ctrl.card_slots {
+            slot.wrapper.setHidden(true);
+            slot.image_view.setImage(None);
+        }
+        ctrl.layout.cards.clear();
     }
 }
 
-fn make_text(mtm: MainThreadMarker, text: &str, size: f64, bold: bool) -> Retained<NSTextField> {
-    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let font = if bold {
-        NSFont::boldSystemFontOfSize(size)
-    } else {
-        NSFont::systemFontOfSize(size)
-    };
-    label.setFont(Some(&font));
-    label.setAlignment(NSTextAlignment::Left);
-    label
+fn make_card_slot(mtm: MainThreadMarker) -> CardSlotViews {
+    let frame = NSRect::new(
+        NSPoint::new(PANEL_PAD, PANEL_PAD),
+        NSSize::new(CARD_WIDTH, CARD_HEIGHT),
+    );
+    let wrapper = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    wrapper.setWantsLayer(true);
+    wrapper.setHidden(true);
+    unsafe {
+        let layer: *mut AnyObject = msg_send![&*wrapper, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setMasksToBounds: false];
+            let sh = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 1.0);
+            let cg_sh: *const AnyObject = msg_send![&*sh, CGColor];
+            let _: () = msg_send![layer, setShadowColor: cg_sh];
+            let _: () = msg_send![layer, setShadowOpacity: 0.42f32];
+            let _: () = msg_send![layer, setShadowRadius: 10.0f64];
+            let _: () = msg_send![layer, setShadowOffset: NSSize::new(0.0, -3.0)];
+        }
+    }
+
+    let image_view = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CARD_WIDTH, CARD_HEIGHT)),
+    );
+    image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    image_view.setWantsLayer(true);
+    unsafe {
+        let layer: *mut AnyObject = msg_send![&*image_view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: 14.0f64];
+            let _: () = msg_send![layer, setMasksToBounds: true];
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.08, 0.14, 0.94);
+            let cg_bg: *const AnyObject = msg_send![&*bg, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: cg_bg];
+            let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.22);
+            let cg_border: *const AnyObject = msg_send![&*border, CGColor];
+            let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+            let _: () = msg_send![layer, setBorderColor: cg_border];
+        }
+    }
+    wrapper.addSubview(&image_view);
+
+    CardSlotViews {
+        wrapper,
+        image_view,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_bmp_with_pulse_produces_valid_bgra_bitmap_and_stamps_ring() {
-        let rgba = vec![10u8; 64 * 64 * 4];
-        let bmp = encode_rgba_to_bmp_with_pulse(
-            &rgba,
-            64,
-            64,
-            Some(Rect {
-                x: 0.45,
-                y: 0.45,
-                width: 0.10,
-                height: 0.10,
-            }),
-        );
-        assert_eq!(&bmp[..2], b"BM");
-        assert_eq!(bmp.len(), 54 + 64 * 64 * 4);
-        // Negative height stored in header for top-down orientation.
-        let h_i32 = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
-        assert_eq!(h_i32, -64);
-
-        // Some pixels around the ring radius should be brighter than the flat [10,10,10] base.
-        let has_ring_pixel = bmp[54..]
-            .chunks_exact(4)
-            .any(|px| px[0] > 100 && px[1] > 80);
-        assert!(has_ring_pixel);
+fn set_card_border_highlight(image_view: &NSImageView, zoomed: bool) {
+    unsafe {
+        let layer: *mut AnyObject = msg_send![image_view, layer];
+        if !layer.is_null() {
+            let alpha = if zoomed { 0.34 } else { 0.22 };
+            let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha);
+            let cg_border: *const AnyObject = msg_send![&*border, CGColor];
+            let _: () = msg_send![layer, setBorderColor: cg_border];
+        }
     }
+}
+
+fn nsrect_to_pip(r: NSRect) -> PipRect {
+    PipRect {
+        x: r.origin.x,
+        y: r.origin.y,
+        width: r.size.width,
+        height: r.size.height,
+    }
+}
+
+fn visible_screen_for_point(mtm: MainThreadMarker, pt: NSPoint) -> PipRect {
+    let screens = NSScreen::screens(mtm);
+    for screen in screens.iter() {
+        let f = nsrect_to_pip(screen.frame());
+        if f.contains(pt.x, pt.y) {
+            return nsrect_to_pip(screen.visibleFrame());
+        }
+    }
+    NSScreen::mainScreen(mtm)
+        .map(|s| nsrect_to_pip(s.visibleFrame()))
+        .unwrap_or(PipRect {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        })
+}
+
+fn visible_screen_for_anchor(mtm: MainThreadMarker, anchor: Option<(f64, f64)>) -> PipRect {
+    if let Some((ax, ay)) = anchor {
+        return visible_screen_for_point(mtm, NSPoint::new(ax, ay));
+    }
+    NSScreen::mainScreen(mtm)
+        .map(|s| nsrect_to_pip(s.visibleFrame()))
+        .unwrap_or(PipRect {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        })
 }

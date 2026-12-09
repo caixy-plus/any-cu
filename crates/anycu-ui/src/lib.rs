@@ -2,6 +2,7 @@ pub mod commands;
 pub mod hud_state;
 pub mod mcp_snippets;
 pub mod panel_ext;
+pub mod pip_layout;
 pub mod tray;
 
 #[cfg(target_os = "macos")]
