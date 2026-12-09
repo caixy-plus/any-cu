@@ -14,6 +14,11 @@ async fn mcp_server_exposes_self_teaching_instructions_and_all_17_tools() {
     assert!(info.capabilities.tools.is_some());
     assert!(info.capabilities.resources.is_some());
     assert_eq!(info.instructions.as_deref(), Some(MCP_INSTRUCTIONS));
+    assert!(
+        MCP_INSTRUCTIONS.chars().count() <= 1050,
+        "MCP_INSTRUCTIONS must stay concise (<= 1050 chars) to avoid host truncation, got {}",
+        MCP_INSTRUCTIONS.chars().count()
+    );
 
     let tools = server.tool_router.list_all();
     assert_eq!(tools.len(), 17, "expected 15 atomic + 2 script tools");
