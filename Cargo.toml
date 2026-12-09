@@ -43,7 +43,6 @@ async-trait = "0.1"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 # Keep proc-macro dylib metadata intact on macOS aarch64 (required by rquickjs_macro)
 strip = "none"
 opt-level = 3

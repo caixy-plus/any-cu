@@ -400,11 +400,40 @@ mod tests {
 
     #[test]
     fn touch_lease_extends_session_and_stop_all_releases_immediately() {
-        let pool = Arc::new(BurstWindowStreamPool::new(Duration::from_millis(140)));
+        let pool = Arc::new(BurstWindowStreamPool::new(Duration::from_secs(10)));
         {
             let mut guard = pool.slots.lock().unwrap();
             guard.insert(
                 9001,
+                StreamSlot {
+                    last_access: Instant::now() - Duration::from_secs(9),
+                    latest: Arc::new(Mutex::new(None)),
+                    stream: None,
+                },
+            );
+        }
+
+        // Refreshing the lease resets `last_access` so expiration keeps the slot active.
+        pool.touch_lease(9001);
+        assert_eq!(pool.expire_stale_entries(), 1);
+        {
+            let guard = pool.slots.lock().unwrap();
+            let slot = guard.get(&9001).expect("slot 9001 should stay active");
+            assert!(slot.last_access.elapsed() < Duration::from_secs(2));
+        }
+
+        // Once `last_access` exceeds the lease TTL, `expire_stale_entries()` evicts it.
+        {
+            let mut guard = pool.slots.lock().unwrap();
+            guard.get_mut(&9001).unwrap().last_access = Instant::now() - Duration::from_secs(11);
+        }
+        assert_eq!(pool.expire_stale_entries(), 0);
+
+        // Calling `stop_all()` immediately drops active streams without waiting for lease expiry.
+        {
+            let mut guard = pool.slots.lock().unwrap();
+            guard.insert(
+                9002,
                 StreamSlot {
                     last_access: Instant::now(),
                     latest: Arc::new(Mutex::new(None)),
@@ -412,16 +441,6 @@ mod tests {
                 },
             );
         }
-        pool.spawn_reaper_if_needed();
-
-        // Touch repeatedly past 1x lease TTL (~200ms total > 140ms TTL).
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(45));
-            pool.touch_lease(9001);
-            assert_eq!(pool.active_stream_count(), 1);
-        }
-
-        // Calling `stop_all()` immediately drops all streams without waiting for lease expiry.
         pool.stop_all();
         assert_eq!(pool.active_stream_count(), 0);
     }

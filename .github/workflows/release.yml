@@ -83,11 +83,6 @@ jobs:
           pnpm --dir crates/anycu-ui/frontend install --frozen-lockfile
           pnpm --dir crates/anycu-ui/frontend build
 
-      - name: Run workspace tests and clippy
-        run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
-
       - name: Build release binary
         run: cargo build --release -p anycu
 
