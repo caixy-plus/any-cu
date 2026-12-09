@@ -29,6 +29,7 @@ tauri-build = { version = "2", features = [] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSData",
     "NSGeometry",
     "NSString",
     "NSURL",

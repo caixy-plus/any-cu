@@ -272,8 +272,8 @@ impl MacOsPermissionGuide {
                 "将图标拖到「录屏与系统录音」的 App 列表，也可以点列表下方的 + 添加 anyCu。",
             ),
             PermissionKind::ChromeRemoteDebugging => (
-                "Chrome 原生调试",
-                "在 Chrome 地址栏打开 chrome://inspect/#remote-debugging 并启用即可免扩展接入。",
+                "Chrome 原生调试（完全磁盘访问）",
+                "请将蓝色 anyCu.app 图标拖入「完全磁盘访问权限」（勿选黑色终端 anycu），授权后重启 anyCu.app 生效。",
             ),
         };
         self.panel.setTitle(&NSString::from_str(win_title));

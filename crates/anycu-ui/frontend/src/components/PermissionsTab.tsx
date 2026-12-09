@@ -127,12 +127,19 @@ function PermissionRow({
 }) {
   const { kind } = item;
 
+  const isChromePermissionDenied =
+    kind === "chrome_remote_debugging" &&
+    !item.granted &&
+    Boolean(item.evidence?.startsWith("permission_denied:"));
+
   let tileLabel = "AX";
   let tileCls = "bg-[#dcfce7] text-[#15803d]";
   if (!item.granted) {
     if (kind === "chrome_remote_debugging") {
       tileLabel = "CDP";
-      tileCls = "bg-[#f1f5f9] text-[#64748b]";
+      tileCls = isChromePermissionDenied
+        ? "bg-[#fef3c7] text-[#b45309]"
+        : "bg-[#f1f5f9] text-[#64748b]";
     } else {
       tileLabel = kind === "accessibility" ? "AX" : "SC";
       tileCls = "bg-[#fee2e2] text-[#dc2626]";
@@ -159,8 +166,10 @@ function PermissionRow({
   let badgeCls = "border-[#bbf7d0] bg-[#dcfce7] text-[#15803d]";
   if (!item.granted) {
     if (kind === "chrome_remote_debugging") {
-      badgeText = "隐身管道待命";
-      badgeCls = "border-[#e2e8f0] bg-[#f1f5f9] text-[#475569]";
+      badgeText = isChromePermissionDenied ? "需磁盘权限" : "隐身管道待命";
+      badgeCls = isChromePermissionDenied
+        ? "border-[#fde68a] bg-[#fef3c7] text-[#b45309]"
+        : "border-[#e2e8f0] bg-[#f1f5f9] text-[#475569]";
     } else {
       badgeText = "未授权";
       badgeCls = "border-[#fecaca] bg-[#fee2e2] text-[#dc2626]";
@@ -194,6 +203,24 @@ function PermissionRow({
         <div className="flex shrink-0 items-center gap-[5px]">
           {kind === "chrome_remote_debugging" ? (
             <>
+              {isChromePermissionDenied && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings(kind)}
+                    className="cursor-pointer rounded-[6px] border border-[#fde68a] bg-[#fef3c7] px-[8px] py-[4px] text-[11px] font-medium text-[#b45309] transition hover:bg-[#fde68a]"
+                  >
+                    系统设置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenGuide(kind)}
+                    className="cursor-pointer rounded-[6px] border border-[#fde68a] bg-[#fef3c7] px-[8px] py-[4px] text-[11px] font-medium text-[#b45309] transition hover:bg-[#fde68a]"
+                  >
+                    拖拽授权
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() =>

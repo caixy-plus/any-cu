@@ -1,10 +1,11 @@
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anycu_core::{
-    DaemonRequest, DaemonResponse, HudEvent, PermissionHandoffAction, PermissionKind, Rect,
-    SystemPermissionsReport, TargetId, TargetSummary,
+    DaemonRequest, DaemonResponse, HudEvent, PermissionHandoffAction, PermissionKind,
+    PreviewFrame, Rect, SystemPermissionsReport, TargetId, TargetSummary,
 };
 use anycu_daemon::{AnyCuEngine, DetectedBrowserSummary, default_ipc_socket_path};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -26,6 +27,8 @@ pub struct AppUiState {
     pub engine: Arc<AnyCuEngine>,
     pub hud: Mutex<HudRuntimeState>,
     pub tray: Mutex<Option<TrayHandles>>,
+    pub pip_enabled: AtomicBool,
+    pub pip_subscribed: Arc<AtomicBool>,
 }
 
 impl AppUiState {
@@ -35,6 +38,8 @@ impl AppUiState {
             engine,
             hud: Mutex::new(HudRuntimeState::new(paused)),
             tray: Mutex::new(None),
+            pip_enabled: AtomicBool::new(cfg!(target_os = "macos")),
+            pip_subscribed: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -154,6 +159,158 @@ pub fn show_permission_guide_window(app: &AppHandle<Wry>, kind: PermissionKind) 
     {
         let _ = (app, kind);
     }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_pip {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use anycu_core::PreviewFrame;
+    use anycu_daemon::AnyCuEngine;
+    use tauri::{AppHandle, Wry};
+
+    use crate::macos_pip_panel::MacOsPipPanel;
+
+    thread_local! {
+        static PIP_PANEL: RefCell<Option<MacOsPipPanel>> = const { RefCell::new(None) };
+    }
+
+    pub fn show_on_main(
+        app: &AppHandle<Wry>,
+        engine: Arc<AnyCuEngine>,
+        subscribed: Arc<AtomicBool>,
+        title: String,
+        paused: bool,
+    ) {
+        let _ = app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            PIP_PANEL.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let panel = borrow.get_or_insert_with(|| MacOsPipPanel::new(mtm, engine, subscribed));
+                panel.show(&title, paused);
+            });
+        });
+    }
+
+    pub fn update_frame_on_main(app: &AppHandle<Wry>, frame: PreviewFrame) {
+        let _ = app.run_on_main_thread(move || {
+            PIP_PANEL.with(|slot| {
+                if let Some(panel) = &*slot.borrow() {
+                    panel.update_frame(&frame);
+                }
+            });
+        });
+    }
+
+    pub fn set_paused_on_main(app: &AppHandle<Wry>, paused: bool) {
+        let _ = app.run_on_main_thread(move || {
+            PIP_PANEL.with(|slot| {
+                if let Some(panel) = &*slot.borrow() {
+                    panel.set_paused(paused);
+                }
+            });
+        });
+    }
+
+    pub fn hide_on_main(app: &AppHandle<Wry>) {
+        let _ = app.run_on_main_thread(move || {
+            PIP_PANEL.with(|slot| {
+                if let Some(panel) = &*slot.borrow() {
+                    panel.hide();
+                }
+            });
+        });
+    }
+}
+
+pub fn show_pip_preview(app: &AppHandle<Wry>, state: &AppUiState, title: String, paused: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if !state.pip_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if !state.pip_subscribed.swap(true, Ordering::AcqRel) {
+            state.engine.spawn_dispatch(DaemonRequest::SetPreviewSubscription {
+                target: None,
+                enabled: true,
+            });
+        }
+        mac_pip::show_on_main(
+            app,
+            Arc::clone(&state.engine),
+            Arc::clone(&state.pip_subscribed),
+            title,
+            paused,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, title, paused);
+    }
+}
+
+pub fn push_pip_preview_frame(app: &AppHandle<Wry>, state: &AppUiState, frame: PreviewFrame) {
+    #[cfg(target_os = "macos")]
+    {
+        if state.pip_enabled.load(Ordering::Acquire)
+            && state.pip_subscribed.load(Ordering::Acquire)
+        {
+            mac_pip::update_frame_on_main(app, frame);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state, frame);
+    }
+}
+
+pub fn set_pip_paused(app: &AppHandle<Wry>, paused: bool) {
+    #[cfg(target_os = "macos")]
+    mac_pip::set_paused_on_main(app, paused);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, paused);
+    }
+}
+
+pub fn hide_pip_preview(app: &AppHandle<Wry>, state: &AppUiState) {
+    #[cfg(target_os = "macos")]
+    {
+        if state.pip_subscribed.swap(false, Ordering::AcqRel) {
+            state.engine.spawn_dispatch(DaemonRequest::SetPreviewSubscription {
+                target: None,
+                enabled: false,
+            });
+        }
+        mac_pip::hide_on_main(app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state);
+    }
+}
+
+pub fn toggle_pip_enabled_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool {
+    let next = !state.pip_enabled.load(Ordering::Acquire);
+    state.pip_enabled.store(next, Ordering::Release);
+    state.engine.set_window_tuck_enabled(next);
+    if !next {
+        hide_pip_preview(app, state);
+        state.engine.restore_tucked_windows();
+    }
+    if let Some(tray) = state
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        tray.set_pip_enabled(next);
+    }
+    next
 }
 
 pub fn tick_handoff_impl(app: &AppHandle<Wry>, state: &AppUiState) {
@@ -477,6 +634,8 @@ async fn browser_connect_or_stealth(
         ),
         Err(e) => (false, format!("浏览器接入失败：{e}")),
     };
+    let permissions = engine.check_permissions();
+    engine.emit_hud(HudEvent::PermissionsUpdated(permissions));
     Ok(BrowserActionResult {
         ok,
         detail,

@@ -10,6 +10,7 @@ use crate::commands;
 pub struct TrayHandles {
     tray: TrayIcon<Wry>,
     item_toggle_hud: Option<MenuItem<Wry>>,
+    item_toggle_pip: Option<MenuItem<Wry>>,
     item_privacy_curtain: MenuItem<Wry>,
     item_pause: MenuItem<Wry>,
     item_perm_summary: MenuItem<Wry>,
@@ -22,6 +23,16 @@ impl TrayHandles {
                 "悬浮胶囊：已固定显示 ✓"
             } else {
                 "悬浮胶囊：仅工作时自动显示"
+            });
+        }
+    }
+
+    pub fn set_pip_enabled(&self, enabled: bool) {
+        if let Some(item) = &self.item_toggle_pip {
+            let _ = item.set_text(if enabled {
+                "自动化画中画小窗 ✓"
+            } else {
+                "自动化画中画小窗"
             });
         }
     }
@@ -76,6 +87,19 @@ pub fn init_tray(
     );
     #[cfg(target_os = "macos")]
     let item_toggle_hud: Option<MenuItem<Wry>> = None;
+    #[cfg(target_os = "macos")]
+    let item_toggle_pip = Some(
+        MenuItem::with_id(
+            app,
+            "toggle_pip",
+            "自动化画中画小窗 ✓",
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let item_toggle_pip: Option<MenuItem<Wry>> = None;
     let item_privacy_curtain = MenuItem::with_id(
         app,
         "toggle_curtain",
@@ -130,6 +154,9 @@ pub fn init_tray(
     if let Some(toggle_hud) = &item_toggle_hud {
         menu_builder = menu_builder.item(toggle_hud);
     }
+    if let Some(toggle_pip) = &item_toggle_pip {
+        menu_builder = menu_builder.item(toggle_pip);
+    }
     let menu = menu_builder
         .item(&item_privacy_curtain)
         .item(&item_pause)
@@ -160,6 +187,9 @@ pub fn init_tray(
                 "toggle_hud" => {
                     commands::toggle_hud_pinned_impl(app, &state);
                 }
+                "toggle_pip" => {
+                    commands::toggle_pip_enabled_impl(app, &state);
+                }
                 "toggle_curtain" => {
                     let next = !state.engine.is_privacy_curtain_active();
                     state
@@ -187,6 +217,7 @@ pub fn init_tray(
     Ok(TrayHandles {
         tray,
         item_toggle_hud,
+        item_toggle_pip,
         item_privacy_curtain,
         item_pause,
         item_perm_summary,

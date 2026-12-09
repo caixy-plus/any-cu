@@ -6,6 +6,8 @@ pub mod tray;
 
 #[cfg(target_os = "macos")]
 pub mod macos_permission_guide;
+#[cfg(target_os = "macos")]
+pub mod macos_pip_panel;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,9 +18,11 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Windo
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::commands::{
-    AppUiState, PreviewFramePayload, encode_rgba_to_png_base64, open_or_focus_dashboard,
-    tick_handoff_impl,
+    AppUiState, hide_pip_preview, open_or_focus_dashboard, push_pip_preview_frame, set_pip_paused,
+    show_pip_preview, tick_handoff_impl,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::commands::{PreviewFramePayload, encode_rgba_to_png_base64};
 #[cfg(not(target_os = "macos"))]
 use crate::hud_state::{HUD_COLLAPSED_HEIGHT, HUD_WIDTH};
 use crate::hud_state::RecentActionRow;
@@ -225,6 +229,7 @@ fn tick_idle_checks(app: &AppHandle<Wry>, state: &AppUiState) {
         if let Some(hud_win) = app.get_webview_window("hud") {
             set_hud_visible_animated(&hud_win, false);
         }
+        hide_pip_preview(app, state);
         if let Some(tray) = state
             .tray
             .lock()
@@ -318,6 +323,11 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
             if became_visible && let Some(hud_win) = app.get_webview_window("hud") {
                 set_hud_visible_animated(&hud_win, true);
             }
+            if p {
+                hide_pip_preview(app, state);
+            } else {
+                set_pip_paused(app, false);
+            }
             let _ = app.emit("anycu://hud-status", snap);
         }
         HudEvent::PrivacyCurtainChanged(enabled) => {
@@ -381,7 +391,12 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
                 };
                 tray.set_tooltip(&tip);
             }
-            let (became_visible, snap) = {
+            let pip_title = target_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("anyCu 自动化中")
+                .to_string();
+            let (became_visible, paused_now, snap) = {
                 let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
                 guard.state = next_state;
                 guard.target_label = target_label;
@@ -414,8 +429,16 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
                         false
                     }
                 };
-                (became_visible, guard.snapshot())
+                (became_visible, guard.paused, guard.snapshot())
             };
+            if matches!(
+                next_state,
+                HudStateKind::ActiveDesktop | HudStateKind::ActiveBrowser
+            ) {
+                show_pip_preview(app, state, pip_title, paused_now);
+            } else if next_state == HudStateKind::Paused {
+                hide_pip_preview(app, state);
+            }
             if became_visible && let Some(hud_win) = app.get_webview_window("hud") {
                 set_hud_visible_animated(&hud_win, true);
             }
@@ -428,6 +451,12 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
                 guard.highlight_norm = frame.highlight_norm;
                 guard.visibility.expanded
             };
+            #[cfg(target_os = "macos")]
+            {
+                let _ = expanded;
+                push_pip_preview_frame(app, state, frame);
+            }
+            #[cfg(not(target_os = "macos"))]
             if expanded
                 && frame.width > 0
                 && frame.height > 0

@@ -9,7 +9,7 @@ use serde::Serialize;
 pub const HUD_WIDTH: f64 = 360.0;
 pub const HUD_COLLAPSED_HEIGHT: f64 = 44.0;
 pub const HUD_EXPANDED_HEIGHT: f64 = 324.0;
-pub const AUTO_HIDE_DELAY: Duration = Duration::from_secs(4);
+pub const AUTO_HIDE_DELAY: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 6 } else { 4 });
 
 /// Pure state machine governing work-only auto-show / auto-hide for the HUD capsule.
 /// When idle at startup or after work finishes, the capsule remains hidden (0 FPS, zero desktop clutter).
