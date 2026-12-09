@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 pub struct PreviewHub {
     subscribers: AtomicUsize,
     active_target: Mutex<Option<TargetId>>,
-    last_highlight: Mutex<Option<Rect>>,
+    last_highlight: Mutex<Option<(String, Rect)>>,
     task: Mutex<Option<JoinHandle<()>>>,
     rt_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
@@ -48,8 +48,16 @@ impl PreviewHub {
         self.task.lock().await.is_some()
     }
 
-    pub async fn set_highlight(&self, rect: Option<Rect>) {
-        *self.last_highlight.lock().await = rect;
+    pub async fn set_highlight(&self, target_key: Option<String>, rect: Option<Rect>) {
+        *self.last_highlight.lock().await = target_key.zip(rect);
+    }
+
+    pub async fn highlight_for_target(&self, target_key: &str) -> Option<Rect> {
+        self.last_highlight
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|(k, r)| (k == target_key).then_some(*r))
     }
 
     pub async fn set_subscription(
@@ -136,7 +144,12 @@ impl PreviewHub {
                         match desktop.capture_window_preview(pid, window_id, 640).await {
                             Ok(frame) => {
                                 permission_notified = false;
-                                let highlight = *hub.last_highlight.lock().await;
+                                let highlight = hub
+                                    .last_highlight
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .and_then(|(k, r)| (*k == target.key()).then_some(*r));
                                 let _ = hud_tx.send(HudEvent::PreviewFrame(PreviewFrame {
                                     target,
                                     width: frame.width,
@@ -188,7 +201,12 @@ impl PreviewHub {
                             .flatten();
 
                             if let Some((rgba, width, height)) = decoded {
-                                let highlight = *hub.last_highlight.lock().await;
+                                let highlight = hub
+                                    .last_highlight
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .and_then(|(k, r)| (*k == target.key()).then_some(*r));
                                 let _ = hud_tx.send(HudEvent::PreviewFrame(PreviewFrame {
                                     target,
                                     width,

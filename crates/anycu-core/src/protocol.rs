@@ -321,7 +321,9 @@ pub struct ObserveResult {
     pub snapshot_id: Option<SnapshotId>,
     pub screenshot_id: Option<ScreenshotId>,
     pub observation: Option<ObservationOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<UiTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_png_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_mime: Option<String>,
@@ -382,8 +384,13 @@ pub enum DaemonRequest {
         code: String,
         scope: Option<String>,
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        session_id: Option<String>,
     },
-    ResetScript,
+    ResetScript {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     SetPaused {
         paused: bool,
     },
@@ -398,6 +405,9 @@ pub enum DaemonRequest {
     CheckPermissions,
     OpenPermissionSettings {
         kind: PermissionKind,
+    },
+    RegisterNativeBrowserHint {
+        ws_url: String,
     },
     ShowDashboard,
 }

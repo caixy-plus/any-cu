@@ -73,7 +73,7 @@ pub struct CapturedWindowImage {
 const SC_CONTENT_TTL: Duration = Duration::from_secs(30);
 static SC_CONTENT_CACHE: OnceLock<Mutex<Option<(Instant, SCShareableContent)>>> = OnceLock::new();
 
-fn fetch_shareable_content(on_screen_only: bool) -> Result<SCShareableContent, PlatformError> {
+pub(crate) fn fetch_shareable_content(on_screen_only: bool) -> Result<SCShareableContent, PlatformError> {
     SCShareableContent::create()
         .with_on_screen_windows_only(on_screen_only)
         .with_exclude_desktop_windows(true)
@@ -236,10 +236,19 @@ pub(crate) fn capture_burst_or_oneshot_rgba(
     window_id: u64,
     max_width: u32,
 ) -> Result<(std::sync::Arc<Vec<u8>>, u32, u32), PlatformError> {
-    if let Some(frame) =
-        crate::macos::burst_stream::global_burst_pool().try_read_or_lease_frame(window_id, max_width)?
+    match crate::macos::burst_stream::global_burst_pool()
+        .try_read_or_lease_frame(window_id, max_width)
     {
-        return Ok((frame.rgba, frame.width, frame.height));
+        Ok(Some(frame)) => return Ok((frame.rgba, frame.width, frame.height)),
+        Ok(None) => {}
+        Err(err @ (PlatformError::ScreenLocked | PlatformError::PermissionRequired(_))) => {
+            return Err(err);
+        }
+        Err(err) => {
+            tracing::debug!(
+                "burst stream unavailable for window_id {window_id}, falling back to oneshot: {err}"
+            );
+        }
     }
 
     let (rgba, full_w, full_h, scale) = capture_window_rgba_scaled(window_id, Some(max_width))?;

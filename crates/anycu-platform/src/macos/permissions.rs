@@ -133,7 +133,9 @@ pub fn settings_deep_link(kind: PermissionKind) -> Option<&'static str> {
         PermissionKind::ScreenRecording => {
             Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         }
-        PermissionKind::ChromeRemoteDebugging => None,
+        PermissionKind::ChromeRemoteDebugging => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        }
     }
 }
 

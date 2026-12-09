@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anycu_browser::BrowserDiscovery;
-use anycu_core::DaemonRequest;
+use anycu_core::{DaemonRequest, DaemonResponse, PermissionKind};
 use anycu_daemon::{
-    AnyCuEngine, acquire_single_instance_lock, bind_ipc_listener, default_audit_log_path,
-    default_ipc_socket_path, read_recent_audit_entries, send_ipc_request, serve_ipc_listener,
+    AnyCuEngine, AuditEntry, acquire_single_instance_lock, bind_ipc_listener,
+    default_audit_log_path, default_ipc_socket_path, read_recent_audit_entries, send_ipc_request,
+    serve_ipc_listener,
 };
 use anycu_ui::{McpClientKind, render_mcp_config_json};
 use clap::{Parser, Subcommand};
@@ -170,9 +172,10 @@ fn run_doctor() {
     let engine = AnyCuEngine::new_default();
     let perms = engine.check_permissions();
     let browsers = BrowserDiscovery::detect_installed_browsers();
-    let ipc_live = rt
-        .block_on(send_ipc_request(None, &DaemonRequest::Ping))
-        .is_ok();
+    let daemon_info = rt
+        .block_on(send_ipc_request(None, &DaemonRequest::ServiceInfo))
+        .ok();
+    let ipc_live = daemon_info.is_some();
 
     println!("anyCu Doctor (v{})", env!("CARGO_PKG_VERSION"));
     println!("  OS / Arch       : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
@@ -241,6 +244,19 @@ fn run_doctor() {
             println!("       evidence: {ev}");
         }
     }
+    if let Some(DaemonResponse::ServiceInfo { permissions, .. }) = daemon_info
+        && let (Some(local_c), Some(daemon_c)) = (
+            perms.items.iter().find(|i| i.kind == PermissionKind::ChromeRemoteDebugging),
+            permissions.items.iter().find(|i| i.kind == PermissionKind::ChromeRemoteDebugging),
+        )
+        && (local_c.granted != daemon_c.granted || daemon_c.evidence != local_c.evidence)
+    {
+        println!(
+            "  [Daemon Chrome] granted={} ({})",
+            daemon_c.granted,
+            daemon_c.evidence.as_deref().unwrap_or(&daemon_c.detail)
+        );
+    }
 
     println!("\nDetected Browsers (No-Extension Stealth CDP):");
     if browsers.is_empty() {
@@ -256,14 +272,19 @@ fn run_doctor() {
     }
 
     let audit_path = default_audit_log_path();
-    let recent = read_recent_audit_entries(&audit_path, 200);
+    let recent = read_recent_audit_entries(&audit_path, 2000);
     println!("\nRecent Daemon Audit ({}):", audit_path.display());
     if recent.is_empty() {
         println!("  (no audit entries recorded yet)");
     } else {
         let interesting: Vec<_> = recent
             .iter()
-            .filter(|e| !e.ok || e.verified == Some(false) || e.elapsed_ms >= 500)
+            .filter(|e| {
+                !e.ok
+                    || e.verified == Some(false)
+                    || e.elapsed_ms >= 500
+                    || e.stall_tag.is_some()
+            })
             .collect();
         let shown: Vec<_> = if interesting.is_empty() {
             recent.iter().rev().take(5).collect()
@@ -271,24 +292,169 @@ fn run_doctor() {
             interesting.into_iter().rev().take(10).collect()
         };
         println!(
-            "  loaded {} recent entries (showing {} slow>=500ms / failed / latest):",
+            "  loaded {} recent entries (showing {} slow>=500ms / failed / stalled / latest):",
             recent.len(),
             shown.len()
         );
         for e in shown.into_iter().rev() {
             println!(
-                "  - op={} ok={} verified={:?} elapsed={}ms ch={} target={} err={} note={}",
+                "  - op={} ok={} verified={:?} elapsed={}ms ch={} target={} stall={} err={} note={}",
                 e.op,
                 e.ok,
                 e.verified,
                 e.elapsed_ms,
                 e.channel.as_deref().unwrap_or("-"),
                 e.target.as_deref().unwrap_or("-"),
+                e.stall_tag.as_deref().unwrap_or("-"),
                 e.error_code.as_deref().unwrap_or("-"),
                 e.delivery_note.as_deref().unwrap_or("-"),
             );
         }
+        print!("\n{}", format_bottleneck_digest(&recent));
     }
+}
+
+fn percentile_ms(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len() * pct).div_ceil(100).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn format_bottleneck_digest(entries: &[AuditEntry]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Bottleneck Digest (window={} entries):", entries.len());
+
+    // 1. (op, channel) latency percentiles
+    let mut groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+    let mut err_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stall_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut script_subcalls = 0usize;
+
+    let mut lock_sum = 0u64;
+    let mut lock_n = 0u64;
+    let mut ax_sum = 0u64;
+    let mut ax_n = 0u64;
+    let mut cap_sum = 0u64;
+    let mut cap_n = 0u64;
+    let mut ocr_sum = 0u64;
+    let mut ocr_n = 0u64;
+    let mut enc_sum = 0u64;
+    let mut enc_n = 0u64;
+
+    for e in entries {
+        groups
+            .entry((
+                e.op.clone(),
+                e.channel.as_deref().unwrap_or("-").to_string(),
+            ))
+            .or_default()
+            .push(e.elapsed_ms);
+
+        if let Some(code) = &e.error_code {
+            *err_counts.entry(code.clone()).or_insert(0) += 1;
+        }
+        if let Some(tag) = &e.stall_tag {
+            let target = e.target.as_deref().unwrap_or("_global").to_string();
+            *stall_counts.entry((target, tag.clone())).or_insert(0) += 1;
+        }
+        if e.via_script == Some(true) {
+            script_subcalls += 1;
+        }
+        if e.op == "observe"
+            && let Some(st) = &e.stages_ms
+        {
+            if let Some(v) = st.lock_wait_ms {
+                lock_sum += v;
+                lock_n += 1;
+            }
+            if let Some(v) = st.ax_ms {
+                ax_sum += v;
+                ax_n += 1;
+            }
+            if let Some(v) = st.capture_ms {
+                cap_sum += v;
+                cap_n += 1;
+            }
+            if let Some(v) = st.ocr_ms {
+                ocr_sum += v;
+                ocr_n += 1;
+            }
+            if let Some(v) = st.encode_ms {
+                enc_sum += v;
+                enc_n += 1;
+            }
+        }
+    }
+
+    let mut group_rows: Vec<_> = groups
+        .into_iter()
+        .map(|((op, ch), mut times)| {
+            times.sort_unstable();
+            let n = times.len();
+            let p50 = percentile_ms(&times, 50);
+            let p95 = percentile_ms(&times, 95);
+            let max = *times.last().unwrap_or(&0);
+            (op, ch, n, p50, p95, max)
+        })
+        .collect();
+    group_rows.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.2.cmp(&a.2)));
+
+    let _ = writeln!(out, "  Ops (n / p50 / p95 / max):");
+    for (op, ch, n, p50, p95, max) in group_rows.into_iter().take(10) {
+        let _ = writeln!(
+            out,
+            "    - {op} [{ch}]: n={n} p50={p50}ms p95={p95}ms max={max}ms"
+        );
+    }
+
+    if ax_n > 0 || cap_n > 0 || ocr_n > 0 || enc_n > 0 || lock_n > 0 {
+        let avg = |sum: u64, n: u64| -> String {
+            if n == 0 {
+                "-".into()
+            } else {
+                format!("{}ms", sum / n)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  Observe Stage Avg: lock={} ax={} capture={} ocr={} encode={}",
+            avg(lock_sum, lock_n),
+            avg(ax_sum, ax_n),
+            avg(cap_sum, cap_n),
+            avg(ocr_sum, ocr_n),
+            avg(enc_sum, enc_n),
+        );
+    }
+
+    if script_subcalls > 0 {
+        let _ = writeln!(out, "  Script Subcalls (via_script=true): {script_subcalls}");
+    }
+
+    if !err_counts.is_empty() {
+        let mut errs: Vec<_> = err_counts.into_iter().collect();
+        errs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let summary: Vec<_> = errs
+            .into_iter()
+            .take(5)
+            .map(|(k, c)| format!("{k}={c}"))
+            .collect();
+        let _ = writeln!(out, "  Top Errors: {}", summary.join(", "));
+    }
+
+    if !stall_counts.is_empty() {
+        let mut stalls: Vec<_> = stall_counts.into_iter().collect();
+        stalls.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let _ = writeln!(out, "  Top Stall Hotspots (target / stall_tag):");
+        for ((target, tag), c) in stalls.into_iter().take(5) {
+            let _ = writeln!(out, "    - {target} / {tag}: {c}");
+        }
+    }
+
+    out
 }
 
 fn run_install_mcp(client_str: &str) {
@@ -372,4 +538,66 @@ fn run_lock_helper(action: LockHelperAction) {
 #[cfg(not(target_os = "macos"))]
 fn run_lock_helper(_action: LockHelperAction) {
     println!("anycu lock-helper is only applicable on macOS (Windows/Linux use native CreateDesktopW / Weston / Xvfb workspaces).");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anycu_daemon::ObserveStageTimings;
+
+    #[test]
+    fn bottleneck_digest_summarizes_percentiles_stages_errors_and_stalls() {
+        let entries = vec![
+            AuditEntry {
+                op: "observe".into(),
+                target: Some("com.tencent.xinWeChat".into()),
+                channel: Some("ax".into()),
+                ok: true,
+                elapsed_ms: 120,
+                stages_ms: Some(ObserveStageTimings {
+                    lock_wait_ms: Some(2),
+                    ax_ms: Some(40),
+                    capture_ms: Some(30),
+                    ocr_ms: Some(10),
+                    encode_ms: Some(38),
+                }),
+                ..Default::default()
+            },
+            AuditEntry {
+                op: "observe".into(),
+                target: Some("com.tencent.xinWeChat".into()),
+                channel: Some("ax".into()),
+                ok: true,
+                elapsed_ms: 520,
+                stages_ms: Some(ObserveStageTimings {
+                    lock_wait_ms: Some(4),
+                    ax_ms: Some(100),
+                    capture_ms: Some(90),
+                    ocr_ms: Some(200),
+                    encode_ms: Some(126),
+                }),
+                stall_tag: Some("slow_observe".into()),
+                via_script: Some(true),
+                ..Default::default()
+            },
+            AuditEntry {
+                op: "click".into(),
+                target: Some("com.tencent.xinWeChat".into()),
+                channel: Some("bg_msg".into()),
+                ok: false,
+                elapsed_ms: 15,
+                error_code: Some("StaleSnapshot".into()),
+                stall_tag: Some("stale_id_loop".into()),
+                ..Default::default()
+            },
+        ];
+
+        let digest = format_bottleneck_digest(&entries);
+        assert!(digest.contains("window=3 entries"));
+        assert!(digest.contains("observe [ax]: n=2 p50=120ms p95=520ms max=520ms"));
+        assert!(digest.contains("Observe Stage Avg: lock=3ms ax=70ms capture=60ms ocr=105ms encode=82ms"));
+        assert!(digest.contains("Script Subcalls (via_script=true): 1"));
+        assert!(digest.contains("Top Errors: StaleSnapshot=1"));
+        assert!(digest.contains("com.tencent.xinWeChat / stale_id_loop: 1"));
+    }
 }

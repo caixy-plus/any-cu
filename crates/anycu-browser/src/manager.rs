@@ -15,7 +15,10 @@ use crate::actions::{
     dispatch_key_sequence, dispatch_scroll, eval_in_existing_context, eval_in_isolated_world,
     focus_backend_node, handle_js_dialog, set_file_input_files,
 };
-use crate::discovery::{BrowserDiscovery, LaunchedBrowser, LaunchMode};
+use crate::discovery::{
+    BrowserDiscovery, LaunchMode, LaunchedBrowser, NativeDevToolsDiscovery,
+    is_valid_loopback_devtools_ws,
+};
 use crate::dom::{build_tree_from_ax_json, get_dom_box_rect};
 use crate::transport::{BrowserError, CdpClient};
 
@@ -29,8 +32,10 @@ pub struct BrowserSessionInfo {
 pub struct BrowserObserveData {
     pub tree: Option<UiTree>,
     pub png_bytes: Option<Vec<u8>>,
+    pub image_mime: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub view_bounds: Option<Rect>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +69,7 @@ pub struct BrowserManager {
     connecting: Mutex<()>,
     failed_ws_backoff: Mutex<HashMap<String, Instant>>,
     pending_native_ws: Arc<Mutex<Option<PendingNativeConnect>>>,
+    native_ws_hint: std::sync::RwLock<Option<String>>,
     /// Set when a live session on the user's main Chrome dies (user dismissed the debugging
     /// banner or closed Chrome). Reported once so agents stop silently re-triggering approval.
     native_user_disconnected: std::sync::atomic::AtomicBool,
@@ -93,7 +99,63 @@ impl BrowserManager {
             connecting: Mutex::new(()),
             failed_ws_backoff: Mutex::new(HashMap::new()),
             pending_native_ws: Arc::new(Mutex::new(None)),
+            native_ws_hint: std::sync::RwLock::new(None),
             native_user_disconnected: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_native_ws_hint(&self, ws_url: String) -> Result<(), BrowserError> {
+        if !is_valid_loopback_devtools_ws(&ws_url) {
+            return Err(BrowserError::InvalidResponse(
+                "invalid or unreachable loopback Chrome DevTools WebSocket URL".into(),
+            ));
+        }
+        *self
+            .native_ws_hint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ws_url);
+        Ok(())
+    }
+
+    pub fn active_native_ws_hint(&self) -> Option<String> {
+        let candidate = self
+            .native_ws_hint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if is_valid_loopback_devtools_ws(&candidate) {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_native_ws_url(&self) -> Result<String, BrowserError> {
+        match BrowserDiscovery::discover_native_devtools_status() {
+            NativeDevToolsDiscovery::Active { ws_url, .. } => Ok(ws_url),
+            other => {
+                if let Some(hint) = self.active_native_ws_hint() {
+                    return Ok(hint);
+                }
+                match other {
+                    NativeDevToolsDiscovery::Active { ws_url, .. } => Ok(ws_url),
+                    NativeDevToolsDiscovery::PermissionDenied { path, message } => {
+                        Err(BrowserError::PermissionDenied {
+                            path: path.display().to_string(),
+                            detail: message,
+                        })
+                    }
+                    NativeDevToolsDiscovery::StaleOrUnreachable { path, port } => {
+                        Err(BrowserError::NotFound(format!(
+                            "native Chrome debugging port {port} from {} is not reachable (restart Chrome or re-enable chrome://inspect/#remote-debugging)",
+                            path.display()
+                        )))
+                    }
+                    NativeDevToolsDiscovery::NotEnabled => Err(BrowserError::NotFound(
+                        "native Chrome debugging port not active (enable chrome://inspect/#remote-debugging, or use profile \"isolated\")".into(),
+                    )),
+                }
+            }
         }
     }
 
@@ -239,8 +301,7 @@ impl BrowserManager {
             let guard = self.browsers.lock().await;
             if let Some(existing) = guard
                 .iter()
-                .find(|b| b.mode == LaunchMode::NativeRealProfile)
-                .or_else(|| guard.first())
+                .find(|b| b.mode == LaunchMode::NativeRealProfile && b.client.is_alive())
             {
                 return Ok(BrowserSessionInfo {
                     browser_id: existing.browser_id.clone(),
@@ -249,8 +310,7 @@ impl BrowserManager {
             }
         }
 
-        let ws = BrowserDiscovery::discover_native_devtools_ws()
-            .ok_or_else(|| BrowserError::NotFound("native Chrome debugging port not active".into()))?;
+        let ws = self.resolve_native_ws_url()?;
         self.connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
             .await
     }
@@ -346,12 +406,7 @@ impl BrowserManager {
             return Err(BrowserError::DisconnectedByUser);
         }
 
-        let ws = BrowserDiscovery::discover_native_devtools_ws().ok_or_else(|| {
-            BrowserError::NotFound(
-                "native Chrome debugging port not active (enable chrome://inspect/#remote-debugging, or use profile \"isolated\")"
-                    .into(),
-            )
-        })?;
+        let ws = self.resolve_native_ws_url()?;
         self.connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
             .await
     }
@@ -516,17 +571,19 @@ impl BrowserManager {
         browser_id: &str,
         tab_id: &str,
         mode: ObservationMode,
+        fast_jpeg: bool,
     ) -> Result<BrowserObserveData, BrowserError> {
         let (client, session_id) = self.session_for_tab(browser_id, tab_id).await?;
 
         let tree = if matches!(mode, ObservationMode::Tree | ObservationMode::Full) {
-            let meta = eval_in_isolated_world(
-                &client,
-                Some(&session_id),
-                "({ title: document.title, url: location.href })",
-            )
-            .await
-            .unwrap_or_else(|_| json!({ "title": "", "url": null }));
+            let meta = self
+                .eval_in_tab_world(
+                    browser_id,
+                    tab_id,
+                    "({ title: document.title, url: location.href })",
+                )
+                .await
+                .unwrap_or_else(|_| json!({ "title": "", "url": null }));
             let title = meta
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -545,32 +602,57 @@ impl BrowserManager {
             None
         };
 
-        let png_bytes = if matches!(mode, ObservationMode::Image | ObservationMode::Full) {
-            let shot = client
-                .send(
-                    "Page.captureScreenshot",
-                    Some(json!({ "format": "png" })),
-                    Some(&session_id),
+        let (png_bytes, image_mime, width, height, view_bounds) =
+            if matches!(mode, ObservationMode::Image | ObservationMode::Full) {
+                let capture_params = if fast_jpeg {
+                    json!({ "format": "jpeg", "quality": 80 })
+                } else {
+                    json!({ "format": "png" })
+                };
+                let shot = client
+                    .send(
+                        "Page.captureScreenshot",
+                        Some(capture_params),
+                        Some(&session_id),
+                    )
+                    .await?;
+                let b64 = shot
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| BrowserError::InvalidResponse("missing screenshot data".into()))?;
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| BrowserError::InvalidResponse(e.to_string()))?;
+                let dims = parse_image_dimensions(&bytes);
+                let metrics = client
+                    .send("Page.getLayoutMetrics", None, Some(&session_id))
+                    .await
+                    .ok();
+                let view_bounds = metrics.as_ref().and_then(extract_css_viewport_bounds);
+                let mime = if fast_jpeg {
+                    "image/jpeg".to_string()
+                } else {
+                    "image/png".to_string()
+                };
+                (
+                    Some(bytes),
+                    Some(mime),
+                    dims.map(|(w, _)| w),
+                    dims.map(|(_, h)| h),
+                    view_bounds,
                 )
-                .await?;
-            let b64 = shot
-                .get("data")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| BrowserError::InvalidResponse("missing screenshot data".into()))?;
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| BrowserError::InvalidResponse(e.to_string()))?;
-            Some(bytes)
-        } else {
-            None
-        };
+            } else {
+                (None, None, None, None, None)
+            };
 
         Ok(BrowserObserveData {
             tree,
             png_bytes,
-            width: None,
-            height: None,
+            image_mime,
+            width,
+            height,
+            view_bounds,
         })
     }
 
@@ -751,10 +833,28 @@ impl BrowserManager {
                 }
                 ActionRequest::Paste {
                     target: TargetId::BrowserTab { browser_id, tab_id },
+                    locator,
                     text,
                     ..
                 } => {
                     let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+                    if let Some(nid) = resolved_backend_node_id {
+                        focus_backend_node(&client, Some(&session), nid).await?;
+                    } else if let Some(loc) = locator {
+                        let pt = self
+                            .resolve_point(&client, &session, loc, None, resolved_rect)
+                            .await?;
+                        dispatch_humanized_click(
+                            &client,
+                            Some(&session),
+                            pt.x,
+                            pt.y,
+                            MouseButton::Left,
+                            30,
+                            1,
+                        )
+                        .await?;
+                    }
                     dispatch_insert_text(&client, Some(&session), text).await?;
                     Ok(None)
                 }
@@ -834,6 +934,21 @@ impl BrowserManager {
                 );
                 r.suggested_action =
                     Some("switch_to_isolated_profile_or_ask_user_before_native_retry".into());
+                r
+            }
+            Err(BrowserError::PermissionDenied { path, detail }) => {
+                let mut r = ActionReceipt::failure(
+                    ChannelKind::Dom,
+                    elapsed,
+                    ActionErrorCode::PermissionRequired,
+                    format!(
+                        "macOS App Data 权限拒绝读取 Chrome 调试端口文件 ({path}: {detail})。请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」授权 anyCu，或将 `ws://127.0.0.1:<port>/devtools/browser/<id>` 写入 ~/.anycu/chrome-devtools-ws，或改用免弹窗 `profile: \"isolated\"`。"
+                    ),
+                );
+                r.missing_permission = Some(PermissionKind::ChromeRemoteDebugging);
+                r.suggested_action =
+                    Some("grant_anycu_full_disk_access_or_use_isolated_profile".into());
+                r.delivery_note = Some(format!("DevToolsActivePort permission denied: {path}"));
                 r
             }
             Err(BrowserError::StealthPolicyBlocked(m)) => ActionReceipt::failure(
@@ -1050,7 +1165,7 @@ impl BrowserManager {
                 selector,
                 timeout_ms,
             } => {
-                let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+                let _ = self.session_for_tab(browser_id, tab_id).await?;
                 let deadline =
                     Instant::now() + Duration::from_millis(timeout_ms.unwrap_or(10_000).min(45_000));
                 loop {
@@ -1070,7 +1185,7 @@ impl BrowserManager {
                         sel = serde_json::to_string(selector).unwrap_or("null".into()),
                     );
                     if let Ok(Value::Bool(true)) =
-                        eval_in_isolated_world(&client, Some(&session), &check_js).await
+                        self.eval_in_tab_world(browser_id, tab_id, &check_js).await
                     {
                         return Ok(Some(json!({ "ok": true, "timed_out": false })));
                     }
@@ -1085,6 +1200,80 @@ impl BrowserManager {
             )),
         }
     }
+}
+
+pub(crate) fn extract_css_viewport_bounds(metrics: &Value) -> Option<Rect> {
+    let vp = metrics
+        .get("cssVisualViewport")
+        .or_else(|| metrics.get("cssLayoutViewport"))?;
+    let w = vp.get("clientWidth").and_then(|v| v.as_f64())?;
+    let h = vp.get("clientHeight").and_then(|v| v.as_f64())?;
+    if w > 0.0 && h > 0.0 {
+        Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: w,
+            height: h,
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG IHDR header: 8-byte signature + 4-byte len + "IHDR" + 4-byte BE width + 4-byte BE height
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() >= 24 && &bytes[..8] == PNG_SIG && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+        return None;
+    }
+
+    // JPEG SOFn markers (0xFF 0xC0..=0xCF excluding 0xC4 DHT, 0xC8 JPG, 0xCC DAC)
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut idx = 2usize;
+        while idx + 4 <= bytes.len() {
+            if bytes[idx] != 0xFF {
+                idx += 1;
+                continue;
+            }
+            while idx < bytes.len() && bytes[idx] == 0xFF {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let marker = bytes[idx];
+            idx += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if idx + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[idx], bytes[idx + 1]]) as usize;
+            if seg_len < 2 || idx + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[idx + 3], bytes[idx + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[idx + 5], bytes[idx + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            idx += seg_len;
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1338,5 +1527,93 @@ mod tests {
             )
             .await;
         assert_eq!(again.error_code, Some(ActionErrorCode::TargetNotFound));
+    }
+
+    #[test]
+    fn parses_png_and_jpeg_dimensions_and_css_viewport_metrics() {
+        // Minimal 2560x1600 PNG IHDR
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+        png.extend_from_slice(&2560u32.to_be_bytes());
+        png.extend_from_slice(&1600u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png), Some((2560, 1600)));
+
+        // Minimal JPEG SOI + APP0 + SOF0 (1280x800) + EOI
+        let jpeg = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len=4)
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x03, 0x20, 0x05, 0x00, 0x03, 0x01, 0x22, 0x00, // SOF0: h=800, w=1280
+            0xFF, 0xD9,
+        ];
+        assert_eq!(parse_image_dimensions(&jpeg), Some((1280, 800)));
+
+        let metrics = json!({
+            "cssVisualViewport": { "clientWidth": 1280.0, "clientHeight": 800.0 }
+        });
+        let vb = extract_css_viewport_bounds(&metrics).unwrap();
+        assert_eq!(vb, Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 });
+    }
+
+    #[tokio::test]
+    async fn browser_paste_focuses_locator_before_insert_text() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap().to_string();
+                seen_srv.lock().await.push(method.clone());
+                let res = match method.as_str() {
+                    "DOM.focus" => json!({}),
+                    "Input.insertText" => json!({}),
+                    _ => json!({}),
+                };
+                ws.send(Message::Text(json!({ "id": id, "result": res }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let mgr = BrowserManager::new();
+        let mut sessions = HashMap::new();
+        sessions.insert("tab-1".into(), "sess-1".into());
+        mgr.browsers.lock().await.push(ConnectedBrowser {
+            browser_id: "chrome-stealth".into(),
+            mode: LaunchMode::StealthPipeProfile,
+            client,
+            _child: None,
+            tab_sessions: sessions,
+            isolated_worlds: HashMap::new(),
+        });
+
+        let receipt = mgr
+            .execute_action(
+                &ActionRequest::Paste {
+                    target: TargetId::BrowserTab {
+                        browser_id: "chrome-stealth".into(),
+                        tab_id: "tab-1".into(),
+                    },
+                    locator: Some(TargetLocator::Ref {
+                        ref_id: "e5".into(),
+                        snapshot_id: anycu_core::SnapshotId("s1".into()),
+                    }),
+                    text: "hello anycu".into(),
+                    format: anycu_core::PasteFormat::Text,
+                },
+                Some(42),
+                None,
+            )
+            .await;
+        assert!(receipt.ok);
+        let calls = seen.lock().await.clone();
+        assert_eq!(calls, vec!["DOM.focus", "Input.insertText"]);
     }
 }

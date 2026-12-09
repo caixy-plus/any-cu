@@ -1,15 +1,26 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anycu_core::{GridSignature, compute_grid_signature, diff_dirty_roi};
 use core_foundation::runloop::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 use crate::PlatformError;
+use crate::macos::burst_stream;
 use crate::macos::input::post_key_sequence_to_pid;
+
+const MAX_CLIPBOARD_BACKUP_BYTES: usize = 32 * 1024 * 1024;
+static PASTEBOARD_OP_LOCK: Mutex<()> = Mutex::new(());
+
+enum ClipboardBackup {
+    Items(Vec<Vec<(String, Vec<u8>)>>),
+    PlainText(Option<String>),
+}
 
 /// Waits for `duration` while pumping the current thread's `CFRunLoop` so macOS `pboard` XPC
 /// callbacks never stall if called on a thread with pasteboard runloop sources.
@@ -32,6 +43,84 @@ fn settle_with_runloop(duration: Duration) {
     }
 }
 
+/// Waits at least `min_settle`, then exits early ONLY if an already-active `BurstWindowStreamPool`
+/// delivers a newer frame with visual delta; otherwise waits the full `max_settle` ceiling.
+fn settle_paste_with_early_exit(
+    window_id: u64,
+    min_settle: Duration,
+    max_settle: Duration,
+    before_seq: Option<u64>,
+    before_sig: Option<&GridSignature>,
+) {
+    let deadline = Instant::now() + max_settle;
+    settle_with_runloop(min_settle);
+
+    let (Some(seq0), Some(sig0)) = (before_seq, before_sig) else {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            settle_with_runloop(rem);
+        }
+        return;
+    };
+
+    while Instant::now() < deadline {
+        if let Some(frame) = burst_stream::peek_hot_burst_frame(window_id)
+            && frame.seq > seq0
+            && let Some(curr_sig) = compute_grid_signature(&frame.rgba, frame.width, frame.height)
+            && diff_dirty_roi(sig0, &curr_sig, 4).is_some()
+        {
+            let margin = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            if !margin.is_zero() {
+                settle_with_runloop(margin);
+            }
+            return;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if step.is_zero() {
+            break;
+        }
+        settle_with_runloop(step);
+    }
+}
+
+fn snapshot_pasteboard(pb: &NSPasteboard) -> ClipboardBackup {
+    // SAFETY: `NSPasteboardTypeString` is a constant Apple framework NSString.
+    let string_type = unsafe { NSPasteboardTypeString };
+    let fallback_text = pb.stringForType(string_type).map(|s| s.to_string());
+
+    let Some(items) = pb.pasteboardItems() else {
+        return ClipboardBackup::Items(Vec::new());
+    };
+    if items.is_empty() {
+        return ClipboardBackup::Items(Vec::new());
+    }
+
+    let mut total_bytes = 0usize;
+    let mut captured = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let mut entry = Vec::new();
+        for uti in item.types().iter() {
+            let Some(data) = item.dataForType(&uti) else {
+                continue;
+            };
+            let slice = data.to_vec();
+            total_bytes = total_bytes.saturating_add(slice.len());
+            if total_bytes > MAX_CLIPBOARD_BACKUP_BYTES {
+                return ClipboardBackup::PlainText(fallback_text);
+            }
+            entry.push((uti.to_string(), slice));
+        }
+        if !entry.is_empty() {
+            captured.push(entry);
+        }
+    }
+    ClipboardBackup::Items(captured)
+}
+
 fn restore_clipboard_text(pb: &NSPasteboard, text: Option<&str>) {
     pb.clearContents();
     if let Some(old) = text {
@@ -45,21 +134,53 @@ fn restore_clipboard_text(pb: &NSPasteboard, text: Option<&str>) {
     }
 }
 
+fn restore_clipboard(pb: &NSPasteboard, backup: ClipboardBackup) {
+    match backup {
+        ClipboardBackup::PlainText(text) => restore_clipboard_text(pb, text.as_deref()),
+        ClipboardBackup::Items(items) => {
+            pb.clearContents();
+            if items.is_empty() {
+                return;
+            }
+            let mut writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(items.len());
+            for entry in items {
+                let pb_item = NSPasteboardItem::new();
+                let mut wrote_any = false;
+                for (uti, bytes) in entry {
+                    let ns_data = NSData::with_bytes(&bytes);
+                    let ns_uti = NSString::from_str(&uti);
+                    if pb_item.setData_forType(&ns_data, &ns_uti) {
+                        wrote_any = true;
+                    }
+                }
+                if wrote_any {
+                    writers.push(ProtocolObject::from_retained(pb_item));
+                }
+            }
+            if !writers.is_empty() {
+                let ns_items = NSArray::from_retained_slice(&writers);
+                let _ = pb.writeObjects(&ns_items);
+            }
+        }
+    }
+}
+
 /// Performs a background paste without polluting the user's clipboard:
-/// snapshots `changeCount` and current string contents, writes eager concrete pasteboard data
-/// (`owner: nil` so zero lazy `CFRunLoop` promises can deadlock on worker threads), pastes via
-/// `Cmd+V` to `pid`, and restores the previous clipboard ONLY if `changeCount` was not bumped by
-/// a concurrent user copy.
+/// snapshots `changeCount` and all `NSPasteboardItem` UTI payloads (with 32 MiB cap), writes eager
+/// concrete pasteboard data (`owner: nil` so zero lazy `CFRunLoop` promises can deadlock on worker
+/// threads), pastes via `Cmd+V` to `pid`, and restores the previous clipboard ONLY if
+/// `changeCount` was not bumped by a concurrent user copy.
 pub fn clipboard_safe_paste_to_pid(
     pid: u32,
     window_id: u64,
     text: &str,
 ) -> Result<bool, PlatformError> {
+    let _pb_guard = PASTEBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pb = NSPasteboard::generalPasteboard();
+    let backup = snapshot_pasteboard(&pb);
     // SAFETY: `NSPasteboardTypeString` is a constant Apple framework NSString.
     let string_type = unsafe { NSPasteboardTypeString };
-
-    let prev_text = pb.stringForType(string_type).map(|s| s.to_string());
 
     pb.clearContents();
     let types = NSArray::from_slice(&[string_type]);
@@ -73,13 +194,24 @@ pub fn clipboard_safe_paste_to_pid(
         ));
     }
     let after_write_count = pb.changeCount();
+    let before_hot = burst_stream::peek_hot_burst_frame(window_id);
+    let before_seq = before_hot.as_ref().map(|f| f.seq);
+    let before_sig = before_hot
+        .as_ref()
+        .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
     post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
-    settle_with_runloop(Duration::from_millis(180));
+    settle_paste_with_early_exit(
+        window_id,
+        Duration::from_millis(45),
+        Duration::from_millis(180),
+        before_seq,
+        before_sig.as_ref(),
+    );
 
     // Only restore if the user did not perform a new copy during the settle window.
     if pb.changeCount() == after_write_count {
-        restore_clipboard_text(&pb, prev_text.as_deref());
+        restore_clipboard(&pb, backup);
         Ok(true)
     } else {
         Ok(false)
@@ -170,19 +302,29 @@ pub fn clipboard_safe_paste_files_to_pid(
     window_id: u64,
     paths: &[PathBuf],
 ) -> Result<bool, PlatformError> {
+    let _pb_guard = PASTEBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pb = NSPasteboard::generalPasteboard();
-    // SAFETY: `NSPasteboardTypeString` is a constant Apple framework NSString.
-    let string_type = unsafe { NSPasteboardTypeString };
-    let prev_text = pb.stringForType(string_type).map(|s| s.to_string());
+    let backup = snapshot_pasteboard(&pb);
 
     write_files_to_pasteboard(&pb, paths)?;
     let after_write_count = pb.changeCount();
+    let before_hot = burst_stream::peek_hot_burst_frame(window_id);
+    let before_seq = before_hot.as_ref().map(|f| f.seq);
+    let before_sig = before_hot
+        .as_ref()
+        .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
     post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
-    settle_with_runloop(Duration::from_millis(450));
+    settle_paste_with_early_exit(
+        window_id,
+        Duration::from_millis(90),
+        Duration::from_millis(450),
+        before_seq,
+        before_sig.as_ref(),
+    );
 
     if pb.changeCount() == after_write_count {
-        restore_clipboard_text(&pb, prev_text.as_deref());
+        restore_clipboard(&pb, backup);
         Ok(true)
     } else {
         Ok(false)
@@ -195,6 +337,9 @@ mod tests {
 
     #[test]
     fn pasteboard_writes_eager_file_url_and_filenames() {
+        let _guard = PASTEBOARD_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_path = std::env::temp_dir().join("anycu_测试指南.docx");
         std::fs::write(&tmp_path, b"test docx content").expect("write temp file");
 
@@ -241,5 +386,38 @@ mod tests {
             "expected file:// URL readback, got {file_url:?}"
         );
         assert!(filenames.is_some(), "expected NSFilenamesPboardType plist readback");
+    }
+
+    #[test]
+    fn multi_uti_clipboard_backup_restores_non_text_flavors() {
+        let _guard = PASTEBOARD_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pb = NSPasteboard::generalPasteboard();
+        let backup = snapshot_pasteboard(&pb);
+
+        let custom_uti = NSString::from_str("public.png");
+        let payload = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4];
+        pb.clearContents();
+        let item = NSPasteboardItem::new();
+        assert!(item.setData_forType(&NSData::with_bytes(&payload), &custom_uti));
+        let w: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        let arr = NSArray::from_retained_slice(&[w]);
+        assert!(pb.writeObjects(&arr));
+
+        let saved_custom = snapshot_pasteboard(&pb);
+        pb.clearContents();
+        pb.setString_forType(&NSString::from_str("temporary"), unsafe { NSPasteboardTypeString });
+        restore_clipboard(&pb, saved_custom);
+
+        let restored = pb
+            .pasteboardItems()
+            .and_then(|items| items.iter().next())
+            .and_then(|it| it.dataForType(&custom_uti))
+            .map(|d| d.to_vec());
+
+        restore_clipboard(&pb, backup);
+        assert_eq!(restored.as_deref(), Some(payload.as_slice()));
     }
 }

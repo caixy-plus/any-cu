@@ -301,6 +301,31 @@ pub fn diff_trees(base_id: &SnapshotId, base: &UiTree, current: &UiTree, view: O
     diff_line_slices(base_id, &base_lines, &curr_lines)
 }
 
+fn normalize_line_for_diff(line: &str) -> String {
+    let Some(open) = line.find('[') else {
+        return line.to_string();
+    };
+    let Some(rel_close) = line[open..].find(']') else {
+        return line.to_string();
+    };
+    let close = open + rel_close;
+    let meta = &line[open + 1..close];
+    let kept: Vec<&str> = meta
+        .split(", ")
+        .filter(|part| {
+            !part
+                .strip_prefix("ref=e")
+                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    let mut out = String::with_capacity(line.len());
+    out.push_str(&line[..open]);
+    out.push('[');
+    out.push_str(&kept.join(", "));
+    out.push_str(&line[close..]);
+    out
+}
+
 fn diff_line_slices(base_id: &SnapshotId, base_lines: &[String], curr_lines: &[String]) -> TreeDiff {
     if base_lines == curr_lines {
         return TreeDiff {
@@ -311,23 +336,58 @@ fn diff_line_slices(base_id: &SnapshotId, base_lines: &[String], curr_lines: &[S
         };
     }
 
-    use std::collections::HashSet;
-    let base_set: HashSet<&str> = base_lines.iter().map(String::as_str).collect();
-    let curr_set: HashSet<&str> = curr_lines.iter().map(String::as_str).collect();
+    use std::collections::HashMap;
+    let base_norm: Vec<String> = base_lines.iter().map(|l| normalize_line_for_diff(l)).collect();
+    let curr_norm: Vec<String> = curr_lines.iter().map(|l| normalize_line_for_diff(l)).collect();
 
-    let removed: Vec<&str> = base_lines
-        .iter()
-        .map(String::as_str)
-        .filter(|l| !curr_set.contains(l))
-        .collect();
-    let added: Vec<&str> = curr_lines
-        .iter()
-        .map(String::as_str)
-        .filter(|l| !base_set.contains(l))
-        .collect();
+    let mut curr_counts: HashMap<&str, usize> = HashMap::new();
+    for k in &curr_norm {
+        *curr_counts.entry(k.as_str()).or_insert(0) += 1;
+    }
+    let mut removed: Vec<&str> = Vec::new();
+    for (idx, line) in base_lines.iter().enumerate() {
+        let key = base_norm[idx].as_str();
+        if let Some(c) = curr_counts.get_mut(key)
+            && *c > 0
+        {
+            *c -= 1;
+        } else {
+            removed.push(line.as_str());
+        }
+    }
+
+    let mut base_counts: HashMap<&str, usize> = HashMap::new();
+    for k in &base_norm {
+        *base_counts.entry(k.as_str()).or_insert(0) += 1;
+    }
+    let mut added: Vec<&str> = Vec::new();
+    for (idx, line) in curr_lines.iter().enumerate() {
+        let key = curr_norm[idx].as_str();
+        if let Some(c) = base_counts.get_mut(key)
+            && *c > 0
+        {
+            *c -= 1;
+        } else {
+            added.push(line.as_str());
+        }
+    }
+
+    if removed.is_empty() && added.is_empty() {
+        return TreeDiff {
+            base_snapshot_id: base_id.clone(),
+            unchanged: true,
+            removed_count: 0,
+            patch_text: String::new(),
+        };
+    }
 
     let mut out = Vec::with_capacity(removed.len() + added.len() + 2);
-    out.push(format!("@@ diff base={} removed={} added={} @@", base_id.as_str(), removed.len(), added.len()));
+    out.push(format!(
+        "@@ diff base={} removed={} added={} @@",
+        base_id.as_str(),
+        removed.len(),
+        added.len()
+    ));
     for line in &removed {
         out.push(format!("- {line}"));
     }
@@ -557,5 +617,96 @@ mod tests {
         assert!(row.is_interactive());
         let line = format_node_line(&row, 1);
         assert!(line.contains("[ref=e9, @(24,119,210x24)]"));
+    }
+
+    #[test]
+    fn tree_diff_ignores_ref_renumbering_when_top_node_inserted() {
+        let mk_btn = |ref_id: &str, name: &str, y: f64| UiNode {
+            ref_id: ref_id.into(),
+            role: "AXButton".into(),
+            name: Some(name.into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect {
+                x: 10.0,
+                y,
+                width: 100.0,
+                height: 30.0,
+            }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec!["AXPress".into()],
+            backend_key: None,
+            children: vec![],
+        };
+        let t_base = UiTree {
+            title: "List".into(),
+            url: None,
+            roots: vec![UiNode {
+                ref_id: "e1".into(),
+                role: "AXWindow".into(),
+                name: Some("List".into()),
+                value: None,
+                description: None,
+                url: None,
+                identifier: None,
+                placeholder: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                checked: None,
+                actions: vec![],
+                backend_key: None,
+                children: vec![
+                    mk_btn("e2", "MsgA", 50.0),
+                    mk_btn("e3", "MsgB", 90.0),
+                ],
+            }],
+        };
+        // Inserting "Banner" at top shifts MsgA -> e3, MsgB -> e4.
+        let t_curr = UiTree {
+            title: "List".into(),
+            url: None,
+            roots: vec![UiNode {
+                ref_id: "e1".into(),
+                role: "AXWindow".into(),
+                name: Some("List".into()),
+                value: None,
+                description: None,
+                url: None,
+                identifier: None,
+                placeholder: None,
+                bounds: None,
+                enabled: true,
+                focused: false,
+                checked: None,
+                actions: vec![],
+                backend_key: None,
+                children: vec![
+                    mk_btn("e2", "Banner", 10.0),
+                    mk_btn("e3", "MsgA", 50.0),
+                    mk_btn("e4", "MsgB", 90.0),
+                ],
+            }],
+        };
+
+        let out = render_tree(
+            &t_curr,
+            ObservationView::Compact,
+            None,
+            0,
+            100,
+            Some((&SnapshotId("snap_1".into()), &t_base)),
+        );
+        let diff = out.diff.unwrap();
+        assert!(!diff.unchanged);
+        assert_eq!(diff.removed_count, 0);
+        assert!(diff.patch_text.contains("+   - AXButton \"Banner\" [ref=e2, @(10,10,100x30)]"));
+        assert!(!diff.patch_text.contains("MsgA"));
+        assert!(!diff.patch_text.contains("MsgB"));
     }
 }

@@ -50,8 +50,14 @@ async fn mcp_server_exposes_self_teaching_instructions_and_all_17_tools() {
             code: "const s = await anycu.serviceInfo(); return { zeroHijack: s.zero_hijack_enforced };".into(),
             scope: Some("cell".into()),
             timeout_ms: Some(5000),
+            session_id: None,
         }))
         .await
         .unwrap();
     assert_eq!(script_res.is_error, Some(false));
+
+    let empty_reset: anycu_mcp::server::ResetScriptParams =
+        serde_json::from_str("{}").expect("empty {} should deserialize into ResetScriptParams");
+    let reset_res = server.reset_script(Parameters(empty_reset)).await.unwrap();
+    assert_ne!(reset_res.is_error, Some(true));
 }

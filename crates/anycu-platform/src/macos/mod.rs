@@ -6,21 +6,26 @@ pub mod clipboard;
 pub mod input;
 pub mod ocr;
 pub mod permissions;
+pub mod window_tuck;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anycu_core::{
     ActionErrorCode, ActionReceipt, ActionRequest, AppInfo, ChannelKind, GridSignature,
     ObservationMode, PasteFormat, PermissionKind, Rect, SystemPermissionsReport, TargetId,
-    TargetLocator, UiNode, UiTree, WindowInfo, compute_grid_signature, patch_signature_8x8,
+    TargetLocator, UiNode, UiTree, WindowInfo, compute_grid_signature, diff_dirty_roi,
+    patch_signature_8x8,
 };
 use async_trait::async_trait;
-use objc2_app_kit::NSRunningApplication;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use screencapturekit::prelude::*;
 
 use crate::{
-    DesktopBackend, DesktopObserveData, DesktopObserveOptions, DesktopPreviewFrame, PlatformError,
+    DesktopBackend, DesktopObserveData, DesktopObserveOptions, DesktopObserveTimings,
+    DesktopPreviewFrame, PlatformError,
 };
 
 pub struct MacOsBackend;
@@ -89,32 +94,40 @@ impl DesktopBackend for MacOsBackend {
     ) -> Result<DesktopObserveData, PlatformError> {
         tokio::task::spawn_blocking(move || {
             let locked = capture::is_screen_locked();
-            let mut tree = if matches!(mode, ObservationMode::Tree | ObservationMode::Full) {
-                Some(ax::observe_ax_tree(pid, window_id)?)
-            } else {
-                None
-            };
-
-            let want_auto_ocr = !locked
-                && tree.is_some()
+            let mut window_minimized = apps::is_window_on_screen_by_id(window_id) == Some(false);
+            let want_ocr_from_mode = !locked
                 && match (mode, options.include_ocr) {
                     (ObservationMode::Tree, Some(true)) => true,
                     (ObservationMode::Full, Some(false)) => false,
                     (ObservationMode::Full, _) => true,
                     _ => false,
                 };
-            let need_rgba = include_raw_rgba || want_auto_ocr;
+            let need_rgba = include_raw_rgba || want_ocr_from_mode;
 
-            let (image_bytes, image_mime, mut rgba_bytes, mut width, mut height, final_locked) =
+            let mut ax_ms: Option<u64> = None;
+            let mut capture_ms: Option<u64> = None;
+            let mut ocr_ms: Option<u64> = None;
+            let mut ocr_nodes_count: usize = 0;
+            let mut ocr_cached = false;
+
+            let (mut tree, image_bytes, image_mime, mut rgba_bytes, mut width, mut height, final_locked) =
                 match mode {
                     ObservationMode::Tree => {
-                        let ocr_frame = if want_auto_ocr {
+                        let t_ax = Instant::now();
+                        let ax_tree = ax::observe_ax_tree(pid, window_id)?;
+                        ax_ms = Some(t_ax.elapsed().as_millis() as u64);
+                        let t_cap = Instant::now();
+                        let ocr_frame = if want_ocr_from_mode {
                             capture::capture_rgba_with_overlays(window_id, 1280).ok()
                         } else {
                             None
                         };
+                        if want_ocr_from_mode {
+                            capture_ms = Some(t_cap.elapsed().as_millis() as u64);
+                        }
                         if let Some((arc_rgba, w, h)) = ocr_frame {
                             (
+                                Some(ax_tree),
                                 None,
                                 None,
                                 Some(
@@ -126,20 +139,47 @@ impl DesktopBackend for MacOsBackend {
                                 locked,
                             )
                         } else {
-                            (None, None, None, 0, 0, locked)
+                            (Some(ax_tree), None, None, None, 0, 0, locked)
                         }
                     }
                     ObservationMode::Full => {
                         if locked {
-                            (None, None, None, 0, 0, true)
+                            let t_ax = Instant::now();
+                            let ax_tree = ax::observe_ax_tree(pid, window_id)?;
+                            ax_ms = Some(t_ax.elapsed().as_millis() as u64);
+                            (Some(ax_tree), None, None, None, 0, 0, true)
                         } else {
-                            match capture::capture_window_with_options(
-                                window_id,
-                                crop,
-                                need_rgba,
-                                options.fast_jpeg,
-                            ) {
+                            let (ax_res, cap_res) = std::thread::scope(|s| {
+                                let ax_handle = s.spawn(|| {
+                                    let t = Instant::now();
+                                    let res = ax::observe_ax_tree(pid, window_id);
+                                    (res, t.elapsed().as_millis() as u64)
+                                });
+                                let cap_handle = s.spawn(|| {
+                                    let t = Instant::now();
+                                    let res = capture::capture_window_with_options(
+                                        window_id,
+                                        crop,
+                                        need_rgba,
+                                        options.fast_jpeg,
+                                    );
+                                    (res, t.elapsed().as_millis() as u64)
+                                });
+                                (
+                                    ax_handle.join().unwrap_or_else(|_| {
+                                        (Err(PlatformError::Internal("AX observe thread panicked".into())), 0)
+                                    }),
+                                    cap_handle.join().unwrap_or_else(|_| {
+                                        (Err(PlatformError::Internal("capture thread panicked".into())), 0)
+                                    }),
+                                )
+                            });
+                            ax_ms = Some(ax_res.1);
+                            capture_ms = Some(cap_res.1);
+                            let ax_tree = ax_res.0?;
+                            match cap_res.0 {
                                 Ok(cap) => (
+                                    Some(ax_tree),
                                     Some(cap.image_bytes),
                                     Some(cap.image_mime.to_string()),
                                     cap.rgba_bytes,
@@ -147,19 +187,36 @@ impl DesktopBackend for MacOsBackend {
                                     cap.height,
                                     false,
                                 ),
-                                Err(PlatformError::ScreenLocked) => (None, None, None, 0, 0, true),
+                                Err(PlatformError::ScreenLocked) => {
+                                    (Some(ax_tree), None, None, None, 0, 0, true)
+                                }
+                                Err(PlatformError::WindowMinimized) => {
+                                    window_minimized = true;
+                                    (Some(ax_tree), None, None, None, 0, 0, false)
+                                }
+                                Err(PlatformError::NotFound(_))
+                                    if !ax_tree.roots.is_empty()
+                                        || apps::window_bounds_by_id(window_id).is_some() =>
+                                {
+                                    window_minimized =
+                                        apps::is_window_on_screen_by_id(window_id) == Some(false);
+                                    (Some(ax_tree), None, None, None, 0, 0, false)
+                                }
                                 Err(e) => return Err(e),
                             }
                         }
                     }
                     ObservationMode::Image => {
+                        let t_cap = Instant::now();
                         let cap = capture::capture_window_with_options(
                             window_id,
                             crop,
                             include_raw_rgba,
                             options.fast_jpeg,
                         )?;
+                        capture_ms = Some(t_cap.elapsed().as_millis() as u64);
                         (
+                            None,
                             Some(cap.image_bytes),
                             Some(cap.image_mime.to_string()),
                             cap.rgba_bytes,
@@ -170,6 +227,7 @@ impl DesktopBackend for MacOsBackend {
                     }
                 };
 
+            let want_auto_ocr = want_ocr_from_mode && tree.is_some();
             if want_auto_ocr
                 && !final_locked
                 && let (Some(t), Some(rgba)) = (tree.as_mut(), rgba_bytes.as_deref())
@@ -178,12 +236,41 @@ impl DesktopBackend for MacOsBackend {
             {
                 let force_ocr = options.include_ocr == Some(true);
                 let ax_rich_count = count_named_content_nodes(&t.roots, 0);
-                if force_ocr || ax_rich_count < 6 {
+                let window_bounds = apps::window_bounds_by_id(window_id);
+                let main_lacks_ax =
+                    window_bounds.is_some_and(|wb| main_canvas_lacks_ax_coverage(t, wb));
+                if force_ocr || ax_rich_count < 6 || main_lacks_ax {
+                    let t_ocr = Instant::now();
                     let ocr_bounds = ocr_screen_bounds(window_id, crop, width, height);
-                    if let Ok(ocr_nodes) = ocr::recognize_window_text_nodes(rgba, width, height, ocr_bounds)
-                        && !ocr_nodes.is_empty()
+                    let cache_key = OcrFrameCache::make_key(window_id, ocr_bounds);
+                    let curr_sig = compute_grid_signature(rgba, width, height);
+                    let cached_nodes = curr_sig.as_ref().and_then(|sig| {
+                        global_ocr_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .lookup(cache_key, sig)
+                    });
+                    if let Some(ocr_nodes) = cached_nodes {
+                        ocr_cached = true;
+                        ocr_nodes_count = ocr_nodes.len();
+                        ocr_ms = Some(t_ocr.elapsed().as_millis() as u64);
+                        if !ocr_nodes.is_empty() {
+                            append_ocr_group(t, ocr_nodes);
+                        }
+                    } else if let Ok(ocr_nodes) =
+                        ocr::recognize_window_text_nodes(rgba, width, height, ocr_bounds)
                     {
-                        append_ocr_group(t, ocr_nodes);
+                        ocr_nodes_count = ocr_nodes.len();
+                        ocr_ms = Some(t_ocr.elapsed().as_millis() as u64);
+                        if let Some(sig) = curr_sig {
+                            global_ocr_cache()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(cache_key, sig, ocr_nodes.clone());
+                        }
+                        if !ocr_nodes.is_empty() {
+                            append_ocr_group(t, ocr_nodes);
+                        }
                     }
                 }
             }
@@ -204,7 +291,14 @@ impl DesktopBackend for MacOsBackend {
                 width,
                 height,
                 screen_locked: final_locked,
-                window_minimized: false,
+                window_minimized,
+                timings: Some(DesktopObserveTimings {
+                    ax_ms,
+                    capture_ms,
+                    ocr_ms,
+                    ocr_nodes: ocr_nodes_count,
+                    ocr_cached,
+                }),
             })
         })
         .await
@@ -414,6 +508,31 @@ impl DesktopBackend for MacOsBackend {
 
     fn release_active_capture_sessions(&self) {
         burst_stream::global_burst_pool().stop_all();
+        window_tuck::global_window_tucker().restore_all();
+    }
+
+    fn set_window_tuck_enabled(&self, enabled: bool) {
+        window_tuck::global_window_tucker().set_enabled(enabled);
+    }
+
+    fn is_window_tuck_enabled(&self) -> bool {
+        window_tuck::global_window_tucker().is_enabled()
+    }
+
+    fn tuck_desktop_window(&self, pid: u32, window_id: u64, app_id: &str) {
+        window_tuck::global_window_tucker().ensure_tucked_or_touch(pid, window_id, app_id);
+    }
+
+    fn set_desktop_action_in_flight(&self, in_flight: bool) {
+        window_tuck::global_window_tucker().set_action_in_flight(in_flight);
+    }
+
+    fn restore_tucked_windows(&self) -> usize {
+        window_tuck::global_window_tucker().restore_all()
+    }
+
+    fn recover_tucked_windows_on_startup(&self) -> usize {
+        window_tuck::global_window_tucker().recover_from_disk()
     }
 }
 
@@ -443,6 +562,120 @@ fn count_named_content_nodes(nodes: &[UiNode], depth: usize) -> usize {
         total += count_named_content_nodes(&node.children, depth + 1);
     }
     total
+}
+
+fn node_has_name_or_value(node: &UiNode) -> bool {
+    node.name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || node
+            .value
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Detects hybrid custom-rendered apps (e.g. WeChat 4.x / QQ / WPS) whose top bar / left sidebar
+/// have enough AX controls (`ax_rich_count >= 6`) while the central main canvas lacks AX coverage.
+pub(crate) fn main_canvas_lacks_ax_coverage(tree: &UiTree, window_bounds: Rect) -> bool {
+    if window_bounds.width < 320.0 || window_bounds.height < 220.0 {
+        return false;
+    }
+    let left = window_bounds.x + 72.0;
+    let top = window_bounds.y + 56.0;
+    let right = window_bounds.x + window_bounds.width;
+    let bottom = window_bounds.y + window_bounds.height;
+
+    fn count_interior(
+        nodes: &[UiNode],
+        depth: usize,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> usize {
+        let mut count = 0usize;
+        for node in nodes {
+            if depth >= 1 && !is_window_chrome_role(&node.role) && node_has_name_or_value(node)
+                && let Some(b) = node.bounds
+            {
+                let cx = b.x + b.width * 0.5;
+                let cy = b.y + b.height * 0.5;
+                if cx >= left && cx <= right && cy >= top && cy <= bottom {
+                    count += 1;
+                }
+            }
+            count += count_interior(&node.children, depth + 1, left, top, right, bottom);
+        }
+        count
+    }
+
+    count_interior(&tree.roots, 0, left, top, right, bottom) < 3
+}
+
+type OcrCacheKey = (u64, i64, i64, i64, i64);
+
+struct OcrCacheEntry {
+    sig: GridSignature,
+    nodes: Vec<UiNode>,
+    seq: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct OcrFrameCache {
+    entries: HashMap<OcrCacheKey, OcrCacheEntry>,
+    next_seq: u64,
+}
+
+impl OcrFrameCache {
+    const MAX_ENTRIES: usize = 16;
+
+    pub(crate) fn make_key(window_id: u64, bounds: Rect) -> OcrCacheKey {
+        (
+            window_id,
+            bounds.x.round() as i64,
+            bounds.y.round() as i64,
+            bounds.width.round() as i64,
+            bounds.height.round() as i64,
+        )
+    }
+
+    pub(crate) fn lookup(&mut self, key: OcrCacheKey, curr_sig: &GridSignature) -> Option<Vec<UiNode>> {
+        let entry = self.entries.get_mut(&key)?;
+        if diff_dirty_roi(&entry.sig, curr_sig, 4).is_none() {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            entry.seq = self.next_seq;
+            return Some(entry.nodes.clone());
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, key: OcrCacheKey, sig: GridSignature, nodes: Vec<UiNode>) {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= Self::MAX_ENTRIES
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(&k, _)| k)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            OcrCacheEntry {
+                sig,
+                nodes,
+                seq: self.next_seq,
+            },
+        );
+    }
+}
+
+static OCR_FRAME_CACHE: OnceLock<Mutex<OcrFrameCache>> = OnceLock::new();
+
+fn global_ocr_cache() -> &'static Mutex<OcrFrameCache> {
+    OCR_FRAME_CACHE.get_or_init(|| Mutex::new(OcrFrameCache::default()))
 }
 
 fn ocr_screen_bounds(window_id: u64, crop: Option<Rect>, width: u32, height: u32) -> Rect {
@@ -841,6 +1074,15 @@ fn execute_sync(
             if let Some(spid) = non_loginwindow_secure_input_pid() {
                 return Err(PlatformError::SecureInputActive(spid));
             }
+            let is_background = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .is_none_or(|app| app.processIdentifier() != (*pid as i32));
+            if is_background && ax::try_press_menubar_shortcut(*pid, keys).unwrap_or(false) {
+                return Ok((
+                    ChannelKind::Ax,
+                    Some("delivered via AXMenuBar shortcut".into()),
+                ));
+            }
             input::post_key_sequence_to_pid(*pid, *window_id, keys)?;
             Ok((ChannelKind::BgMsg, Some("delivered via CGEventPostToPid".into())))
         }
@@ -870,5 +1112,132 @@ fn execute_sync(
         _ => Err(PlatformError::BackgroundDeliveryUnsupported(
             "action not supported for desktop target".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_btn(ref_id: &str, name: &str, x: f64, y: f64) -> UiNode {
+        UiNode {
+            ref_id: ref_id.into(),
+            role: "AXButton".into(),
+            name: Some(name.into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect {
+                x,
+                y,
+                width: 36.0,
+                height: 24.0,
+            }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec!["AXPress".into()],
+            children: vec![],
+            backend_key: None,
+        }
+    }
+
+    #[test]
+    fn mixed_canvas_triggers_ocr_when_outer_chrome_exceeds_6_and_interior_lt_3() {
+        let win_bounds = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        // 8 buttons in top bar (y < 156) & left sidebar (x < 172), only 1 in central canvas.
+        let mut children = vec![
+            mk_btn("e2", "Tab1", 200.0, 110.0),
+            mk_btn("e3", "Tab2", 260.0, 110.0),
+            mk_btn("e4", "Tab3", 320.0, 110.0),
+            mk_btn("e5", "Side1", 110.0, 200.0),
+            mk_btn("e6", "Side2", 110.0, 260.0),
+            mk_btn("e7", "Side3", 110.0, 320.0),
+            mk_btn("e8", "Side4", 110.0, 380.0),
+            mk_btn("e9", "Send", 500.0, 500.0),
+        ];
+        let sparse_canvas_tree = UiTree {
+            title: "WeChat".into(),
+            url: None,
+            roots: vec![UiNode {
+                ref_id: "e1".into(),
+                role: "AXWindow".into(),
+                name: Some("WeChat".into()),
+                value: None,
+                description: None,
+                url: None,
+                identifier: None,
+                placeholder: None,
+                bounds: Some(win_bounds),
+                enabled: true,
+                focused: false,
+                checked: None,
+                actions: vec![],
+                children: children.clone(),
+                backend_key: None,
+            }],
+        };
+        assert!(count_named_content_nodes(&sparse_canvas_tree.roots, 0) >= 6);
+        assert!(main_canvas_lacks_ax_coverage(&sparse_canvas_tree, win_bounds));
+
+        // Adding 2 more named interior nodes (>= 3 total) suppresses forced interior OCR.
+        children.push(mk_btn("e10", "MsgA", 400.0, 260.0));
+        children.push(mk_btn("e11", "MsgB", 400.0, 320.0));
+        let rich_canvas_tree = UiTree {
+            title: "NativeCocoa".into(),
+            url: None,
+            roots: vec![UiNode {
+                ref_id: "e1".into(),
+                role: "AXWindow".into(),
+                name: Some("NativeCocoa".into()),
+                value: None,
+                description: None,
+                url: None,
+                identifier: None,
+                placeholder: None,
+                bounds: Some(win_bounds),
+                enabled: true,
+                focused: false,
+                checked: None,
+                actions: vec![],
+                children,
+                backend_key: None,
+            }],
+        };
+        assert!(!main_canvas_lacks_ax_coverage(&rich_canvas_tree, win_bounds));
+    }
+
+    #[test]
+    fn ocr_frame_cache_hits_identical_signature_and_invalidates_on_dirty_frame() {
+        let mut cache = OcrFrameCache::default();
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        let key = OcrFrameCache::make_key(42, bounds);
+        let frame_a = vec![120u8; 320 * 240 * 4];
+        let mut frame_b = frame_a.clone();
+        for px in frame_b[0..320 * 60 * 4].chunks_exact_mut(4) {
+            px[0] = 240;
+            px[1] = 240;
+            px[2] = 240;
+        }
+        let sig_a = compute_grid_signature(&frame_a, 320, 240).unwrap();
+        let sig_b = compute_grid_signature(&frame_b, 320, 240).unwrap();
+
+        let ocr_node = mk_btn("e50", "CachedOCR", 150.0, 150.0);
+        cache.insert(key, sig_a.clone(), vec![ocr_node]);
+
+        assert!(cache.lookup(key, &sig_a).is_some());
+        assert!(cache.lookup(key, &sig_b).is_none());
     }
 }

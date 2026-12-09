@@ -192,8 +192,10 @@ dependencies = [
 name = "anycu-mcp"
 version = "0.1.2"
 dependencies = [
+ "anycu-browser",
  "anycu-core",
  "anycu-daemon",
+ "anycu-platform",
  "async-trait",
  "rmcp",
  "schemars 1.2.3",

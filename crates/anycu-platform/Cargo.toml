@@ -24,6 +24,7 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSData",
     "NSDictionary",
     "NSError",
     "NSGeometry",
@@ -32,6 +33,7 @@ objc2-foundation = { version = "0.3", features = [
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSRunningApplication",
     "NSWorkspace",
 ] }

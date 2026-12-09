@@ -23,6 +23,7 @@ pub struct SnapshotRecord {
     pub id: SnapshotId,
     pub target: TargetId,
     pub tree: UiTree,
+    pub window_bounds: Option<Rect>,
     pub created_at: Instant,
 }
 
@@ -56,6 +57,49 @@ impl ScreenshotRecord {
     }
 }
 
+/// Adjusts a captured `Rect` when a window translated cleanly between snapshot/capture time and
+/// action execution time without resizing (e.g. edge-tucked or restored via `AXPosition`).
+pub fn rebase_rect_for_window_move(
+    rect: Rect,
+    snap_bounds: Option<Rect>,
+    live_bounds: Option<Rect>,
+) -> Rect {
+    if let (Some(sb), Some(lb)) = (snap_bounds, live_bounds)
+        && (lb.width - sb.width).abs() < 4.0
+        && (lb.height - sb.height).abs() < 4.0
+    {
+        let dx = lb.x - sb.x;
+        let dy = lb.y - sb.y;
+        return Rect {
+            x: rect.x + dx,
+            y: rect.y + dy,
+            width: rect.width,
+            height: rect.height,
+        };
+    }
+    rect
+}
+
+/// Adjusts a captured `Point` when a window translated cleanly between snapshot/capture time and
+/// action execution time without resizing.
+pub fn rebase_point_for_window_move(
+    pt: Point,
+    snap_bounds: Option<Rect>,
+    live_bounds: Option<Rect>,
+) -> Point {
+    if let (Some(sb), Some(lb)) = (snap_bounds, live_bounds)
+        && (lb.width - sb.width).abs() < 4.0
+        && (lb.height - sb.height).abs() < 4.0
+    {
+        Point {
+            x: pt.x + (lb.x - sb.x),
+            y: pt.y + (lb.y - sb.y),
+        }
+    } else {
+        pt
+    }
+}
+
 /// Manages grounded snapshot & screenshot IDs with TTL expiration and per-target latest tracking.
 pub struct SnapshotStore {
     ttl: Duration,
@@ -85,6 +129,15 @@ impl SnapshotStore {
     }
 
     pub fn insert_snapshot(&mut self, target: TargetId, tree: UiTree) -> SnapshotId {
+        self.insert_snapshot_with_bounds(target, tree, None)
+    }
+
+    pub fn insert_snapshot_with_bounds(
+        &mut self,
+        target: TargetId,
+        tree: UiTree,
+        window_bounds: Option<Rect>,
+    ) -> SnapshotId {
         let now = Instant::now();
         self.prune_expired(now);
         let id = SnapshotId(format!("snap_{}", self.next_seq));
@@ -96,6 +149,7 @@ impl SnapshotStore {
                 id: id.clone(),
                 target,
                 tree,
+                window_bounds,
                 created_at: now,
             },
         );
@@ -319,5 +373,21 @@ mod tests {
                 y: 290.0
             }
         );
+    }
+
+    #[test]
+    fn rebase_helpers_shift_translated_windows_and_skip_resized_or_unbounded() {
+        let snap_b = Some(Rect { x: 100.0, y: 120.0, width: 800.0, height: 600.0 });
+        let moved_b = Some(Rect { x: 1510.0, y: 980.0, width: 800.0, height: 600.0 });
+        let r = Rect { x: 200.0, y: 300.0, width: 80.0, height: 32.0 };
+        let shifted = rebase_rect_for_window_move(r, snap_b, moved_b);
+        assert_eq!(shifted, Rect { x: 1610.0, y: 1160.0, width: 80.0, height: 32.0 });
+
+        let pt = rebase_point_for_window_move(Point { x: 240.0, y: 316.0 }, snap_b, moved_b);
+        assert_eq!(pt, Point { x: 1650.0, y: 1176.0 });
+
+        let resized_b = Some(Rect { x: 1510.0, y: 980.0, width: 920.0, height: 600.0 });
+        assert_eq!(rebase_rect_for_window_move(r, snap_b, resized_b), r);
+        assert_eq!(rebase_rect_for_window_move(r, None, moved_b), r);
     }
 }

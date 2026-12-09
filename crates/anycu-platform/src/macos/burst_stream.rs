@@ -30,17 +30,45 @@ struct StreamSlot {
 
 pub struct BurstWindowStreamPool {
     lease_ttl: Duration,
+    max_streams: usize,
     slots: Mutex<HashMap<u64, StreamSlot>>,
     reaper_running: Arc<AtomicBool>,
 }
 
 impl BurstWindowStreamPool {
     pub fn new(lease_ttl: Duration) -> Self {
+        Self::with_cap(lease_ttl, 4)
+    }
+
+    pub fn with_cap(lease_ttl: Duration, max_streams: usize) -> Self {
         Self {
             lease_ttl,
+            max_streams: max_streams.clamp(1, 8),
             slots: Mutex::new(HashMap::new()),
             reaper_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn evict_lru_to_capacity(
+        guard: &mut HashMap<u64, StreamSlot>,
+        max_remaining: usize,
+    ) -> Vec<SCStream> {
+        let mut evicted = Vec::new();
+        while guard.len() > max_remaining {
+            let Some(oldest_wid) = guard
+                .iter()
+                .min_by_key(|(_, s)| s.last_access)
+                .map(|(&wid, _)| wid)
+            else {
+                break;
+            };
+            if let Some(mut stale) = guard.remove(&oldest_wid)
+                && let Some(st) = stale.stream.take()
+            {
+                evicted.push(st);
+            }
+        }
+        evicted
     }
 
     pub fn active_stream_count(&self) -> usize {
@@ -49,6 +77,17 @@ impl BurstWindowStreamPool {
 
     pub fn is_reaper_running(&self) -> bool {
         self.reaper_running.load(Ordering::Acquire)
+    }
+
+    /// Reads the latest already-cached hot frame for `window_id` without starting or extending
+    /// a capture stream (`ZERO_IDLE_OVERHEAD`).
+    pub fn peek_hot_frame(&self, window_id: u64) -> Option<BurstFrame> {
+        if window_id == 0 {
+            return None;
+        }
+        let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = guard.get(&window_id)?;
+        slot.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Refreshes the idle lease deadline for an already-active `window_id` stream without
@@ -98,8 +137,7 @@ impl BurstWindowStreamPool {
             ));
         }
         let now = Instant::now();
-        let mut evicted_others = Vec::new();
-        {
+        let evicted_lru = {
             let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = guard.get_mut(&window_id) {
                 slot.last_access = now;
@@ -111,16 +149,9 @@ impl BurstWindowStreamPool {
                 }
                 return Ok(None);
             }
-            let other_keys: Vec<u64> = guard.keys().copied().collect();
-            for other_wid in other_keys {
-                if let Some(mut stale) = guard.remove(&other_wid)
-                    && let Some(st) = stale.stream.take()
-                {
-                    evicted_others.push(st);
-                }
-            }
-        }
-        for st in evicted_others {
+            Self::evict_lru_to_capacity(&mut guard, self.max_streams.saturating_sub(1))
+        };
+        for st in evicted_lru {
             let _ = st.stop_capture();
         }
 
@@ -133,9 +164,16 @@ impl BurstWindowStreamPool {
             })? {
                 Ok(params) => params,
                 Err(PlatformError::NotFound(_)) => {
-                    crate::macos::capture::with_shareable_content(true, |content| {
+                    match crate::macos::capture::with_shareable_content(true, |content| {
                         build_stream_params(content, window_id, stream_max_width)
-                    })??
+                    })? {
+                        Ok(params) => params,
+                        Err(PlatformError::NotFound(_)) => {
+                            let all_spaces = crate::macos::capture::fetch_shareable_content(false)?;
+                            build_stream_params(&all_spaces, window_id, stream_max_width)?
+                        }
+                        Err(other) => return Err(other),
+                    }
                 }
                 Err(other) => return Err(other),
             };
@@ -206,16 +244,24 @@ impl BurstWindowStreamPool {
             .start_capture()
             .map_err(|e| PlatformError::Internal(format!("start_capture failed: {e}")))?;
 
-        {
+        let mut evicted = {
             let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
+            let mut stale = Self::evict_lru_to_capacity(&mut guard, self.max_streams.saturating_sub(1));
+            if let Some(mut replaced) = guard.insert(
                 window_id,
                 StreamSlot {
                     last_access: Instant::now(),
                     latest,
                     stream: Some(stream),
                 },
-            );
+            ) && let Some(st) = replaced.stream.take()
+            {
+                stale.push(st);
+            }
+            stale
+        };
+        for st in evicted.drain(..) {
+            let _ = st.stop_capture();
         }
         self.spawn_reaper_if_needed();
         Ok(None)
@@ -351,8 +397,20 @@ pub fn global_burst_pool() -> &'static Arc<BurstWindowStreamPool> {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|v| v.clamp(5, 120))
             .unwrap_or(35);
-        Arc::new(BurstWindowStreamPool::new(Duration::from_secs(secs)))
+        let max_streams = std::env::var("ANYCU_MACOS_MAX_STREAMS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 8))
+            .unwrap_or(4);
+        Arc::new(BurstWindowStreamPool::with_cap(
+            Duration::from_secs(secs),
+            max_streams,
+        ))
     })
+}
+
+pub fn peek_hot_burst_frame(window_id: u64) -> Option<BurstFrame> {
+    global_burst_pool().peek_hot_frame(window_id)
 }
 
 #[cfg(test)]
@@ -443,5 +501,41 @@ mod tests {
         }
         pool.stop_all();
         assert_eq!(pool.active_stream_count(), 0);
+    }
+
+    #[test]
+    fn burst_pool_retains_multiple_concurrent_windows_and_evicts_lru_above_cap() {
+        let pool = Arc::new(BurstWindowStreamPool::with_cap(Duration::from_secs(10), 2));
+        let now = Instant::now();
+        {
+            let mut guard = pool.slots.lock().unwrap();
+            guard.insert(
+                101,
+                StreamSlot {
+                    last_access: now - Duration::from_secs(5),
+                    latest: Arc::new(Mutex::new(None)),
+                    stream: None,
+                },
+            );
+            guard.insert(
+                102,
+                StreamSlot {
+                    last_access: now - Duration::from_secs(2),
+                    latest: Arc::new(Mutex::new(None)),
+                    stream: None,
+                },
+            );
+            // Both concurrent windows fit under max_streams=2 without evicting each other.
+            let _ = BurstWindowStreamPool::evict_lru_to_capacity(&mut guard, 2);
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains_key(&101));
+            assert!(guard.contains_key(&102));
+
+            // Making room for a 3rd concurrent window evicts only the oldest LRU slot (101), keeping 102.
+            let _ = BurstWindowStreamPool::evict_lru_to_capacity(&mut guard, pool.max_streams - 1);
+            assert_eq!(guard.len(), 1);
+            assert!(!guard.contains_key(&101));
+            assert!(guard.contains_key(&102));
+        }
     }
 }

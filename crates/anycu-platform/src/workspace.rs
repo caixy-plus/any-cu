@@ -500,6 +500,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                         height: obs.image_height.unwrap_or(0),
                         screen_locked: obs.screen_locked,
                         window_minimized: obs.window_minimized,
+                        timings: None,
                     });
                 }
                 return Err(PlatformError::Internal(
@@ -551,6 +552,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     height,
                     screen_locked: false,
                     window_minimized: false,
+                    timings: None,
                 });
             }
             return Err(PlatformError::BackgroundDeliveryUnsupported(

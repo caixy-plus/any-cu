@@ -82,6 +82,67 @@ impl AnyCuMcpServer {
             .await
             .map_err(|e| McpError::internal_error(format!("anyCu daemon IPC error: {e}"), None))
     }
+
+    async fn sync_native_browser_hint_if_available(&self) {
+        if let Some(ws_url) = anycu_browser::BrowserDiscovery::discover_native_devtools_ws() {
+            let _ = self
+                .call_daemon(DaemonRequest::RegisterNativeBrowserHint { ws_url })
+                .await;
+        }
+    }
+
+    async fn finish_action_response(
+        &self,
+        target: TargetId,
+        resp: DaemonResponse,
+        observe_after: Option<bool>,
+    ) -> Result<CallToolResult, McpError> {
+        if observe_after != Some(true)
+            || !matches!(&resp, DaemonResponse::Action(receipt) if receipt.ok)
+        {
+            return json_result(&resp);
+        }
+
+        let _ = self
+            .call_daemon(DaemonRequest::WaitSettled {
+                target: target.clone(),
+                min_quiet_ms: 28,
+                timeout_ms: 220,
+            })
+            .await;
+
+        let after = self
+            .call_daemon(DaemonRequest::Observe {
+                target,
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: None,
+                rect: None,
+                disable_diff: false,
+                offset: 0,
+                limit: 300,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+            })
+            .await?;
+
+        let mut action_val = serde_json::to_value(&resp)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        if let DaemonResponse::Observed(obs) = after
+            && let Some(obj) = action_val.as_object_mut()
+        {
+            obj.insert(
+                "after_observe".into(),
+                serde_json::json!({
+                    "snapshot_id": obs.snapshot_id,
+                    "dirty_roi_norm": obs.dirty_roi_norm,
+                    "observation": obs.observation,
+                }),
+            );
+        }
+        json_result(&action_val)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -309,6 +370,8 @@ pub struct ClickParams {
     pub count: Option<u8>,
     pub hold_ms: Option<u64>,
     pub channel_pref: Option<ActionChannelPreference>,
+    /// Wait briefly to settle and return the updated compact tree + `snapshot_id` (`after_observe`) in the same call.
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -323,6 +386,7 @@ pub struct TypeTextParams {
     pub selector: Option<String>,
     pub clear: Option<bool>,
     pub submit: Option<bool>,
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -336,6 +400,7 @@ pub struct SetValueParams {
     pub selector: Option<String>,
     pub value: String,
     pub autosubmit: Option<bool>,
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -349,6 +414,7 @@ pub struct PasteParams {
     pub y: Option<f64>,
     pub screenshot_id: Option<String>,
     pub selector: Option<String>,
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -356,6 +422,7 @@ pub struct PressKeyParams {
     pub target: TargetId,
     /// Key chord or space-separated sequence, e.g. "cmd+f" or "ctrl+a backspace".
     pub keys: String,
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -378,6 +445,7 @@ pub struct ScrollParams {
     pub dx: Option<f64>,
     /// Vertical pixel delta (DOM `deltaY` convention across desktop & browser: `-dy` scrolls UP toward top, `+dy` scrolls DOWN toward bottom).
     pub dy: Option<f64>,
+    pub observe_after: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -421,10 +489,20 @@ pub struct WorkspaceParams {
 pub struct RunScriptParams {
     /// JavaScript code executed in embedded QuickJS kernel with `anycu` async SDK.
     pub code: String,
-    /// "persistent" (default) or "cell".
+    /// "persistent" (default) or "cell" (lock-free parallel execution).
     pub scope: Option<String>,
     /// Execution timeout in milliseconds (default 30000, max 45000).
     pub timeout_ms: Option<u64>,
+    /// Optional isolated persistent session ID (defaults to "default"; distinct IDs run in parallel).
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ResetScriptParams {
+    /// Optional persistent session ID to reset; omit to reset all persistent sessions.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[tool_router]
@@ -480,6 +558,9 @@ impl AnyCuMcpServer {
         match resp {
             DaemonResponse::Observed(mut obs) => {
                 let img = obs.image_png_base64.take();
+                if obs.observation.is_some() {
+                    obs.tree = None;
+                }
                 let mime = obs
                     .image_mime
                     .clone()
@@ -512,6 +593,7 @@ impl AnyCuMcpServer {
             p.screenshot_id,
             p.selector,
         )?;
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::Click {
@@ -524,7 +606,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Type text in the background into a grounded target or current target focus.")]
@@ -544,6 +627,7 @@ impl AnyCuMcpServer {
         } else {
             None
         };
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::TypeText {
@@ -555,7 +639,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Directly replace value of a grounded input/control via AX/UIA/DOM without typing keystrokes.")]
@@ -571,6 +656,7 @@ impl AnyCuMcpServer {
             p.screenshot_id,
             p.selector,
         )?;
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::SetValue {
@@ -581,7 +667,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Clipboard-guarded background paste supporting Unicode/CJK/Markdown/HTML/files without overwriting user's newer copies. Optionally focuses a grounded ref or (x, y, screenshot_id) point before pasting.")]
@@ -607,6 +694,7 @@ impl AnyCuMcpServer {
         } else {
             p.text
         };
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::Paste {
@@ -617,7 +705,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Send keyboard shortcuts or key sequences (e.g. 'cmd+f' or 'ctrl+a backspace') to a background target.")]
@@ -625,6 +714,7 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::PressKey {
@@ -633,7 +723,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Scroll a background window or browser tab (`direction: 'up'|'down'|'left'|'right'`, `page: +1 up / -1 down`, or `dy: -px up / +px down`), optionally at a grounded ref or (x, y, screenshot_id) point.")]
@@ -656,6 +747,7 @@ impl AnyCuMcpServer {
         let (page, dx, dy) =
             normalize_scroll_axes(p.direction.as_deref(), p.page, p.dx, p.dy)
                 .map_err(|msg| McpError::invalid_params(msg, None))?;
+        let target_for_obs = p.target.clone();
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::Scroll {
@@ -667,7 +759,8 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            .await
     }
 
     #[tool(description = "Select an option or item on a grounded control.")]
@@ -712,6 +805,18 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<BrowserTabParams>,
     ) -> Result<CallToolResult, McpError> {
+        let wants_native = matches!(
+            &p.action,
+            BrowserTabAction::Open { profile, .. } | BrowserTabAction::Attach { profile, .. }
+                if profile.as_deref().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "native" | "main"))
+                    || (profile.is_none()
+                        && std::env::var("ANYCU_BROWSER_MODE")
+                            .map(|v| v.eq_ignore_ascii_case("native"))
+                            .unwrap_or(false))
+        );
+        if wants_native {
+            self.sync_native_browser_hint_if_available().await;
+        }
         let resp = self
             .call_daemon(DaemonRequest::ExecuteAction {
                 request: ActionRequest::BrowserTab {
@@ -755,6 +860,7 @@ impl AnyCuMcpServer {
 
     #[tool(description = "Inspect anyCu runtime version, OS permissions status, connected stealth browsers, and zero-hijack enforcement status.")]
     pub async fn service_info(&self) -> Result<CallToolResult, McpError> {
+        self.sync_native_browser_hint_if_available().await;
         let resp = self.call_daemon(DaemonRequest::ServiceInfo).await?;
         json_result(&resp)
     }
@@ -764,11 +870,19 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<RunScriptParams>,
     ) -> Result<CallToolResult, McpError> {
+        if p.code.contains("native")
+            || std::env::var("ANYCU_BROWSER_MODE")
+                .map(|v| v.eq_ignore_ascii_case("native"))
+                .unwrap_or(false)
+        {
+            self.sync_native_browser_hint_if_available().await;
+        }
         let resp = self
             .call_daemon(DaemonRequest::RunScript {
                 code: p.code,
                 scope: p.scope,
                 timeout_ms: p.timeout_ms,
+                session_id: p.session_id,
             })
             .await?;
 
@@ -807,9 +921,16 @@ impl AnyCuMcpServer {
         }
     }
 
-    #[tool(description = "Reset the persistent QuickJS script kernel state.")]
-    async fn reset_script(&self) -> Result<CallToolResult, McpError> {
-        let resp = self.call_daemon(DaemonRequest::ResetScript).await?;
+    #[tool(description = "Reset persistent QuickJS script kernel state (all sessions, or one `session_id`).")]
+    pub async fn reset_script(
+        &self,
+        Parameters(p): Parameters<ResetScriptParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let resp = self
+            .call_daemon(DaemonRequest::ResetScript {
+                session_id: p.session_id,
+            })
+            .await?;
         json_result(&resp)
     }
 }
@@ -961,5 +1082,226 @@ mod tests {
         assert_eq!(untouched, outside_file.to_string_lossy());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcp_observe_slims_duplicate_tree_while_run_script_keeps_find_nodes() {
+        use std::sync::Arc;
+        use anycu_core::{
+            ObservationMode, ObservationView, TargetId, UiNode, UiTree,
+        };
+        use anycu_daemon::AnyCuEngine;
+        use anycu_platform::{DesktopBackend, DesktopObserveData, PlatformError};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        struct StubDesktop;
+
+        #[async_trait::async_trait]
+        impl DesktopBackend for StubDesktop {
+            async fn list_apps(&self, _: bool) -> Result<Vec<anycu_core::AppInfo>, PlatformError> {
+                Ok(Vec::new())
+            }
+            async fn list_windows(&self, _: Option<&str>) -> Result<Vec<anycu_core::WindowInfo>, PlatformError> {
+                Ok(Vec::new())
+            }
+            async fn launch_app_background(&self, _: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            async fn observe_window(
+                &self,
+                _: u32,
+                _: u64,
+                mode: ObservationMode,
+                _: Option<anycu_core::Rect>,
+                _: bool,
+            ) -> Result<DesktopObserveData, PlatformError> {
+                let tree = if matches!(mode, ObservationMode::Tree | ObservationMode::Full) {
+                    Some(UiTree {
+                        title: "StubWin".into(),
+                        url: None,
+                        roots: vec![UiNode {
+                            ref_id: "e1".into(),
+                            role: "AXWindow".into(),
+                            name: Some("StubWin".into()),
+                            value: None,
+                            description: None,
+                            url: None,
+                            identifier: None,
+                            placeholder: None,
+                            bounds: Some(anycu_core::Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 }),
+                            enabled: true,
+                            focused: false,
+                            checked: None,
+                            actions: vec![],
+                            children: vec![UiNode {
+                                ref_id: "e2".into(),
+                                role: "AXButton".into(),
+                                name: Some("SendBtn".into()),
+                                value: None,
+                                description: None,
+                                url: None,
+                                identifier: None,
+                                placeholder: None,
+                                bounds: Some(anycu_core::Rect { x: 100.0, y: 100.0, width: 80.0, height: 30.0 }),
+                                enabled: true,
+                                focused: false,
+                                checked: None,
+                                actions: vec!["AXPress".into()],
+                                children: vec![],
+                                backend_key: Some("0.0".into()),
+                            }],
+                            backend_key: Some("0".into()),
+                        }],
+                    })
+                } else {
+                    None
+                };
+                Ok(DesktopObserveData {
+                    tree,
+                    png_bytes: None,
+                    image_mime: None,
+                    rgba_bytes: None,
+                    width: 400,
+                    height: 300,
+                    screen_locked: false,
+                    window_minimized: false,
+                    timings: None,
+                })
+            }
+            async fn capture_window_preview(&self, _: u32, _: u64, _: u32) -> Result<anycu_platform::DesktopPreviewFrame, PlatformError> {
+                Err(PlatformError::NotFound("unused".into()))
+            }
+            async fn execute_action(
+                &self,
+                _: &anycu_core::ActionRequest,
+                _: Option<&str>,
+                _: Option<anycu_core::Rect>,
+            ) -> anycu_core::ActionReceipt {
+                anycu_core::ActionReceipt::success(anycu_core::ChannelKind::Ax, 1, true)
+            }
+            fn check_permissions(&self) -> anycu_core::SystemPermissionsReport {
+                anycu_core::SystemPermissionsReport::default()
+            }
+            async fn probe_permission_live(&self, _: anycu_core::PermissionKind) -> (bool, String) {
+                (true, "ok".into())
+            }
+            fn open_permission_settings(&self, _: anycu_core::PermissionKind) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn request_system_permission(&self, _: anycu_core::PermissionKind) -> bool {
+                true
+            }
+            fn is_system_settings_active(&self) -> bool {
+                false
+            }
+            fn is_screen_locked(&self) -> bool {
+                false
+            }
+            fn window_bounds(&self, _: u64) -> Option<anycu_core::Rect> {
+                Some(anycu_core::Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 })
+            }
+        }
+
+        let engine = AnyCuEngine::new(
+            Arc::new(StubDesktop),
+            Arc::new(anycu_browser::BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let server = super::AnyCuMcpServer::new(Arc::new(super::InProcessDaemonClient::new(engine)));
+        let target = TargetId::DesktopWindow {
+            app_id: "com.example.stub".into(),
+            pid: 99,
+            window_id: 1,
+        };
+
+        // 1) MCP `observe` keeps compact `observation` and omits redundant `tree`.
+        let obs_res = server
+            .observe(Parameters(super::ObserveParams {
+                target: target.clone(),
+                mode: Some(ObservationMode::Tree),
+                view: Some(ObservationView::Compact),
+                filter: None,
+                rect: None,
+                disable_diff: None,
+                offset: None,
+                limit: None,
+                fast_jpeg: None,
+                include_ocr: None,
+                som: None,
+            }))
+            .await
+            .unwrap();
+        let text = obs_res.content[0].as_text().unwrap().text.as_str();
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(parsed.get("observation").is_some());
+        assert!(parsed.get("tree").is_none(), "MCP observe should omit redundant tree JSON: {text}");
+
+        // 2) `run_script` still receives `obs.tree` so `anycu.findNodes` works identically.
+        let script_res = server
+            .run_script(Parameters(super::RunScriptParams {
+                code: r#"
+                    const obs = await anycu.observe({
+                        target: { kind: 'desktop_window', app_id: 'com.example.stub', pid: 99, window_id: 1 },
+                        mode: 'tree'
+                    });
+                    return anycu.findNodes(obs, { name: 'SendBtn' }).map(n => n.ref_id);
+                "#
+                .into(),
+                scope: Some("cell".into()),
+                timeout_ms: Some(3000),
+                session_id: None,
+            }))
+            .await
+            .unwrap();
+        let script_json: serde_json::Value =
+            serde_json::from_str(&script_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(script_json["value"], serde_json::json!(["e2"]));
+
+        // 3) `observe_after: true` on action returns compact `after_observe` with `snapshot_id` & no raw `tree`.
+        let obs_parsed = parsed;
+        let snap_id = obs_parsed["snapshot_id"].as_str().unwrap().to_string();
+        let click_plain = server
+            .click(Parameters(super::ClickParams {
+                target: target.clone(),
+                ref_id: Some("e2".into()),
+                snapshot_id: Some(snap_id.clone()),
+                x: None,
+                y: None,
+                screenshot_id: None,
+                selector: None,
+                button: None,
+                count: None,
+                hold_ms: None,
+                channel_pref: None,
+                observe_after: Some(false),
+            }))
+            .await
+            .unwrap();
+        let plain_json: serde_json::Value =
+            serde_json::from_str(&click_plain.content[0].as_text().unwrap().text).unwrap();
+        assert!(plain_json.get("after_observe").is_none());
+
+        let click_with_obs = server
+            .click(Parameters(super::ClickParams {
+                target,
+                ref_id: Some("e2".into()),
+                snapshot_id: Some(snap_id),
+                x: None,
+                y: None,
+                screenshot_id: None,
+                selector: None,
+                button: None,
+                count: None,
+                hold_ms: None,
+                channel_pref: None,
+                observe_after: Some(true),
+            }))
+            .await
+            .unwrap();
+        let obs_after_json: serde_json::Value =
+            serde_json::from_str(&click_with_obs.content[0].as_text().unwrap().text).unwrap();
+        assert!(obs_after_json["after_observe"]["snapshot_id"].as_str().is_some());
+        assert!(obs_after_json["after_observe"]["observation"]["tree_text"].as_str().is_some());
+        assert!(obs_after_json["after_observe"].get("tree").is_none());
     }
 }

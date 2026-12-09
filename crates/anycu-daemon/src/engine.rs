@@ -1,18 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anycu_browser::{BrowserDiscovery, BrowserManager};
+use anycu_browser::{BrowserDiscovery, BrowserManager, LaunchMode, NativeDevToolsDiscovery};
 use anycu_core::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache,
     AppPolicyStore, BrowserTabAction, ChannelKind, DaemonRequest, DaemonResponse, GridSignature,
     HudEvent, HudStateKind, NodeQuery, ObservationMode, ObservationView, ObserveResult,
     PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, PolicyDecision,
     Rect, SnapshotError, SnapshotStore, SystemPermissionsReport, TargetId, TargetLocator,
-    TargetSummary, WorkspaceAction, compute_grid_signature, default_playbooks_dir,
+    TargetSummary, UiTree, WorkspaceAction, compute_grid_signature, default_playbooks_dir,
     diff_dirty_roi, find_nodes, load_playbook_from, normalize_scroll_axes,
-    render_som_annotated_jpeg, render_tree, save_playbook_to, substitute_playbook_params,
+    rebase_point_for_window_move, rebase_rect_for_window_move, render_som_annotated_jpeg,
+    render_tree, save_playbook_to, substitute_playbook_params,
 };
 use anycu_platform::{
     DesktopBackend, DesktopObserveOptions, IsolatedWorkspaceProvider, PlatformError,
@@ -24,8 +25,134 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 
-use crate::audit::{AuditEntry, now_unix_ms, record_audit_entry};
+use crate::audit::{
+    AuditEntry, ObserveStageTimings, ObserveStats, now_unix_ms, record_audit_entry,
+};
 use crate::preview::PreviewHub;
+
+tokio::task_local! {
+    static IN_SCRIPT_CALL: bool;
+}
+
+fn current_via_script() -> Option<bool> {
+    IN_SCRIPT_CALL.try_with(|v| *v).ok().filter(|v| *v)
+}
+
+#[derive(Debug, Clone)]
+struct StepSummary {
+    op: String,
+    ok: bool,
+    verified: Option<bool>,
+    visual_changed: Option<bool>,
+    error_code: Option<String>,
+}
+
+#[derive(Default)]
+struct StallDetector {
+    by_target: HashMap<String, VecDeque<StepSummary>>,
+    order: VecDeque<String>,
+}
+
+impl StallDetector {
+    const MAX_TARGETS: usize = 64;
+    const WINDOW: usize = 8;
+
+    fn classify_and_record(&mut self, entry: &AuditEntry) -> (Option<String>, Option<u32>) {
+        let key = entry
+            .target
+            .as_deref()
+            .unwrap_or("_global")
+            .to_string();
+        if !self.by_target.contains_key(&key) {
+            if self.by_target.len() >= Self::MAX_TARGETS
+                && let Some(evict) = self.order.pop_front()
+            {
+                self.by_target.remove(&evict);
+            }
+            self.order.push_back(key.clone());
+        }
+        let ring = self.by_target.entry(key).or_default();
+        if ring.len() >= Self::WINDOW {
+            ring.pop_front();
+        }
+        ring.push_back(StepSummary {
+            op: entry.op.clone(),
+            ok: entry.ok,
+            verified: entry.verified,
+            visual_changed: entry.visual_changed,
+            error_code: entry.error_code.clone(),
+        });
+
+        let stale_streak = ring
+            .iter()
+            .rev()
+            .take_while(|s| {
+                matches!(
+                    s.error_code.as_deref(),
+                    Some("StaleSnapshot" | "StaleScreenshot")
+                )
+            })
+            .count() as u32;
+        if stale_streak >= 2 {
+            return (Some("stale_id_loop".into()), Some(stale_streak));
+        }
+
+        if matches!(
+            entry.error_code.as_deref(),
+            Some("PermissionRequired" | "BrowserDisconnectedByUser")
+        ) {
+            return (Some("permission_or_approval_blocked".into()), Some(1));
+        }
+
+        if entry.fallback_from.as_deref() == Some("ax") {
+            return (Some("ax_press_noop_fallback".into()), None);
+        }
+
+        if entry.op == "wait_settled" && entry.verified == Some(false) {
+            return (Some("settle_timeout".into()), None);
+        }
+
+        let is_action = matches!(
+            entry.op.as_str(),
+            "click" | "type_text" | "set_value" | "paste" | "press_key" | "scroll" | "select" | "drag"
+        );
+        if is_action
+            && (!entry.ok || entry.visual_changed == Some(false) || entry.verified == Some(false))
+        {
+            let noop_streak = ring
+                .iter()
+                .rev()
+                .take_while(|s| {
+                    s.op == entry.op
+                        && (!s.ok || s.visual_changed == Some(false) || s.verified == Some(false))
+                })
+                .count() as u32;
+            if noop_streak >= 2 {
+                return (Some("repeated_noop".into()), Some(noop_streak));
+            }
+        }
+
+        if entry.op == "observe"
+            && entry.ok
+            && entry.channel.as_deref() == Some("ax")
+            && let Some(stats) = &entry.obs_stats
+            && stats.ax_nodes < 3
+            && stats.ocr_nodes == 0
+        {
+            return (Some("sparse_ax_no_ocr".into()), None);
+        }
+
+        if entry.op == "observe" && entry.elapsed_ms > 400 {
+            return (Some("slow_observe".into()), None);
+        }
+
+        if is_action && entry.op != "paste" && entry.elapsed_ms > 300 {
+            return (Some("slow_action".into()), None);
+        }
+
+        (None, None)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DetectedBrowserSummary {
@@ -34,17 +161,126 @@ pub struct DetectedBrowserSummary {
     pub native_ws_endpoint: Option<String>,
 }
 
+#[derive(Default)]
+struct AxPressAffinityCache {
+    entries: HashMap<(u32, String), (u8, Instant)>,
+}
+
+impl AxPressAffinityCache {
+    const MAX_ENTRIES: usize = 128;
+    const TTL: Duration = Duration::from_secs(600);
+
+    fn prune_expired(&mut self) {
+        self.entries
+            .retain(|_, (_, updated_at)| updated_at.elapsed() < Self::TTL);
+    }
+
+    fn prefers_bg_msg(&mut self, pid: u32, role: &str) -> bool {
+        let key = (pid, role.to_string());
+        let Some((count, updated_at)) = self.entries.get(&key).copied() else {
+            return false;
+        };
+        if updated_at.elapsed() >= Self::TTL {
+            self.entries.remove(&key);
+            return false;
+        }
+        count >= 2
+    }
+
+    fn record_ax_noop_bg_succeeded(&mut self, pid: u32, role: &str) {
+        self.prune_expired();
+        let key = (pid, role.to_string());
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= Self::MAX_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let next = self
+            .entries
+            .get(&key)
+            .map(|(c, _)| c.saturating_add(1))
+            .unwrap_or(1);
+        self.entries.insert(key, (next, Instant::now()));
+    }
+
+    fn record_ax_succeeded(&mut self, pid: u32, role: &str) {
+        self.entries.remove(&(pid, role.to_string()));
+    }
+}
+
+const MAX_PERSISTENT_SCRIPT_SESSIONS: usize = 16;
+
+#[derive(Default)]
+struct ScriptSessionPool {
+    sessions: HashMap<String, (Instant, Arc<Mutex<ScriptKernel>>)>,
+}
+
+impl ScriptSessionPool {
+    fn session_key(session_id: Option<&str>) -> String {
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => "default".to_string(),
+        }
+    }
+
+    fn get_existing(&mut self, key: &str) -> Option<Arc<Mutex<ScriptKernel>>> {
+        let entry = self.sessions.get_mut(key)?;
+        entry.0 = Instant::now();
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert_and_get(
+        &mut self,
+        key: String,
+        kernel: ScriptKernel,
+    ) -> Arc<Mutex<ScriptKernel>> {
+        if !self.sessions.contains_key(&key)
+            && self.sessions.len() >= MAX_PERSISTENT_SCRIPT_SESSIONS
+            && let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.sessions.remove(&oldest);
+        }
+        let arc = Arc::new(Mutex::new(kernel));
+        self.sessions.insert(key, (Instant::now(), Arc::clone(&arc)));
+        arc
+    }
+
+    fn take(&mut self, session_id: Option<&str>) -> Vec<Arc<Mutex<ScriptKernel>>> {
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => self
+                .sessions
+                .remove(id)
+                .into_iter()
+                .map(|(_, k)| k)
+                .collect(),
+            None => self.sessions.drain().map(|(_, (_, k))| k).collect(),
+        }
+    }
+}
+
 pub struct AnyCuEngine {
     desktop: Arc<dyn DesktopBackend>,
     browser: Arc<BrowserManager>,
     workspaces: Arc<dyn IsolatedWorkspaceProvider>,
     snapshots: Mutex<SnapshotStore>,
     anchors: std::sync::Mutex<AnchorCache>,
+    ax_affinity: std::sync::Mutex<AxPressAffinityCache>,
+    stall_detector: std::sync::Mutex<StallDetector>,
+    recent_audits: std::sync::Mutex<VecDeque<AuditEntry>>,
     grid_sigs: std::sync::Mutex<HashMap<String, GridSignature>>,
     policy: Mutex<AppPolicyStore>,
     reminders: Mutex<PermissionReminderTracker>,
     target_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    script_kernel: Mutex<Option<ScriptKernel>>,
+    script_kernels: Mutex<ScriptSessionPool>,
     paused: AtomicBool,
     privacy_curtain: AtomicBool,
     privacy_curtain_wake: std::sync::Mutex<Option<WakeAssertionGuard>>,
@@ -68,11 +304,14 @@ impl AnyCuEngine {
             workspaces,
             snapshots: Mutex::new(SnapshotStore::default()),
             anchors: std::sync::Mutex::new(AnchorCache::default()),
+            ax_affinity: std::sync::Mutex::new(AxPressAffinityCache::default()),
+            stall_detector: std::sync::Mutex::new(StallDetector::default()),
+            recent_audits: std::sync::Mutex::new(VecDeque::with_capacity(64)),
             grid_sigs: std::sync::Mutex::new(HashMap::new()),
             policy: Mutex::new(AppPolicyStore::load_default()),
             reminders: Mutex::new(PermissionReminderTracker::default()),
             target_locks: Mutex::new(HashMap::new()),
-            script_kernel: Mutex::new(None),
+            script_kernels: Mutex::new(ScriptSessionPool::default()),
             paused: AtomicBool::new(false),
             privacy_curtain: AtomicBool::new(false),
             privacy_curtain_wake: std::sync::Mutex::new(None),
@@ -152,11 +391,82 @@ impl AnyCuEngine {
     }
 
     pub fn new_default() -> Arc<Self> {
-        Self::new(
+        let engine = Self::new(
             Arc::from(anycu_platform::create_desktop_backend()),
             Arc::new(BrowserManager::new()),
             Arc::from(anycu_platform::create_workspace_provider()),
-        )
+        );
+        let recovered = engine.desktop.recover_tucked_windows_on_startup();
+        if recovered > 0 {
+            tracing::info!("recovered {recovered} tucked desktop windows from previous crash");
+        }
+        engine
+    }
+
+    pub fn set_window_tuck_enabled(&self, enabled: bool) {
+        self.desktop.set_window_tuck_enabled(enabled);
+    }
+
+    pub fn is_window_tuck_enabled(&self) -> bool {
+        self.desktop.is_window_tuck_enabled()
+    }
+
+    pub fn restore_tucked_windows(&self) -> usize {
+        self.desktop.restore_tucked_windows()
+    }
+
+    pub fn recent_audits(&self) -> Vec<AuditEntry> {
+        self.recent_audits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn record_audit_with_stall(&self, mut entry: AuditEntry) {
+        if entry.via_script.is_none() {
+            entry.via_script = current_via_script();
+        }
+        let (stall_tag, repeat_streak) = self
+            .stall_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify_and_record(&entry);
+        entry.stall_tag = stall_tag;
+        entry.repeat_streak = repeat_streak;
+        record_audit_entry(&entry);
+        let mut ring = self.recent_audits.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= 64 {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_error_audit(
+        &self,
+        op: &str,
+        target: Option<&str>,
+        channel: Option<ChannelKind>,
+        elapsed_ms: u64,
+        code: ActionErrorCode,
+        locator_kind: Option<String>,
+        note: &str,
+    ) {
+        self.record_audit_with_stall(AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: op.to_string(),
+            target: target.map(ToString::to_string),
+            channel: channel.map(|c| channel_name(c).to_string()),
+            ok: false,
+            verified: Some(false),
+            elapsed_ms,
+            error_code: Some(format!("{code:?}")),
+            delivery_note: Some(sanitize_note(note)),
+            locator_kind,
+            ..Default::default()
+        });
     }
 
     pub fn subscribe_hud(&self) -> broadcast::Receiver<HudEvent> {
@@ -185,32 +495,98 @@ impl AnyCuEngine {
 
     pub fn check_permissions(&self) -> SystemPermissionsReport {
         let mut report = self.desktop.check_permissions();
-        let chrome_ws = BrowserDiscovery::discover_native_devtools_ws();
-        let chrome_ready = chrome_ws.is_some();
-        report.items.push(PermissionStatus {
-            kind: PermissionKind::ChromeRemoteDebugging,
-            granted: chrome_ready,
-            detail: if let Some(ref ws) = chrome_ws {
-                format!("检测到本机调试端口 ({ws})；anyCu 仅在执行浏览器操作或点「连接并保持」时连接 1 次并常驻复用，不会后台重复弹窗")
-            } else {
-                "当前未开启原生调试端口（无需额外授权，执行浏览器任务时会自动启动免弹窗无端口隐身管道）".into()
+        let discovery = BrowserDiscovery::discover_native_devtools_status();
+        let hint_ws = self.browser.active_native_ws_hint();
+
+        let status = match discovery {
+            NativeDevToolsDiscovery::Active { ws_url, source } => PermissionStatus {
+                kind: PermissionKind::ChromeRemoteDebugging,
+                granted: true,
+                detail: format!(
+                    "检测到本机调试端口 ({ws_url} · {source})；anyCu 仅在执行浏览器操作或点「连接并保持」时连接 1 次并常驻复用，不会后台重复弹窗"
+                ),
+                settings_uri: Some("chrome://inspect/#remote-debugging".into()),
+                inherited_from: None,
+                evidence: Some(ws_url),
             },
-            settings_uri: Some("chrome://inspect/#remote-debugging".into()),
-            inherited_from: None,
-            evidence: chrome_ws.or_else(|| Some("TCP 探测无活跃端口".into())),
-        });
+            NativeDevToolsDiscovery::PermissionDenied { path, message } => {
+                if let Some(ws) = hint_ws {
+                    PermissionStatus {
+                        kind: PermissionKind::ChromeRemoteDebugging,
+                        granted: true,
+                        detail: format!(
+                            "已通过 MCP 调用方宿主传入原生 Chrome 端点 ({ws})；anyCu.app 自身读取 {} 仍受 macOS 权限限制，如需在面板独立连接可在系统设置授予「完全磁盘访问权限」",
+                            path.display()
+                        ),
+                        settings_uri: Some(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+                                .into(),
+                        ),
+                        inherited_from: Some("MCP 调用方宿主".into()),
+                        evidence: Some(format!("{ws} · 独立读取受限 ({})", path.display())),
+                    }
+                } else {
+                    PermissionStatus {
+                        kind: PermissionKind::ChromeRemoteDebugging,
+                        granted: false,
+                        detail: format!(
+                            "macOS 拒绝 anyCu.app 读取 {} ({message})。如需接入原生 Chrome：前往「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」拖入蓝色 anyCu.app 图标（勿选黑色终端 anycu），授权后重启 anyCu.app；或将 `ws://127.0.0.1:<port>/devtools/browser/<id>` 写入 ~/.anycu/chrome-devtools-ws，或直接点「免弹窗启动」",
+                            path.display()
+                        ),
+                        settings_uri: Some(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+                                .into(),
+                        ),
+                        inherited_from: None,
+                        evidence: Some(format!(
+                            "permission_denied: {} ({message})",
+                            path.display()
+                        )),
+                    }
+                }
+            }
+            NativeDevToolsDiscovery::StaleOrUnreachable { path, port } => PermissionStatus {
+                kind: PermissionKind::ChromeRemoteDebugging,
+                granted: false,
+                detail: format!(
+                    "检测到残留调试端口 127.0.0.1:{port}（来自 {}），但本地端口无响应；请重启 Chrome 或重新启用 chrome://inspect/#remote-debugging，或点「免弹窗启动」",
+                    path.display()
+                ),
+                settings_uri: Some("chrome://inspect/#remote-debugging".into()),
+                inherited_from: None,
+                evidence: Some(format!(
+                    "stale_port: 127.0.0.1:{port} ({})",
+                    path.display()
+                )),
+            },
+            NativeDevToolsDiscovery::NotEnabled => PermissionStatus {
+                kind: PermissionKind::ChromeRemoteDebugging,
+                granted: false,
+                detail: "当前未开启原生调试端口（无需额外授权，执行浏览器任务时会自动启动免弹窗无端口隐身管道）".into(),
+                settings_uri: Some("chrome://inspect/#remote-debugging".into()),
+                inherited_from: None,
+                evidence: Some("TCP 探测无活跃端口".into()),
+            },
+        };
+        report.items.push(status);
         report
     }
 
     pub fn detect_browsers(&self) -> Vec<DetectedBrowserSummary> {
-        BrowserDiscovery::detect_installed_browsers()
+        let mut browsers: Vec<DetectedBrowserSummary> = BrowserDiscovery::detect_installed_browsers()
             .into_iter()
             .map(|b| DetectedBrowserSummary {
                 name: b.name,
                 executable: b.executable.display().to_string(),
                 native_ws_endpoint: b.native_ws_endpoint,
             })
-            .collect()
+            .collect();
+        if let Some(first) = browsers.first_mut()
+            && first.native_ws_endpoint.is_none()
+        {
+            first.native_ws_endpoint = self.browser.active_native_ws_hint();
+        }
+        browsers
     }
 
     pub async fn connect_native_browser(&self) -> Result<(String, usize), String> {
@@ -236,19 +612,48 @@ impl AnyCuEngine {
     pub async fn probe_permission_live(&self, kind: PermissionKind) -> (bool, String) {
         if kind == PermissionKind::ChromeRemoteDebugging {
             let t0 = Instant::now();
-            if self.browser.connected_count().await > 0 {
+            if self
+                .browser
+                .connected_sessions()
+                .await
+                .iter()
+                .any(|s| s.mode == LaunchMode::NativeRealProfile)
+            {
                 let tabs = self.browser.list_tabs().await;
                 let ms = t0.elapsed().as_millis();
                 return (
                     true,
-                    format!("已复用现有长连接（{ms}ms，不再弹窗）：当前共 {} 个标签页", tabs.len()),
+                    format!("已复用现有原生 Chrome 长连接（{ms}ms，不再弹窗）：当前共 {} 个标签页", tabs.len()),
                 );
             }
-            if BrowserDiscovery::discover_native_devtools_ws().is_none() {
-                return (
-                    false,
-                    "未检测到原生 Chrome 调试端口；点左侧「启动免弹窗浏览器」可永久免确认".into(),
-                );
+            if self.browser.active_native_ws_hint().is_none() {
+                match BrowserDiscovery::discover_native_devtools_status() {
+                    NativeDevToolsDiscovery::Active { .. } => {}
+                    NativeDevToolsDiscovery::PermissionDenied { path, message } => {
+                        return (
+                            false,
+                            format!(
+                                "macOS 拒绝 anyCu.app 读取 {} ({message})：请点上方「拖拽授权」将蓝色 anyCu.app 拖入「完全磁盘访问权限」（勿选黑色终端 anycu）并重启生效，或写入 ~/.anycu/chrome-devtools-ws，或点「免弹窗启动」",
+                                path.display()
+                            ),
+                        );
+                    }
+                    NativeDevToolsDiscovery::StaleOrUnreachable { path, port } => {
+                        return (
+                            false,
+                            format!(
+                                "发现残留调试端口 127.0.0.1:{port}（来自 {}）但未监听；请重启 Chrome 或重新启用 chrome://inspect/#remote-debugging",
+                                path.display()
+                            ),
+                        );
+                    }
+                    NativeDevToolsDiscovery::NotEnabled => {
+                        return (
+                            false,
+                            "未检测到原生 Chrome 调试端口；点左侧「免弹窗启动」可永久免确认".into(),
+                        );
+                    }
+                }
             }
             return match self.browser.connect_native_chrome().await {
                 Ok(_) => {
@@ -330,6 +735,25 @@ impl AnyCuEngine {
                     },
                 }
             }
+            DaemonRequest::RegisterNativeBrowserHint { ws_url } => {
+                match self.browser.set_native_ws_hint(ws_url) {
+                    Ok(()) => {
+                        let _ = self.hud_tx.send(HudEvent::PermissionsUpdated(
+                            self.check_permissions(),
+                        ));
+                        DaemonResponse::Ack {
+                            ok: true,
+                            message: None,
+                        }
+                    }
+                    Err(e) => DaemonResponse::Error {
+                        code: ActionErrorCode::InternalError,
+                        message: e.to_string(),
+                        missing_permission: None,
+                        suggested_action: None,
+                    },
+                }
+            }
             DaemonRequest::ShowDashboard => {
                 let _ = self.hud_tx.send(HudEvent::OpenDashboard);
                 DaemonResponse::Ack {
@@ -341,6 +765,7 @@ impl AnyCuEngine {
                 self.paused.store(paused, Ordering::Relaxed);
                 if paused {
                     self.desktop.release_active_capture_sessions();
+                    self.desktop.restore_tucked_windows();
                 }
                 let _ = self.hud_tx.send(HudEvent::PausedChanged(paused));
                 let _ = self.hud_tx.send(HudEvent::StatusChanged {
@@ -389,8 +814,10 @@ impl AnyCuEngine {
             DaemonRequest::EmergencyStop => {
                 self.paused.store(true, Ordering::Relaxed);
                 self.desktop.release_active_capture_sessions();
-                if let Some(k) = self.script_kernel.lock().await.as_mut() {
-                    let _ = k.reset().await;
+                self.desktop.restore_tucked_windows();
+                let sessions = self.script_kernels.lock().await.take(None);
+                for k in sessions {
+                    let _ = k.lock().await.reset().await;
                 }
                 let _ = self.hud_tx.send(HudEvent::PausedChanged(true));
                 let _ = self.hud_tx.send(HudEvent::StatusChanged {
@@ -463,10 +890,19 @@ impl AnyCuEngine {
                 code,
                 scope,
                 timeout_ms,
-            } => self.handle_run_script(&code, scope.as_deref(), timeout_ms).await,
-            DaemonRequest::ResetScript => {
-                if let Some(k) = self.script_kernel.lock().await.as_mut() {
-                    let _ = k.reset().await;
+                session_id,
+            } => {
+                self.handle_run_script(&code, scope.as_deref(), timeout_ms, session_id.as_deref())
+                    .await
+            }
+            DaemonRequest::ResetScript { session_id } => {
+                let sessions = self
+                    .script_kernels
+                    .lock()
+                    .await
+                    .take(session_id.as_deref());
+                for k in sessions {
+                    let _ = k.lock().await.reset().await;
                 }
                 DaemonResponse::Ack {
                     ok: true,
@@ -542,7 +978,7 @@ impl AnyCuEngine {
             }
         }
 
-        record_audit_entry(&AuditEntry {
+        self.record_audit_with_stall(AuditEntry {
             ts_unix_ms: now_unix_ms(),
             op: "list_targets".into(),
             target: None,
@@ -552,15 +988,27 @@ impl AnyCuEngine {
             elapsed_ms: t0.elapsed().as_millis() as u64,
             error_code: None,
             delivery_note: Some(format!("apps={} targets={}", apps.len(), targets.len())),
+            ..Default::default()
         });
         DaemonResponse::Targets { apps, targets }
     }
 
     async fn handle_launch_app(&self, app_id: &str, isolated: bool) -> DaemonResponse {
+        let t0 = Instant::now();
         if self.is_paused() {
+            let msg = "anyCu 已被用户暂停".to_string();
+            self.record_error_audit(
+                "launch_app",
+                Some(app_id),
+                None,
+                0,
+                ActionErrorCode::PausedByUser,
+                None,
+                &msg,
+            );
             return DaemonResponse::Error {
                 code: ActionErrorCode::PausedByUser,
-                message: "anyCu 已被用户暂停".into(),
+                message: msg,
                 missing_permission: None,
                 suggested_action: None,
             };
@@ -568,36 +1016,96 @@ impl AnyCuEngine {
         if isolated {
             match self.workspaces.create_workspace(None).await {
                 Ok(ws) => match self.workspaces.launch_in_workspace(&ws.id, app_id, &[]).await {
-                    Ok(()) => DaemonResponse::Launched {
-                        ok: true,
-                        message: format!("launched in isolated workspace `{}`", ws.id),
-                    },
-                    Err(e) => DaemonResponse::Error {
-                        code: ActionErrorCode::BackgroundDeliveryUnsupported,
-                        message: e.to_string(),
+                    Ok(()) => {
+                        self.record_audit_with_stall(AuditEntry {
+                            ts_unix_ms: now_unix_ms(),
+                            op: "launch_app".into(),
+                            target: Some(app_id.into()),
+                            channel: Some("isolated".into()),
+                            ok: true,
+                            verified: Some(true),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        });
+                        DaemonResponse::Launched {
+                            ok: true,
+                            message: format!("launched in isolated workspace `{}`", ws.id),
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "launch_app",
+                            Some(app_id),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::BackgroundDeliveryUnsupported,
+                            None,
+                            &msg,
+                        );
+                        DaemonResponse::Error {
+                            code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        }
+                    }
+                },
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.record_error_audit(
+                        "launch_app",
+                        Some(app_id),
+                        Some(ChannelKind::Isolated),
+                        t0.elapsed().as_millis() as u64,
+                        ActionErrorCode::InternalError,
+                        None,
+                        &msg,
+                    );
+                    DaemonResponse::Error {
+                        code: ActionErrorCode::InternalError,
+                        message: msg,
                         missing_permission: None,
                         suggested_action: None,
-                    },
-                },
-                Err(e) => DaemonResponse::Error {
-                    code: ActionErrorCode::InternalError,
-                    message: e.to_string(),
-                    missing_permission: None,
-                    suggested_action: None,
-                },
+                    }
+                }
             }
         } else {
             match self.desktop.launch_app_background(app_id).await {
-                Ok(()) => DaemonResponse::Launched {
-                    ok: true,
-                    message: format!("launched `{app_id}` in background"),
-                },
-                Err(e) => DaemonResponse::Error {
-                    code: ActionErrorCode::TargetNotFound,
-                    message: e.to_string(),
-                    missing_permission: None,
-                    suggested_action: None,
-                },
+                Ok(()) => {
+                    self.record_audit_with_stall(AuditEntry {
+                        ts_unix_ms: now_unix_ms(),
+                        op: "launch_app".into(),
+                        target: Some(app_id.into()),
+                        channel: Some("ax".into()),
+                        ok: true,
+                        verified: Some(true),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        ..Default::default()
+                    });
+                    DaemonResponse::Launched {
+                        ok: true,
+                        message: format!("launched `{app_id}` in background"),
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.record_error_audit(
+                        "launch_app",
+                        Some(app_id),
+                        Some(ChannelKind::Ax),
+                        t0.elapsed().as_millis() as u64,
+                        ActionErrorCode::TargetNotFound,
+                        None,
+                        &msg,
+                    );
+                    DaemonResponse::Error {
+                        code: ActionErrorCode::TargetNotFound,
+                        message: msg,
+                        missing_permission: None,
+                        suggested_action: None,
+                    }
+                }
             }
         }
     }
@@ -620,8 +1128,29 @@ impl AnyCuEngine {
         let t0 = Instant::now();
         let _wake_guard = self.refresh_active_wake_lease("anyCu observe");
         let lock = self.lock_for_target(&target.key()).await;
+        let t_lock = Instant::now();
         let _guard = lock.lock().await;
+        let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
 
+        if let TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id,
+        } = &target
+            && *window_id > 0
+            && !self.desktop.is_screen_locked()
+        {
+            let desktop = Arc::clone(&self.desktop);
+            let pid = *pid;
+            let window_id = *window_id;
+            let app_id = app_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                desktop.tuck_desktop_window(pid, window_id, &app_id);
+            })
+            .await;
+        }
+
+        let target_label = target.app_identifier().to_string();
         let (
             channel,
             tree,
@@ -630,13 +1159,21 @@ impl AnyCuEngine {
             rgba_bytes,
             width,
             height,
+            browser_view_bounds,
             screen_locked,
             window_minimized,
+            desktop_timings,
         ) = match &target {
             TargetId::BrowserTab { browser_id, tab_id } => {
-                match self.browser.observe_tab(browser_id, tab_id, mode).await {
+                match self
+                    .browser
+                    .observe_tab(browser_id, tab_id, mode, fast_jpeg)
+                    .await
+                {
                     Ok(data) => {
-                        let mime = data.png_bytes.as_ref().map(|_| "image/png".to_string());
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
                         (
                             ChannelKind::Dom,
                             data.tree,
@@ -645,14 +1182,26 @@ impl AnyCuEngine {
                             None,
                             data.width.unwrap_or(0),
                             data.height.unwrap_or(0),
+                            data.view_bounds,
                             false,
                             false,
+                            None,
                         )
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Dom),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::TargetNotFound,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::TargetNotFound,
-                            message: e.to_string(),
+                            message: msg,
                             missing_permission: None,
                             suggested_action: None,
                         };
@@ -682,39 +1231,98 @@ impl AnyCuEngine {
                             data.rgba_bytes,
                             data.width,
                             data.height,
+                            None,
                             data.screen_locked,
                             data.window_minimized,
+                            data.timings,
                         )
                     }
                     Err(PlatformError::PermissionRequired(kind)) => {
                         self.notify_missing_permission(kind, "观测桌面窗口").await;
+                        let msg = format!("缺少系统权限：{}", kind.display_name());
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::PermissionRequired,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::PermissionRequired,
-                            message: format!("缺少系统权限：{}", kind.display_name()),
+                            message: msg,
                             missing_permission: Some(kind),
                             suggested_action: Some("open_permission_guide".into()),
                         };
                     }
                     Err(PlatformError::ScreenLocked) => {
+                        let msg = "屏幕处于锁定状态，仅图像模式无法截屏；请改用 mode='full'/'tree' 获取 AX 语义树、Stealth CDP 或 await anycu.waitUntilUnlocked()".to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::ScreenLocked,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::ScreenLocked,
-                            message: "屏幕处于锁定状态，仅图像模式无法截屏；请改用 mode='full'/'tree' 获取 AX 语义树、Stealth CDP 或 await anycu.waitUntilUnlocked()".into(),
+                            message: msg,
                             missing_permission: None,
                             suggested_action: Some("wait_until_unlocked".into()),
                         };
                     }
                     Err(PlatformError::WindowMinimized) => {
+                        let msg = "目标窗口处于最小化状态".to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::WindowMinimized,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::WindowMinimized,
-                            message: "目标窗口处于最小化状态".into(),
+                            message: msg,
                             missing_permission: None,
                             suggested_action: None,
                         };
                     }
+                    Err(PlatformError::NotFound(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::TargetNotFound,
+                            None,
+                            &msg,
+                        );
+                        return DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: Some("list_targets".into()),
+                        };
+                    }
                     Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::InternalError,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::InternalError,
-                            message: e.to_string(),
+                            message: msg,
                             missing_permission: None,
                             suggested_action: None,
                         };
@@ -742,11 +1350,22 @@ impl AnyCuEngine {
                             data.rgba_bytes,
                             data.width,
                             data.height,
+                            None,
                             false,
                             data.window_minimized,
+                            data.timings,
                         )
                     }
                     Err(PlatformError::BackgroundDeliveryUnsupported(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::BackgroundDeliveryUnsupported,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::BackgroundDeliveryUnsupported,
                             message: msg,
@@ -755,6 +1374,15 @@ impl AnyCuEngine {
                         };
                     }
                     Err(PlatformError::NotFound(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::TargetNotFound,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::TargetNotFound,
                             message: msg,
@@ -763,9 +1391,19 @@ impl AnyCuEngine {
                         };
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::InternalError,
+                            None,
+                            &msg,
+                        );
                         return DaemonResponse::Error {
                             code: ActionErrorCode::InternalError,
-                            message: e.to_string(),
+                            message: msg,
                             missing_permission: None,
                             suggested_action: None,
                         };
@@ -787,10 +1425,10 @@ impl AnyCuEngine {
             None
         };
 
-        let base_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
-            self.desktop.window_bounds(*window_id)
-        } else {
-            None
+        let base_bounds = match &target {
+            TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
+            TargetId::BrowserTab { .. } => browser_view_bounds,
+            TargetId::WorkspaceWindow { .. } => None,
         };
         let screenshot_view_bounds = base_bounds.map(|wb| compute_view_bounds(wb, rect));
 
@@ -887,11 +1525,13 @@ impl AnyCuEngine {
 
         let snapshot_id = tree
             .clone()
-            .map(|t| snapshots.insert_snapshot(target.clone(), t));
+            .map(|t| snapshots.insert_snapshot_with_bounds(target.clone(), t, base_bounds));
 
+        let t_enc = Instant::now();
         let image_png_base64 = png_bytes
             .as_ref()
             .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+        let encode_ms = t_enc.elapsed().as_millis() as u64;
         let scale_factor = screenshot_view_bounds
             .filter(|vb| vb.width > 0.0 && width > 0)
             .map(|vb| f64::from(width) / vb.width)
@@ -939,7 +1579,32 @@ impl AnyCuEngine {
         });
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        record_audit_entry(&AuditEntry {
+        let ax_nodes_count = tree.as_ref().map_or(0, count_non_ocr_nodes);
+        let payload_bytes = image_png_base64.as_ref().map_or(0, String::len)
+            + observation.as_ref().map_or(0, |o| o.tree_text.len());
+        let ocr_nodes_count = desktop_timings.as_ref().map_or(0, |t| t.ocr_nodes);
+        let ocr_cached = desktop_timings.as_ref().is_some_and(|t| t.ocr_cached);
+        let mode_str = match mode {
+            ObservationMode::Tree => "tree",
+            ObservationMode::Image => "image",
+            ObservationMode::Full => if fast_jpeg { "full_jpeg" } else { "full" },
+        };
+        let stages_ms = Some(ObserveStageTimings {
+            lock_wait_ms: Some(lock_wait_ms),
+            ax_ms: desktop_timings.as_ref().and_then(|t| t.ax_ms),
+            capture_ms: desktop_timings.as_ref().and_then(|t| t.capture_ms),
+            ocr_ms: desktop_timings.as_ref().and_then(|t| t.ocr_ms),
+            encode_ms: Some(encode_ms),
+        });
+        let obs_stats = Some(ObserveStats {
+            mode: mode_str.to_string(),
+            ax_nodes: ax_nodes_count,
+            ocr_nodes: ocr_nodes_count,
+            ocr_cached,
+            dirty_roi: dirty_roi_norm.is_some(),
+            payload_bytes,
+        });
+        self.record_audit_with_stall(AuditEntry {
             ts_unix_ms: now_unix_ms(),
             op: "observe".into(),
             target: Some(target.app_identifier().to_string()),
@@ -947,8 +1612,10 @@ impl AnyCuEngine {
             ok: true,
             verified: Some(true),
             elapsed_ms,
-            error_code: None,
-            delivery_note: None,
+            stages_ms,
+            obs_stats,
+            visual_changed: dirty_roi_norm.as_ref().map(|_| true),
+            ..Default::default()
         });
 
         DaemonResponse::Observed(Box::new(ObserveResult {
@@ -970,9 +1637,19 @@ impl AnyCuEngine {
 
     async fn handle_action(&self, req: ActionRequest) -> DaemonResponse {
         if self.is_paused() {
+            let msg = "anyCu 已被用户暂停，请在浮窗或托盘点击恢复";
+            self.record_error_audit(
+                action_op_name(&req),
+                action_target(&req).map(|t| t.app_identifier()),
+                None,
+                0,
+                ActionErrorCode::PausedByUser,
+                action_locator_kind(&req),
+                msg,
+            );
             return DaemonResponse::Error {
                 code: ActionErrorCode::PausedByUser,
-                message: "anyCu 已被用户暂停，请在浮窗或托盘点击恢复".into(),
+                message: msg.into(),
                 missing_permission: None,
                 suggested_action: None,
             };
@@ -983,6 +1660,15 @@ impl AnyCuEngine {
         match self.policy.lock().await.evaluate(&req) {
             PolicyDecision::Allow => {}
             PolicyDecision::PromptUser { reason } | PolicyDecision::Deny { reason } => {
+                self.record_error_audit(
+                    action_op_name(&req),
+                    action_target(&req).map(|t| t.app_identifier()),
+                    None,
+                    0,
+                    ActionErrorCode::PolicyDenied,
+                    action_locator_kind(&req),
+                    &reason,
+                );
                 return DaemonResponse::Error {
                     code: ActionErrorCode::PolicyDenied,
                     message: reason,
@@ -1002,7 +1688,7 @@ impl AnyCuEngine {
                 self.notify_missing_permission(kind, "等待你在 Chrome 点击「允许」远程调试")
                     .await;
             }
-            record_audit_entry(&AuditEntry {
+            self.record_audit_with_stall(AuditEntry {
                 ts_unix_ms: now_unix_ms(),
                 op: "browser_tab".into(),
                 target: Some("browser".into()),
@@ -1011,12 +1697,22 @@ impl AnyCuEngine {
                 verified: Some(receipt.verified),
                 elapsed_ms: receipt.elapsed_ms,
                 error_code: receipt.error_code.map(|c| format!("{c:?}")),
-                delivery_note: receipt.delivery_note.clone(),
+                delivery_note: receipt.delivery_note.as_deref().map(sanitize_note),
+                ..Default::default()
             });
             return DaemonResponse::Action(receipt);
         }
 
         let Some(target) = action_target(&req).cloned() else {
+            self.record_error_audit(
+                action_op_name(&req),
+                None,
+                None,
+                0,
+                ActionErrorCode::InternalError,
+                action_locator_kind(&req),
+                "missing target",
+            );
             return DaemonResponse::Error {
                 code: ActionErrorCode::InternalError,
                 message: "missing target".into(),
@@ -1028,10 +1724,60 @@ impl AnyCuEngine {
         let lock = self.lock_for_target(&target.key()).await;
         let _guard = lock.lock().await;
 
+        struct InFlightDesktopGuard<'a>(&'a dyn DesktopBackend);
+        impl Drop for InFlightDesktopGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_desktop_action_in_flight(false);
+            }
+        }
+        let _in_flight_guard = if let TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id,
+        } = &target
+            && *window_id > 0
+            && !self.desktop.is_screen_locked()
+        {
+            self.desktop.set_desktop_action_in_flight(true);
+            let guard = InFlightDesktopGuard(self.desktop.as_ref());
+            let desktop = Arc::clone(&self.desktop);
+            let pid = *pid;
+            let window_id = *window_id;
+            let app_id = app_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                desktop.tuck_desktop_window(pid, window_id, &app_id);
+            })
+            .await;
+            Some(guard)
+        } else {
+            None
+        };
+
         let action_started = Instant::now();
-        let (backend_key, resolved_rect) = match self.ground_action(&target, &req).await {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
+        let locator_kind = action_locator_kind(&req);
+        let (backend_key, resolved_rect, resolved_role) =
+            match self.ground_action(&target, &req).await {
+                Ok(triple) => triple,
+                Err(resp) => {
+                    if let DaemonResponse::Error { code, message, .. } = &resp {
+                        self.record_error_audit(
+                            action_op_name(&req),
+                            Some(target.app_identifier()),
+                            None,
+                            action_started.elapsed().as_millis() as u64,
+                            *code,
+                            locator_kind.clone(),
+                            message,
+                        );
+                    }
+                    return resp;
+                }
+            };
+
+        let live_win_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
+            self.desktop.window_bounds(*window_id)
+        } else {
+            None
         };
 
         let req = if let ActionRequest::Drag {
@@ -1045,7 +1791,17 @@ impl AnyCuEngine {
             let (mapped_from, mapped_to) = {
                 let snapshots = self.snapshots.lock().await;
                 if let Ok(rec) = snapshots.verify_screenshot(&screenshot_id, &target) {
-                    (rec.map_point(from.x, from.y), rec.map_point(to.x, to.y))
+                    let f = rebase_point_for_window_move(
+                        rec.map_point(from.x, from.y),
+                        rec.view_bounds,
+                        live_win_bounds,
+                    );
+                    let t = rebase_point_for_window_move(
+                        rec.map_point(to.x, to.y),
+                        rec.view_bounds,
+                        live_win_bounds,
+                    );
+                    (f, t)
                 } else {
                     (from, to)
                 }
@@ -1056,6 +1812,31 @@ impl AnyCuEngine {
                 to: mapped_to,
                 screenshot_id,
                 steps,
+            }
+        } else if let ActionRequest::Click {
+            target: click_target,
+            locator,
+            button,
+            count,
+            hold_ms,
+            channel_pref: ActionChannelPreference::Auto,
+        } = &req
+            && let TargetId::DesktopWindow { pid, .. } = &target
+            && resolved_rect.is_some()
+            && let Some(role) = resolved_role.as_deref()
+            && self
+                .ax_affinity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefers_bg_msg(*pid, role)
+        {
+            ActionRequest::Click {
+                target: click_target.clone(),
+                locator: locator.clone(),
+                button: *button,
+                count: *count,
+                hold_ms: *hold_ms,
+                channel_pref: ActionChannelPreference::BgMsg,
             }
         } else {
             req
@@ -1101,11 +1882,14 @@ impl AnyCuEngine {
         };
 
         // Qt/CEF apps (e.g. WPS) may return `kAXErrorSuccess` on `AXPress` without triggering any
-        // UI change. Verify luma visual delta and automatically fall back once to `CGEventPostToPid`.
+        // UI change. Verify luma visual delta and automatically fall back once to `CGEventPostToPid`,
+        // updating `(pid, role)` channel affinity so repeated no-op probes are skipped.
+        let mut visual_changed: Option<bool> = None;
+        let mut fallback_from: Option<String> = None;
         if receipt.ok
             && receipt.channel == ChannelKind::Ax
             && let Some(before) = click_check_before
-            && let TargetId::DesktopWindow { window_id, .. } = &target
+            && let TargetId::DesktopWindow { pid, window_id, .. } = &target
             && let ActionRequest::Click {
                 target: click_target,
                 locator,
@@ -1120,7 +1904,16 @@ impl AnyCuEngine {
             let ax_changed = after_ax
                 .as_ref()
                 .is_some_and(|after| diff_dirty_roi(&before, after, 6).is_some());
-            if !ax_changed {
+            if ax_changed {
+                visual_changed = Some(true);
+                if let Some(role) = resolved_role.as_deref() {
+                    self.ax_affinity
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_ax_succeeded(*pid, role);
+                }
+            } else {
+                fallback_from = Some("ax".into());
                 let fb_req = ActionRequest::Click {
                     target: click_target.clone(),
                     locator: locator.clone(),
@@ -1139,6 +1932,15 @@ impl AnyCuEngine {
                     let fb_changed = after_fb
                         .as_ref()
                         .is_some_and(|after| diff_dirty_roi(&before, after, 6).is_some());
+                    visual_changed = Some(fb_changed);
+                    if fb_changed
+                        && let Some(role) = resolved_role.as_deref()
+                    {
+                        self.ax_affinity
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_ax_noop_bg_succeeded(*pid, role);
+                    }
                     receipt.channel = fb_receipt.channel;
                     receipt.verified = fb_changed;
                     receipt.elapsed_ms = action_started.elapsed().as_millis() as u64;
@@ -1153,7 +1955,7 @@ impl AnyCuEngine {
             }
         }
 
-        record_audit_entry(&AuditEntry {
+        self.record_audit_with_stall(AuditEntry {
             ts_unix_ms: now_unix_ms(),
             op: action_op_name(&req).into(),
             target: Some(target.app_identifier().to_string()),
@@ -1162,7 +1964,12 @@ impl AnyCuEngine {
             verified: Some(receipt.verified),
             elapsed_ms: receipt.elapsed_ms,
             error_code: receipt.error_code.map(|c| format!("{c:?}")),
-            delivery_note: receipt.delivery_note.clone(),
+            delivery_note: receipt.delivery_note.as_deref().map(sanitize_note),
+            locator_kind,
+            target_role: resolved_role.clone(),
+            visual_changed,
+            fallback_from,
+            ..Default::default()
         });
 
         if let Some(kind) = receipt.missing_permission {
@@ -1219,6 +2026,9 @@ impl AnyCuEngine {
             } else {
                 None
             };
+            self.preview
+                .set_highlight(Some(target.key()), highlight_norm)
+                .await;
             let _ = self.hud_tx.send(HudEvent::StatusChanged {
                 state: if receipt.channel == ChannelKind::Dom {
                     HudStateKind::ActiveBrowser
@@ -1248,81 +2058,85 @@ impl AnyCuEngine {
         let no_change_cap_ms = (quiet_ms * 3).min(max_ms);
         let key = target.key();
 
-        match &target {
+        let (receipt, visual_changed) = match &target {
             TargetId::DesktopWindow { window_id, .. } => {
                 let mut changed = false;
                 let mut dirty_roi = None;
                 let mut last_change_at = Instant::now();
 
-                let Some(mut last_sig) = self.desktop.sample_window_luma_signature(*window_id).await
-                else {
+                if let Some(mut last_sig) =
+                    self.desktop.sample_window_luma_signature(*window_id).await
+                {
+                    {
+                        let mut sigs = self.grid_sigs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev) = sigs.get(&key)
+                            && let Some(roi) = diff_dirty_roi(prev, &last_sig, 6)
+                        {
+                            changed = true;
+                            dirty_roi = Some(roi);
+                            last_change_at = Instant::now();
+                        }
+                        sigs.insert(key.clone(), last_sig.clone());
+                    }
+
+                    let mut settled = false;
+                    loop {
+                        let elapsed_total = started.elapsed().as_millis() as u64;
+                        if changed && (last_change_at.elapsed().as_millis() as u64) >= quiet_ms {
+                            settled = true;
+                            break;
+                        }
+                        if !changed && elapsed_total >= no_change_cap_ms {
+                            settled = true;
+                            break;
+                        }
+                        if elapsed_total >= max_ms {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                        if let Some(curr) =
+                            self.desktop.sample_window_luma_signature(*window_id).await
+                        {
+                            if let Some(roi) = diff_dirty_roi(&last_sig, &curr, 6) {
+                                changed = true;
+                                dirty_roi = Some(roi);
+                                last_change_at = Instant::now();
+                            }
+                            last_sig = curr;
+                        }
+                    }
+
+                    self.grid_sigs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, last_sig);
+
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let mut r = ActionReceipt::success(ChannelKind::Ax, elapsed, settled);
+                    r.delivery_note = Some(if changed {
+                        format!("settled after change in {elapsed}ms")
+                    } else {
+                        format!("quiet steady in {elapsed}ms")
+                    });
+                    r.data = Some(json!({
+                        "settled": settled,
+                        "changed": changed,
+                        "elapsed_ms": elapsed,
+                        "dirty_roi_norm": dirty_roi,
+                    }));
+                    (r, Some(changed))
+                } else {
                     let elapsed = started.elapsed().as_millis() as u64;
                     let mut r = ActionReceipt::success(ChannelKind::Ax, elapsed, false);
+                    r.delivery_note = Some("window luma signature unavailable".into());
                     r.data = Some(json!({
                         "settled": false,
                         "changed": false,
                         "elapsed_ms": elapsed,
                         "dirty_roi_norm": Value::Null,
                     }));
-                    return DaemonResponse::Action(r);
-                };
-
-                {
-                    let mut sigs = self.grid_sigs.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(prev) = sigs.get(&key)
-                        && let Some(roi) = diff_dirty_roi(prev, &last_sig, 6)
-                    {
-                        changed = true;
-                        dirty_roi = Some(roi);
-                        last_change_at = Instant::now();
-                    }
-                    sigs.insert(key.clone(), last_sig.clone());
+                    (r, None)
                 }
-
-                let mut settled = false;
-                loop {
-                    let elapsed_total = started.elapsed().as_millis() as u64;
-                    if changed && (last_change_at.elapsed().as_millis() as u64) >= quiet_ms {
-                        settled = true;
-                        break;
-                    }
-                    if !changed && elapsed_total >= no_change_cap_ms {
-                        settled = true;
-                        break;
-                    }
-                    if elapsed_total >= max_ms {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                    if let Some(curr) = self.desktop.sample_window_luma_signature(*window_id).await {
-                        if let Some(roi) = diff_dirty_roi(&last_sig, &curr, 6) {
-                            changed = true;
-                            dirty_roi = Some(roi);
-                            last_change_at = Instant::now();
-                        }
-                        last_sig = curr;
-                    }
-                }
-
-                self.grid_sigs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, last_sig);
-
-                let elapsed = started.elapsed().as_millis() as u64;
-                let mut r = ActionReceipt::success(ChannelKind::Ax, elapsed, settled);
-                r.delivery_note = Some(if changed {
-                    format!("settled after change in {elapsed}ms")
-                } else {
-                    format!("quiet steady in {elapsed}ms")
-                });
-                r.data = Some(json!({
-                    "settled": settled,
-                    "changed": changed,
-                    "elapsed_ms": elapsed,
-                    "dirty_roi_norm": dirty_roi,
-                }));
-                DaemonResponse::Action(r)
             }
             TargetId::BrowserTab { .. } => {
                 let probe_js = "JSON.stringify({ready:document.readyState,len:(document.body&&document.body.innerText?document.body.innerText.length:0),nodes:document.getElementsByTagName('*').length})";
@@ -1382,7 +2196,7 @@ impl AnyCuEngine {
                     "elapsed_ms": elapsed,
                     "dirty_roi_norm": Value::Null,
                 }));
-                DaemonResponse::Action(r)
+                (r, Some(changed))
             }
             TargetId::WorkspaceWindow { .. } => {
                 tokio::time::sleep(std::time::Duration::from_millis(quiet_ms)).await;
@@ -1394,16 +2208,30 @@ impl AnyCuEngine {
                     "elapsed_ms": elapsed,
                     "dirty_roi_norm": Value::Null,
                 }));
-                DaemonResponse::Action(r)
+                (r, Some(false))
             }
-        }
+        };
+
+        self.record_audit_with_stall(AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: "wait_settled".into(),
+            target: Some(target.app_identifier().to_string()),
+            channel: Some(channel_name(receipt.channel).into()),
+            ok: receipt.ok,
+            verified: Some(receipt.verified),
+            elapsed_ms: receipt.elapsed_ms,
+            delivery_note: receipt.delivery_note.as_deref().map(sanitize_note),
+            visual_changed,
+            ..Default::default()
+        });
+        DaemonResponse::Action(receipt)
     }
 
     async fn ground_action(
         &self,
         target: &TargetId,
         req: &ActionRequest,
-    ) -> Result<(Option<String>, Option<Rect>), DaemonResponse> {
+    ) -> Result<(Option<String>, Option<Rect>, Option<String>), DaemonResponse> {
         let map_snap_err = |e: SnapshotError| -> DaemonResponse {
             let code = match e {
                 SnapshotError::StaleScreenshot(_) => ActionErrorCode::StaleScreenshot,
@@ -1429,13 +2257,13 @@ impl AnyCuEngine {
                 snapshots
                     .verify_screenshot(screenshot_id, target)
                     .map_err(map_snap_err)?;
-                return Ok((None, None));
+                return Ok((None, None, None));
             }
             _ => None,
         };
 
         let Some(loc) = locator else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
 
         match loc {
@@ -1444,10 +2272,18 @@ impl AnyCuEngine {
                 snapshot_id,
             } => {
                 let snapshots = self.snapshots.lock().await;
-                let (_, node) = snapshots
+                let (rec, node) = snapshots
                     .resolve_ref(snapshot_id, target, ref_id)
                     .map_err(map_snap_err)?;
-                Ok((node.backend_key.clone(), node.bounds))
+                let live_wb = if let TargetId::DesktopWindow { window_id, .. } = target {
+                    self.desktop.window_bounds(*window_id)
+                } else {
+                    None
+                };
+                let bounds = node
+                    .bounds
+                    .map(|b| rebase_rect_for_window_move(b, rec.window_bounds, live_wb));
+                Ok((node.backend_key.clone(), bounds, Some(node.role.clone())))
             }
             TargetLocator::Coords {
                 x,
@@ -1458,7 +2294,13 @@ impl AnyCuEngine {
                 let rec = snapshots
                     .verify_screenshot(screenshot_id, target)
                     .map_err(map_snap_err)?;
-                let pt = rec.map_point(*x, *y);
+                let raw_pt = rec.map_point(*x, *y);
+                let live_wb = if let TargetId::DesktopWindow { window_id, .. } = target {
+                    self.desktop.window_bounds(*window_id)
+                } else {
+                    None
+                };
+                let pt = rebase_point_for_window_move(raw_pt, rec.view_bounds, live_wb);
                 Ok((
                     None,
                     Some(Rect {
@@ -1467,6 +2309,7 @@ impl AnyCuEngine {
                         width: 0.0,
                         height: 0.0,
                     }),
+                    None,
                 ))
             }
             TargetLocator::Semantic {
@@ -1477,7 +2320,48 @@ impl AnyCuEngine {
                 css,
             } => {
                 if matches!(target, TargetId::BrowserTab { .. }) {
-                    return Ok((None, None));
+                    if css.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        return Ok((None, None, None));
+                    }
+                    let snapshots = self.snapshots.lock().await;
+                    let Some(rec) = snapshots.latest_snapshot(target) else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::StaleSnapshot,
+                            message:
+                                "no fresh browser snapshot for semantic locator; call observe first"
+                                    .into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    let query = NodeQuery {
+                        role: role.clone(),
+                        name: name.clone().or_else(|| label.clone()),
+                        value: None,
+                        url: None,
+                        identifier: None,
+                        contains: placeholder.clone(),
+                        limit: Some(1),
+                    };
+                    let matches = find_nodes(&rec.tree, &query);
+                    let Some(first) = matches.first() else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message:
+                                "semantic locator matched no node in latest browser snapshot".into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    let Some(node) = rec.tree.find_by_ref(&first.ref_id) else {
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: "resolved ref missing in browser snapshot tree".into(),
+                            missing_permission: None,
+                            suggested_action: Some("re_observe".into()),
+                        });
+                    };
+                    return Ok((node.backend_key.clone(), node.bounds, Some(node.role.clone())));
                 }
 
                 let q_key = format!(
@@ -1509,13 +2393,13 @@ impl AnyCuEngine {
                             .unwrap_or_else(|e| e.into_inner())
                             .resolve_verified(app_id, wb, &q_key, live_hash)
                         {
-                            return Ok((bkey, Some(rect)));
+                            return Ok((bkey, Some(rect), role.clone()));
                         }
                     }
                 }
 
                 // L1 AX / L2 OCR snapshot fallback + auto-record into L0 cache
-                let (backend_key, bounds) = {
+                let (backend_key, bounds, resolved_role) = {
                     let snapshots = self.snapshots.lock().await;
                     let Some(rec) = snapshots.latest_snapshot(target) else {
                         return Err(DaemonResponse::Error {
@@ -1553,7 +2437,15 @@ impl AnyCuEngine {
                             suggested_action: Some("re_observe".into()),
                         });
                     };
-                    (node.backend_key.clone(), node.bounds)
+                    let live_wb = if let TargetId::DesktopWindow { window_id, .. } = target {
+                        self.desktop.window_bounds(*window_id)
+                    } else {
+                        None
+                    };
+                    let rebased_bounds = node
+                        .bounds
+                        .map(|b| rebase_rect_for_window_move(b, rec.window_bounds, live_wb));
+                    (node.backend_key.clone(), rebased_bounds, Some(node.role.clone()))
                 };
 
                 if let (
@@ -1580,7 +2472,7 @@ impl AnyCuEngine {
                         .record(app_id, wb, &q_key, target_rect, patch_hash, backend_key.clone());
                 }
 
-                Ok((backend_key, bounds))
+                Ok((backend_key, bounds, resolved_role))
             }
         }
     }
@@ -1646,33 +2538,89 @@ impl AnyCuEngine {
         code: &str,
         scope: Option<&str>,
         timeout_ms: Option<u64>,
+        session_id: Option<&str>,
     ) -> DaemonResponse {
         let _wake_guard = self.refresh_active_wake_lease("anyCu run_script");
-        let mut kernel_guard = self.script_kernel.lock().await;
-        if kernel_guard.is_none() {
+        let parsed_scope = ScriptScope::from_opt(scope);
+        let t0 = Instant::now();
+
+        let out = if parsed_scope == ScriptScope::Cell {
             let host = Arc::new(EngineScriptHost {
                 engine: Arc::clone(self),
             });
-            match ScriptKernel::new(host).await {
-                Ok(k) => *kernel_guard = Some(k),
+            let mut ephemeral = match ScriptKernel::new(host).await {
+                Ok(k) => k,
                 Err(e) => {
+                    let msg = e.to_string();
+                    self.record_error_audit(
+                        "run_script",
+                        None,
+                        None,
+                        0,
+                        ActionErrorCode::InternalError,
+                        None,
+                        &msg,
+                    );
                     return DaemonResponse::Error {
                         code: ActionErrorCode::InternalError,
-                        message: e.to_string(),
+                        message: msg,
                         missing_permission: None,
                         suggested_action: None,
                     };
                 }
-            }
-        }
+            };
+            ephemeral.run(code, ScriptScope::Cell, timeout_ms).await
+        } else {
+            let key = ScriptSessionPool::session_key(session_id);
+            let existing = self.script_kernels.lock().await.get_existing(&key);
+            let session_kernel = match existing {
+                Some(k) => k,
+                None => {
+                    let host = Arc::new(EngineScriptHost {
+                        engine: Arc::clone(self),
+                    });
+                    let created = match ScriptKernel::new(host).await {
+                        Ok(k) => k,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            self.record_error_audit(
+                                "run_script",
+                                None,
+                                None,
+                                0,
+                                ActionErrorCode::InternalError,
+                                None,
+                                &msg,
+                            );
+                            return DaemonResponse::Error {
+                                code: ActionErrorCode::InternalError,
+                                message: msg,
+                                missing_permission: None,
+                                suggested_action: None,
+                            };
+                        }
+                    };
+                    let mut pool = self.script_kernels.lock().await;
+                    pool.get_existing(&key)
+                        .unwrap_or_else(|| pool.insert_and_get(key, created))
+                }
+            };
+            let mut kernel = session_kernel.lock().await;
+            kernel
+                .run(code, ScriptScope::Persistent, timeout_ms)
+                .await
+        };
 
-        let t0 = Instant::now();
-        let kernel = kernel_guard.as_mut().unwrap();
-        let out = kernel
-            .run(code, ScriptScope::from_opt(scope), timeout_ms)
-            .await;
-
-        record_audit_entry(&AuditEntry {
+        let script_note = if out.ok {
+            format!("receipts={}", out.meta.receipts.len())
+        } else {
+            sanitize_note(&format!(
+                "receipts={} err={}",
+                out.meta.receipts.len(),
+                out.error.as_deref().unwrap_or("unknown")
+            ))
+        };
+        self.record_audit_with_stall(AuditEntry {
             ts_unix_ms: now_unix_ms(),
             op: "run_script".into(),
             target: None,
@@ -1685,7 +2633,8 @@ impl AnyCuEngine {
             } else {
                 Some("script_error".into())
             },
-            delivery_note: Some(format!("receipts={}", out.meta.receipts.len())),
+            delivery_note: Some(script_note),
+            ..Default::default()
         });
 
         DaemonResponse::ScriptResult {
@@ -1763,13 +2712,15 @@ impl ScriptHost for EngineScriptHost {
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(450);
-            let resp = self
-                .engine
-                .dispatch(DaemonRequest::WaitSettled {
-                    target,
-                    min_quiet_ms,
-                    timeout_ms,
-                })
+            let resp = IN_SCRIPT_CALL
+                .scope(
+                    true,
+                    self.engine.dispatch(DaemonRequest::WaitSettled {
+                        target,
+                        min_quiet_ms,
+                        timeout_ms,
+                    }),
+                )
                 .await;
             return match resp {
                 DaemonResponse::Action(receipt) => {
@@ -1914,7 +2865,7 @@ impl ScriptHost for EngineScriptHost {
             other => return Err(format!("unknown SDK method: {other}")),
         };
 
-        let resp = self.engine.dispatch(req).await;
+        let resp = IN_SCRIPT_CALL.scope(true, self.engine.dispatch(req)).await;
         serde_json::to_value(resp).map_err(|e| e.to_string())
     }
 }
@@ -2041,5 +2992,178 @@ fn action_summary(req: &ActionRequest) -> String {
         ActionRequest::BrowserEval { .. } => "隔离世界脚本读取".into(),
         ActionRequest::BrowserTab { .. } => "浏览器标签操作".into(),
         ActionRequest::Workspace { .. } => "隔离工作台操作".into(),
+    }
+}
+
+fn action_locator_kind(req: &ActionRequest) -> Option<String> {
+    let loc = match req {
+        ActionRequest::Click { locator, .. }
+        | ActionRequest::SetValue { locator, .. }
+        | ActionRequest::Select { locator, .. } => Some(locator),
+        ActionRequest::TypeText { locator, .. }
+        | ActionRequest::Paste { locator, .. }
+        | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
+        ActionRequest::Drag { .. } => return Some("coords".into()),
+        _ => None,
+    }?;
+    Some(
+        match loc {
+            TargetLocator::Ref { .. } => "ref",
+            TargetLocator::Coords { .. } => "coords",
+            TargetLocator::Semantic { .. } => "semantic",
+        }
+        .into(),
+    )
+}
+
+fn count_non_ocr_nodes(tree: &UiTree) -> usize {
+    fn count_node(node: &anycu_core::UiNode) -> usize {
+        let is_ocr = node.role.eq_ignore_ascii_case("ocr_text")
+            || node
+                .backend_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("ocr:"));
+        let self_count = usize::from(!is_ocr);
+        self_count + node.children.iter().map(count_node).sum::<usize>()
+    }
+    tree.roots.iter().map(count_node).sum()
+}
+
+fn sanitize_note(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(200));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+            out.push(mapped);
+        }
+        if out.chars().count() >= 200 {
+            out.push_str("...");
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ax_press_affinity_cache_promotes_after_two_noops_and_resets_on_ax_success() {
+        let mut cache = AxPressAffinityCache::default();
+        assert!(!cache.prefers_bg_msg(100, "AXButton"));
+
+        cache.record_ax_noop_bg_succeeded(100, "AXButton");
+        assert!(!cache.prefers_bg_msg(100, "AXButton"));
+
+        cache.record_ax_noop_bg_succeeded(100, "AXButton");
+        assert!(cache.prefers_bg_msg(100, "AXButton"));
+        assert!(!cache.prefers_bg_msg(100, "AXTextField"));
+
+        cache.record_ax_succeeded(100, "AXButton");
+        assert!(!cache.prefers_bg_msg(100, "AXButton"));
+    }
+
+    #[test]
+    fn stall_detector_tags_stale_loop_repeated_noop_fallback_and_slow_observe() {
+        let mut detector = StallDetector::default();
+
+        let e1 = AuditEntry {
+            op: "click".into(),
+            target: Some("com.tencent.xinWeChat".into()),
+            ok: false,
+            error_code: Some("StaleSnapshot".into()),
+            ..Default::default()
+        };
+        assert_eq!(detector.classify_and_record(&e1), (None, None));
+
+        let e2 = AuditEntry {
+            op: "click".into(),
+            target: Some("com.tencent.xinWeChat".into()),
+            ok: false,
+            error_code: Some("StaleSnapshot".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            detector.classify_and_record(&e2),
+            (Some("stale_id_loop".into()), Some(2))
+        );
+
+        let fb = AuditEntry {
+            op: "click".into(),
+            target: Some("cn.wps.mac".into()),
+            ok: true,
+            verified: Some(true),
+            fallback_from: Some("ax".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            detector.classify_and_record(&fb),
+            (Some("ax_press_noop_fallback".into()), None)
+        );
+
+        let n1 = AuditEntry {
+            op: "click".into(),
+            target: Some("com.tencent.qq".into()),
+            ok: true,
+            verified: Some(false),
+            visual_changed: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(detector.classify_and_record(&n1), (None, None));
+        let n2 = n1.clone();
+        assert_eq!(
+            detector.classify_and_record(&n2),
+            (Some("repeated_noop".into()), Some(2))
+        );
+
+        let slow_obs = AuditEntry {
+            op: "observe".into(),
+            target: Some("com.apple.finder".into()),
+            channel: Some("ax".into()),
+            ok: true,
+            elapsed_ms: 480,
+            obs_stats: Some(ObserveStats {
+                mode: "full".into(),
+                ax_nodes: 24,
+                ocr_nodes: 0,
+                ocr_cached: false,
+                dirty_roi: false,
+                payload_bytes: 1024,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            detector.classify_and_record(&slow_obs),
+            (Some("slow_observe".into()), None)
+        );
+
+        let sparse_obs = AuditEntry {
+            op: "observe".into(),
+            target: Some("com.custom.canvas".into()),
+            channel: Some("ax".into()),
+            ok: true,
+            elapsed_ms: 95,
+            obs_stats: Some(ObserveStats {
+                mode: "full".into(),
+                ax_nodes: 1,
+                ocr_nodes: 0,
+                ocr_cached: false,
+                dirty_roi: false,
+                payload_bytes: 512,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            detector.classify_and_record(&sparse_obs),
+            (Some("sparse_ax_no_ocr".into()), None)
+        );
     }
 }

@@ -15,6 +15,15 @@ pub enum LaunchMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NativeDevToolsDiscovery {
+    Active { ws_url: String, source: String },
+    PermissionDenied { path: PathBuf, message: String },
+    StaleOrUnreachable { path: PathBuf, port: u16 },
+    NotEnabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedBrowser {
     pub name: String,
     pub executable: PathBuf,
@@ -87,23 +96,89 @@ impl BrowserDiscovery {
 
     /// Discovers an active native Chrome 144+ `chrome://inspect/#remote-debugging` endpoint
     /// via `DevToolsActivePort` in standard user data directories without requiring any extension.
-    /// Verifies that the local TCP port is actually reachable to filter out stale port files.
-    pub fn discover_native_devtools_ws() -> Option<String> {
-        if let Ok(explicit) = std::env::var("ANYCU_CDP_WS_URL")
+    /// Distinguishes active endpoints from macOS App Data `PermissionDenied` and stale ports.
+    pub fn discover_native_devtools_status() -> NativeDevToolsDiscovery {
+        let explicit_env = std::env::var("ANYCU_CDP_WS_URL").ok();
+        let cfg_path = Self::default_native_ws_config_path();
+        Self::discover_native_devtools_status_in(
+            &Self::os_user_data_dirs(),
+            explicit_env.as_deref(),
+            cfg_path.as_deref(),
+        )
+    }
+
+    pub fn default_native_ws_config_path() -> Option<PathBuf> {
+        dirs::home_dir().map(|h| h.join(".anycu").join("chrome-devtools-ws"))
+    }
+
+    pub fn discover_native_devtools_status_in(
+        dirs: &[PathBuf],
+        explicit_env: Option<&str>,
+        config_file: Option<&Path>,
+    ) -> NativeDevToolsDiscovery {
+        if let Some(explicit) = explicit_env.map(str::trim).filter(|s| !s.is_empty())
             && (explicit.starts_with("ws://") || explicit.starts_with("wss://"))
         {
-            return Some(explicit);
+            return NativeDevToolsDiscovery::Active {
+                ws_url: explicit.to_string(),
+                source: "env:ANYCU_CDP_WS_URL".to_string(),
+            };
         }
 
-        for dir in Self::os_user_data_dirs() {
+        if let Some(cfg) = config_file
+            && let Ok(raw) = std::fs::read_to_string(cfg)
+            && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+            && is_valid_loopback_devtools_ws(line)
+        {
+            return NativeDevToolsDiscovery::Active {
+                ws_url: line.to_string(),
+                source: cfg.display().to_string(),
+            };
+        }
+
+        let mut first_denied: Option<NativeDevToolsDiscovery> = None;
+        let mut first_stale: Option<NativeDevToolsDiscovery> = None;
+
+        for dir in dirs {
             let port_file = dir.join("DevToolsActivePort");
-            if let Some((port, ws_path)) = parse_active_port_file(&port_file)
-                && is_local_port_reachable(port)
-            {
-                return Some(format!("ws://127.0.0.1:{port}{ws_path}"));
+            match read_active_port_file(&port_file) {
+                Ok(Some((port, ws_path))) => {
+                    if is_local_port_reachable(port) {
+                        return NativeDevToolsDiscovery::Active {
+                            ws_url: format!("ws://127.0.0.1:{port}{ws_path}"),
+                            source: port_file.display().to_string(),
+                        };
+                    }
+                    if first_stale.is_none() {
+                        first_stale = Some(NativeDevToolsDiscovery::StaleOrUnreachable {
+                            path: port_file,
+                            port,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if first_denied.is_none() {
+                        first_denied = Some(NativeDevToolsDiscovery::PermissionDenied {
+                            path: port_file,
+                            message: e.to_string(),
+                        });
+                    }
+                }
+                Err(_) => {}
             }
         }
-        None
+
+        first_denied
+            .or(first_stale)
+            .unwrap_or(NativeDevToolsDiscovery::NotEnabled)
+    }
+
+    pub fn discover_native_devtools_ws() -> Option<String> {
+        match Self::discover_native_devtools_status() {
+            NativeDevToolsDiscovery::Active { ws_url, .. } => Some(ws_url),
+            _ => None,
+        }
     }
 
     pub async fn connect_or_launch_stealth() -> Result<LaunchedBrowser, BrowserError> {
@@ -443,16 +518,59 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
-    let raw = std::fs::read_to_string(path).ok()?;
+pub fn read_active_port_file(path: &Path) -> Result<Option<(u16, String)>, std::io::Error> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let mut lines = raw.lines();
-    let port = lines.next()?.trim().parse::<u16>().ok()?;
-    let ws_path = lines.next()?.trim();
+    let Some(port) = lines.next().and_then(|s| s.trim().parse::<u16>().ok()) else {
+        return Ok(None);
+    };
+    let Some(ws_path) = lines.next().map(str::trim) else {
+        return Ok(None);
+    };
     if ws_path.starts_with('/') {
-        Some((port, ws_path.to_string()))
+        Ok(Some((port, ws_path.to_string())))
     } else {
-        None
+        Ok(None)
     }
+}
+
+pub fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
+    read_active_port_file(path).ok().flatten()
+}
+
+pub fn is_valid_loopback_devtools_ws(ws_url: &str) -> bool {
+    let trimmed = ws_url.trim();
+    let Some(rest) = trimmed.strip_prefix("ws://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let full_path = format!("/{path}");
+    let Some(browser_id) = full_path.strip_prefix("/devtools/browser/") else {
+        return false;
+    };
+    if browser_id.trim().is_empty() || browser_id.contains(char::is_whitespace) {
+        return false;
+    }
+    let port_str = if let Some(after_v6) = authority.strip_prefix("[::1]:") {
+        after_v6
+    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1:") {
+        after_v4
+    } else if let Some(after_lh) = authority.strip_prefix("localhost:") {
+        after_lh
+    } else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    is_local_port_reachable(port)
 }
 
 pub fn is_local_port_reachable(port: u16) -> bool {
@@ -491,5 +609,54 @@ mod tests {
         assert!(is_local_port_reachable(p2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_surfaces_permission_denied_and_supports_config_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("anycu-tcc-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let denied_dir = base.join("chrome-denied");
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        let port_file = denied_dir.join("DevToolsActivePort");
+        std::fs::write(&port_file, "51235\n/devtools/browser/abc\n").unwrap();
+        std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // PermissionDenied must be preserved instead of misreporting NotEnabled.
+        // Note: when running as root (uid 0), chmod 000 is bypassed, so only assert Denied for non-root.
+        let status = BrowserDiscovery::discover_native_devtools_status_in(
+            std::slice::from_ref(&denied_dir),
+            None,
+            None,
+        );
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                matches!(status, NativeDevToolsDiscovery::PermissionDenied { .. }),
+                "expected PermissionDenied, got {status:?}"
+            );
+        }
+
+        // Config file fallback rescues discovery when DevToolsActivePort is inaccessible
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg_file = base.join("chrome-devtools-ws");
+        std::fs::write(&cfg_file, format!("ws://127.0.0.1:{port}/devtools/browser/cfg-id\n")).unwrap();
+        let rescued = BrowserDiscovery::discover_native_devtools_status_in(
+            std::slice::from_ref(&denied_dir),
+            None,
+            Some(&cfg_file),
+        );
+        assert_eq!(
+            rescued,
+            NativeDevToolsDiscovery::Active {
+                ws_url: format!("ws://127.0.0.1:{port}/devtools/browser/cfg-id"),
+                source: cfg_file.display().to_string(),
+            }
+        );
+
+        let _ = std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

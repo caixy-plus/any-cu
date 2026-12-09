@@ -1056,6 +1056,7 @@ pub fn observe_window_with_options_sync(
         height,
         screen_locked: locked,
         window_minimized: false,
+        timings: None,
     })
 }
 

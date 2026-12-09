@@ -74,15 +74,14 @@ fn patch_cgevent_window_local_bytes(
     if buf.len() < 80 {
         return false;
     }
-    let hdr_x = f32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
-    let hdr_y = f32::from_be_bytes([buf[36], buf[37], buf[38], buf[39]]);
     let hdr_wid = u32::from_be_bytes([buf[76], buf[77], buf[78], buf[79]]);
-    if (hdr_x - screen_pt.x as f32).abs() >= 1.0
-        || (hdr_y - screen_pt.y as f32).abs() >= 1.0
-        || hdr_wid != window_id as u32
-    {
+    if hdr_wid != window_id as u32 {
         return false;
     }
+    // `CGEventCreateMouseEvent` clamps points outside physical display bounds, so stamp both the
+    // requested global screen coordinates (`32..40`) and window-local coordinates (`44..52`).
+    buf[32..36].copy_from_slice(&(screen_pt.x as f32).to_be_bytes());
+    buf[36..40].copy_from_slice(&(screen_pt.y as f32).to_be_bytes());
     let local_x = (screen_pt.x - window_bounds.x) as f32;
     let local_y = (screen_pt.y - window_bounds.y) as f32;
     buf[44..48].copy_from_slice(&local_x.to_be_bytes());
@@ -697,5 +696,34 @@ mod tests {
             assert!((lx - (pt.x - bounds.x) as f32).abs() < 1e-3);
             assert!((ly - (pt.y - bounds.y) as f32).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn offscreen_tucked_mouse_event_preserves_window_local_coords() {
+        let pt = CGPoint::new(9999.0, 9999.0);
+        let ptr = unsafe {
+            CGEventCreateMouseEvent(std::ptr::null(), CG_EVENT_LEFT_MOUSE_DOWN, pt, CG_MOUSE_BUTTON_LEFT)
+        };
+        assert!(!ptr.is_null());
+        let wid = 54321u64;
+        let bounds = Rect {
+            x: 9900.0,
+            y: 9850.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let stamped = stamp_event_window_and_local_coords(RawCgEvent(ptr), wid, pt, Some(bounds));
+        let data_ref = unsafe { CGEventCreateData(std::ptr::null(), stamped.0) };
+        assert!(!data_ref.is_null());
+        let data = unsafe { CFData::wrap_under_create_rule(data_ref) };
+        let bytes = data.bytes();
+        let gx = f32::from_be_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+        let gy = f32::from_be_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+        let lx = f32::from_be_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+        let ly = f32::from_be_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+        assert!((gx - 9999.0).abs() < 1.0, "expected global x=9999, got {gx}");
+        assert!((gy - 9999.0).abs() < 1.0, "expected global y=9999, got {gy}");
+        assert!((lx - 99.0).abs() < 1.0, "expected local x=99, got {lx}");
+        assert!((ly - 149.0).abs() < 1.0, "expected local y=149, got {ly}");
     }
 }

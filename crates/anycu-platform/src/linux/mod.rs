@@ -125,6 +125,7 @@ impl DesktopBackend for LinuxBackend {
             height,
             screen_locked: locked,
             window_minimized: false,
+            timings: None,
         })
     }
 

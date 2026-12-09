@@ -6,12 +6,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AUDIT_LOG_BYTES: u64 = 4 * 1024 * 1024;
 static AUDIT_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserveStageTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserveStats {
+    pub mode: String,
+    pub ax_nodes: usize,
+    pub ocr_nodes: usize,
+    pub ocr_cached: bool,
+    pub dirty_roi: bool,
+    pub payload_bytes: usize,
+}
 
 /// Privacy-safe structured audit entry recorded by `anycu` daemon operations.
 /// Never stores clipboard, typed text, or script source contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub ts_unix_ms: u64,
     pub op: String,
@@ -27,6 +51,24 @@ pub struct AuditEntry {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages_ms: Option<ObserveStageTimings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_stats: Option<ObserveStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_script: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_streak: Option<u32>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -56,9 +98,13 @@ pub fn record_audit_entry_at(path: &Path, entry: &AuditEntry) -> std::io::Result
     if let Ok(meta) = fs::metadata(path)
         && meta.len() >= MAX_AUDIT_LOG_BYTES
     {
-        let backup = path.with_extension("log.1");
-        let _ = fs::remove_file(&backup);
-        let _ = fs::rename(path, backup);
+        let backup1 = path.with_extension("log.1");
+        let backup2 = path.with_extension("log.2");
+        if backup1.exists() {
+            let _ = fs::remove_file(&backup2);
+            let _ = fs::rename(&backup1, &backup2);
+        }
+        let _ = fs::rename(path, &backup1);
     }
     let line = serde_json::to_string(entry).unwrap_or_default();
     if line.is_empty() {
@@ -115,6 +161,7 @@ mod tests {
                     None
                 },
                 delivery_note: Some("delivered via CGEventPostToPid".into()),
+                ..Default::default()
             };
             record_audit_entry_at(&path, &entry).unwrap();
         }
@@ -124,10 +171,21 @@ mod tests {
         assert!(!recent[0].ok);
         assert_eq!(recent[2].elapsed_ms, 820);
 
-        // Exceed rotation threshold and ensure `.log.1` backup is created cleanly.
+        // Exceed rotation threshold twice and ensure `.log.1` and `.log.2` are both maintained cleanly.
         fs::write(&path, vec![b'x'; (MAX_AUDIT_LOG_BYTES as usize) + 8]).unwrap();
         record_audit_entry_at(&path, &recent[0]).unwrap();
         assert!(path.with_extension("log.1").exists());
+        fs::write(&path, vec![b'y'; (MAX_AUDIT_LOG_BYTES as usize) + 8]).unwrap();
+        record_audit_entry_at(&path, &recent[0]).unwrap();
+        assert!(path.with_extension("log.1").exists());
+        assert!(path.with_extension("log.2").exists());
         assert_eq!(read_recent_audit_entries(&path, 10).len(), 1);
+
+        // Backward-compatible deserialization of legacy AuditEntry lines without P4 fields.
+        let legacy = r#"{"ts_unix_ms":1700000000000,"op":"observe","ok":true,"elapsed_ms":42}"#;
+        let parsed: AuditEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.op, "observe");
+        assert!(parsed.stages_ms.is_none());
+        assert!(parsed.stall_tag.is_none());
     }
 }

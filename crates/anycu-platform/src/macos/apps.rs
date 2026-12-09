@@ -19,7 +19,7 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use crate::PlatformError;
 
 #[derive(Debug, Clone)]
-struct CgWindowRecord {
+pub(crate) struct CgWindowRecord {
     window_id: u64,
     owner_pid: i32,
     layer: i32,
@@ -120,6 +120,10 @@ fn cg_windows_all() -> Vec<CgWindowRecord> {
 
 pub fn window_bounds_by_id(window_id: u64) -> Option<Rect> {
     window_record_by_id(window_id).map(|rec| rec.bounds)
+}
+
+pub fn is_window_on_screen_by_id(window_id: u64) -> Option<bool> {
+    window_record_by_id(window_id).map(|rec| rec.is_on_screen)
 }
 
 fn window_record_by_id(window_id: u64) -> Option<CgWindowRecord> {
@@ -471,11 +475,91 @@ fn probe_menu_bar_windows_cached(candidates: &[(u32, String, String)]) -> Vec<Wi
     probed
 }
 
-/// Launches an application completely in the background (`open -g -j` does not activate or steal focus).
+pub(crate) fn matches_running_app_target(
+    query: &str,
+    bundle_id: Option<&str>,
+    localized_name: Option<&str>,
+    bundle_path: Option<&str>,
+) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    if let Some(bid) = bundle_id
+        && bid.eq_ignore_ascii_case(q)
+    {
+        return true;
+    }
+    if let Some(name) = localized_name
+        && name.eq_ignore_ascii_case(q)
+    {
+        return true;
+    }
+    if let Some(bpath) = bundle_path {
+        if bpath.eq_ignore_ascii_case(q) {
+            return true;
+        }
+        let stem = std::path::Path::new(bpath)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.strip_suffix(".app").unwrap_or(s));
+        let q_stem = q.strip_suffix(".app").unwrap_or(q);
+        if let Some(s) = stem
+            && (s.eq_ignore_ascii_case(q) || s.eq_ignore_ascii_case(q_stem))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn pid_has_onscreen_normal_window(pid: i32, windows: &[CgWindowRecord]) -> bool {
+    windows.iter().any(|w| {
+        w.owner_pid == pid
+            && w.layer == 0
+            && w.is_on_screen
+            && w.bounds.width >= 50.0
+            && w.bounds.height >= 50.0
+    })
+}
+
+/// Launches an application completely in the background (`open -g` does not activate or steal focus).
+/// If the target app is already running with an on-screen normal window, returns immediately
+/// without calling `/usr/bin/open` so macOS never sends `kAEReopenApplication` to raise it.
 pub fn launch_app_background(app_id: &str) -> Result<(), PlatformError> {
+    let ws = NSWorkspace::sharedWorkspace();
+    let mut matched_pids = Vec::new();
+    for app in ws.runningApplications().iter() {
+        let bid = app.bundleIdentifier().map(|s| s.to_string());
+        let name = app.localizedName().map(|s| s.to_string());
+        let bpath = app
+            .bundleURL()
+            .and_then(|u| u.path())
+            .map(|s| s.to_string());
+        if matches_running_app_target(
+            app_id,
+            bid.as_deref(),
+            name.as_deref(),
+            bpath.as_deref(),
+        ) {
+            let pid = app.processIdentifier();
+            if pid > 0 {
+                matched_pids.push(pid);
+            }
+        }
+    }
+    if !matched_pids.is_empty() {
+        let windows = cg_windows_all();
+        if matched_pids
+            .iter()
+            .any(|pid| pid_has_onscreen_normal_window(*pid, &windows))
+        {
+            return Ok(());
+        }
+    }
+
     let mut cmd = Command::new("/usr/bin/open");
     // `-g`: Do not bring the application to the foreground.
-    // `-j`: Launches the app hidden.
     cmd.arg("-g");
     if app_id.starts_with('/') || app_id.ends_with(".app") {
         cmd.arg(app_id);
@@ -499,8 +583,64 @@ pub fn launch_app_background(app_id: &str) -> Result<(), PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CgWindowRecord, is_same_app_overlay_candidate, is_supported_window_layer};
+    use super::{
+        CgWindowRecord, is_same_app_overlay_candidate, is_supported_window_layer,
+        matches_running_app_target, pid_has_onscreen_normal_window,
+    };
     use anycu_core::Rect;
+
+    #[test]
+    fn running_app_matcher_and_window_check_prevent_duplicate_open() {
+        assert!(matches_running_app_target(
+            "com.tencent.xinWeChat",
+            Some("com.tencent.xinWeChat"),
+            Some("微信"),
+            Some("/Applications/WeChat.app")
+        ));
+        assert!(matches_running_app_target(
+            "微信",
+            Some("com.tencent.xinWeChat"),
+            Some("微信"),
+            Some("/Applications/WeChat.app")
+        ));
+        assert!(matches_running_app_target(
+            "WeChat",
+            Some("com.tencent.xinWeChat"),
+            Some("微信"),
+            Some("/Applications/WeChat.app")
+        ));
+        assert!(!matches_running_app_target(
+            "com.apple.Notes",
+            Some("com.tencent.xinWeChat"),
+            Some("微信"),
+            Some("/Applications/WeChat.app")
+        ));
+
+        let wins = vec![
+            CgWindowRecord {
+                window_id: 1,
+                owner_pid: 42,
+                layer: 0,
+                alpha: 1.0,
+                title: "微信".into(),
+                owner_name: "微信".into(),
+                is_on_screen: true,
+                bounds: Rect { x: 0.0, y: 0.0, width: 900.0, height: 680.0 },
+            },
+            CgWindowRecord {
+                window_id: 2,
+                owner_pid: 99,
+                layer: 25,
+                alpha: 1.0,
+                title: "".into(),
+                owner_name: "Status".into(),
+                is_on_screen: true,
+                bounds: Rect { x: 0.0, y: 0.0, width: 32.0, height: 24.0 },
+            },
+        ];
+        assert!(pid_has_onscreen_normal_window(42, &wins));
+        assert!(!pid_has_onscreen_normal_window(99, &wins));
+    }
 
     #[test]
     fn supported_window_layer_includes_utility_panels_and_excludes_tiny_overlays() {

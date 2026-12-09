@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use accessibility_sys::{
     AXError, AXUIElementCopyActionNames, AXUIElementCopyAttributeValue,
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementPerformAction,
-    AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetValue,
-    AXValueRef, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
+    AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueCreate,
+    AXValueGetValue, AXValueRef, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
 use anycu_core::{PermissionKind, Rect, UiNode, UiTree};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::geometry::{CGPoint, CGSize};
 
@@ -83,6 +84,11 @@ fn copy_string_attr(elem: AXUIElementRef, attr: &str) -> Option<String> {
 fn copy_bool_attr(elem: AXUIElementRef, attr: &str) -> Option<bool> {
     let val = copy_attr_raw(elem, attr)?;
     val.downcast::<CFBoolean>().map(bool::from)
+}
+
+fn copy_i64_attr(elem: AXUIElementRef, attr: &str) -> Option<i64> {
+    let val = copy_attr_raw(elem, attr)?;
+    val.downcast::<CFNumber>().and_then(|n| n.to_i64())
 }
 
 fn copy_rect_attr(elem: AXUIElementRef) -> Option<Rect> {
@@ -482,7 +488,20 @@ fn build_ax_node(
     ancestors: &mut Vec<AXUIElementRef>,
 ) -> UiNode {
     let attrs = copy_node_attrs_batched(elem);
-    let actions = if matches!(attrs.role.as_str(), "AXStaticText" | "AXImage" | "AXUnknown") {
+    let actions = if matches!(
+        attrs.role.as_str(),
+        "AXStaticText"
+            | "AXImage"
+            | "AXUnknown"
+            | "AXGroup"
+            | "AXScrollArea"
+            | "AXSplitGroup"
+            | "AXWindow"
+            | "AXWebArea"
+            | "AXList"
+            | "AXOutline"
+            | "AXTable"
+    ) {
         Vec::new()
     } else {
         copy_actions(elem)
@@ -942,6 +961,178 @@ pub fn probe_ax_live() -> Result<(String, usize), PlatformError> {
     Ok((target.name.clone(), win_count))
 }
 
+fn find_ax_window_element(pid: u32, window_id: u64) -> Result<OwnedAxElement, PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
+        .ok_or_else(|| PlatformError::NotFound(format!("AX application pid {pid}")))?;
+    configure_ax_app(pid, app.0);
+
+    let raw_windows = copy_children_by_attr(app.0, "AXWindows");
+    let valid_windows: Vec<(usize, OwnedAxElement)> = raw_windows
+        .into_iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            let eq_app = unsafe {
+                core_foundation::base::CFEqual(w.0 as *const c_void, app.0 as *const c_void) != 0
+            };
+            if eq_app {
+                return false;
+            }
+            let role = copy_string_attr(w.0, "AXRole").unwrap_or_default();
+            role != "AXApplication"
+        })
+        .collect();
+
+    if valid_windows.is_empty() {
+        return Err(PlatformError::NotFound(format!(
+            "AX window {window_id} for pid {pid}"
+        )));
+    }
+    let pos = choose_valid_window_pos(&valid_windows, window_id);
+    Ok(valid_windows.into_iter().nth(pos).unwrap().1)
+}
+
+pub fn is_window_fullscreen(pid: u32, window_id: u64) -> bool {
+    let Ok(win) = find_ax_window_element(pid, window_id) else {
+        return false;
+    };
+    copy_bool_attr(win.0, "AXFullScreen").unwrap_or(false)
+}
+
+/// Moves a window via `AXPosition` WITHOUT modifying `AXSize`.
+pub fn set_window_position(pid: u32, window_id: u64, x: f64, y: f64) -> Result<(), PlatformError> {
+    let win = find_ax_window_element(pid, window_id)?;
+    let mut pt = CGPoint::new(x, y);
+    // SAFETY: `AXValueCreate` allocates a retained AXValueRef from `CGPoint`.
+    let ax_val = unsafe { AXValueCreate(kAXValueTypeCGPoint, &mut pt as *mut _ as *mut c_void) };
+    if ax_val.is_null() {
+        return Err(PlatformError::Internal("AXValueCreate(CGPoint) returned null".into()));
+    }
+    let retained_val = unsafe { CFType::wrap_under_create_rule(ax_val as *const c_void) };
+    let attr = CFString::new("AXPosition");
+    // SAFETY: `win.0` is valid and `retained_val` is a retained AXValue(CGPoint).
+    let err = unsafe {
+        AXUIElementSetAttributeValue(
+            win.0,
+            attr.as_concrete_TypeRef(),
+            retained_val.as_CFTypeRef(),
+        )
+    };
+    if err == kAXErrorSuccess {
+        Ok(())
+    } else {
+        Err(PlatformError::Internal(format!(
+            "AXSetAttributeValue(AXPosition) returned AXError {err}"
+        )))
+    }
+}
+
+/// Parses a single menu shortcut chord (`cmd+<letter>` or `cmd+shift+<letter>`) while excluding
+/// focus-dependent editing shortcuts (`c/v/x/a/z/f` and `cmd+shift+z`).
+pub(crate) fn parse_background_menu_shortcut(keys: &str) -> Option<(char, bool)> {
+    let trimmed = keys.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+        return None;
+    }
+    let mut has_cmd = false;
+    let mut has_shift = false;
+    let mut key_char: Option<char> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        match part.as_str() {
+            "cmd" | "command" | "meta" | "super" => has_cmd = true,
+            "shift" => has_shift = true,
+            "ctrl" | "control" | "alt" | "option" | "opt" => return None,
+            token => {
+                let mut chars = token.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() || !ch.is_ascii_alphabetic() {
+                    return None;
+                }
+                if key_char.is_some() {
+                    return None;
+                }
+                key_char = Some(ch.to_ascii_uppercase());
+            }
+        }
+    }
+
+    if !has_cmd {
+        return None;
+    }
+    let ch = key_char?;
+    if !has_shift && matches!(ch, 'C' | 'V' | 'X' | 'A' | 'Z' | 'F') {
+        return None;
+    }
+    if has_shift && ch == 'Z' {
+        return None;
+    }
+    Some((ch, has_shift))
+}
+
+pub fn try_press_menubar_shortcut(pid: u32, keys: &str) -> Result<bool, PlatformError> {
+    let Some((target_char, need_shift)) = parse_background_menu_shortcut(keys) else {
+        return Ok(false);
+    };
+    if !has_accessibility_permission() {
+        return Ok(false);
+    }
+    let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
+        .ok_or_else(|| PlatformError::NotFound(format!("AX application pid {pid}")))?;
+    configure_ax_app(pid, app.0);
+
+    let Some(menubar) = copy_single_element_attr(app.0, "AXMenuBar") else {
+        return Ok(false);
+    };
+
+    let want_mods: i64 = if need_shift { 1 } else { 0 };
+    let started = Instant::now();
+    let deadline = Duration::from_millis(150);
+    let mut visited = 0usize;
+    let mut matches: Vec<OwnedAxElement> = Vec::new();
+    let mut stack: Vec<(OwnedAxElement, usize)> = vec![(menubar, 0)];
+
+    while let Some((node, depth)) = stack.pop() {
+        if visited >= 500 || started.elapsed() >= deadline || matches.len() > 1 {
+            break;
+        }
+        visited += 1;
+        let role = copy_string_attr(node.0, "AXRole").unwrap_or_default();
+        if role == "AXMenuItem" {
+            let enabled = copy_bool_attr(node.0, "AXEnabled").unwrap_or(true);
+            if enabled
+                && let Some(cmd_char) = copy_string_attr(node.0, "AXMenuItemCmdChar")
+                && let Some(ch) = cmd_char.trim().chars().next()
+                && cmd_char.trim().chars().count() == 1
+                && ch.to_ascii_uppercase() == target_char
+            {
+                let mods = copy_i64_attr(node.0, "AXMenuItemCmdModifiers").unwrap_or(0);
+                if mods == want_mods {
+                    matches.push(node);
+                    continue;
+                }
+            }
+        }
+        if depth < 5 {
+            for child in copy_children(node.0).into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+
+    if matches.len() != 1 {
+        return Ok(false);
+    }
+    let action = CFString::new("AXPress");
+    let err = unsafe { AXUIElementPerformAction(matches[0].0, action.as_concrete_TypeRef()) };
+    Ok(err == kAXErrorSuccess)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1169,25 @@ mod tests {
         assert_eq!(4000 - cap_for_chat, 120);
         // Trailing sibling gets full remaining budget.
         assert_eq!(child_node_cap(3880, 4000, 12, 2, 3), 4000);
+    }
+
+    #[test]
+    fn background_menu_shortcut_parser_excludes_editing_chords_and_multi_chords() {
+        assert_eq!(parse_background_menu_shortcut("cmd+n"), Some(('N', false)));
+        assert_eq!(
+            parse_background_menu_shortcut("cmd+shift+s"),
+            Some(('S', true))
+        );
+        assert_eq!(parse_background_menu_shortcut("cmd+o"), Some(('O', false)));
+
+        // Editing chords stay on CGEventPostToPid.
+        for edit in ["cmd+c", "cmd+v", "cmd+x", "cmd+a", "cmd+z", "cmd+f", "cmd+shift+z"] {
+            assert_eq!(parse_background_menu_shortcut(edit), None, "for {edit}");
+        }
+        // Multi-chord / non-cmd sequences rejected.
+        assert_eq!(parse_background_menu_shortcut("cmd+a backspace"), None);
+        assert_eq!(parse_background_menu_shortcut("ctrl+n"), None);
+        assert_eq!(parse_background_menu_shortcut("cmd+alt+n"), None);
+        assert_eq!(parse_background_menu_shortcut("return"), None);
     }
 }

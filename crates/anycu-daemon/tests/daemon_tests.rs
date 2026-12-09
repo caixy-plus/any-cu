@@ -54,6 +54,7 @@ impl DesktopBackend for MockDesktopBackend {
             height: 2,
             screen_locked: false,
             window_minimized: false,
+            timings: None,
         })
     }
 
@@ -397,6 +398,7 @@ impl DesktopBackend for LockedAxMockBackend {
             height: 0,
             screen_locked: true,
             window_minimized: false,
+            timings: None,
         })
     }
 
@@ -534,6 +536,7 @@ async fn browser_and_isolated_workspace_continue_uninterrupted_when_screen_locke
             code: "return await anycu.isScreenLocked();".into(),
             scope: Some("cell".into()),
             timeout_ms: Some(2000),
+            session_id: None,
         })
         .await;
     match script_resp {
@@ -761,6 +764,7 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
             height: 600,
             screen_locked: false,
             window_minimized: false,
+            timings: None,
         })
     }
     async fn execute_workspace_action(
@@ -938,6 +942,7 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
                 height: 0,
                 screen_locked: false,
                 window_minimized: false,
+                timings: None,
             })
         }
         async fn sample_window_luma_signature(&self, _: u64) -> Option<GridSignature> {
@@ -1054,6 +1059,186 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
 }
 
 #[tokio::test]
+async fn click_routes_directly_to_bg_msg_after_two_ax_noops() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AffinityBackend {
+        calls: std::sync::Mutex<Vec<ActionChannelPreference>>,
+        sig_reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for AffinityBackend {
+        async fn list_apps(&self, _: bool) -> Result<Vec<AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn launch_app_background(&self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        async fn observe_window(
+            &self,
+            _: u32,
+            _: u64,
+            _: ObservationMode,
+            _: Option<Rect>,
+            _: bool,
+        ) -> Result<DesktopObserveData, PlatformError> {
+            Ok(DesktopObserveData {
+                tree: Some(UiTree {
+                    title: "WPS".into(),
+                    url: None,
+                    roots: vec![UiNode {
+                        ref_id: "e1".into(),
+                        role: "AXButton".into(),
+                        name: Some("新建".into()),
+                        value: None,
+                        description: None,
+                        url: None,
+                        identifier: None,
+                        placeholder: None,
+                        bounds: Some(Rect {
+                            x: 10.0,
+                            y: 40.0,
+                            width: 80.0,
+                            height: 30.0,
+                        }),
+                        enabled: true,
+                        focused: false,
+                        checked: None,
+                        actions: vec!["AXPress".into()],
+                        children: vec![],
+                        backend_key: Some("w0.0".into()),
+                    }],
+                }),
+                png_bytes: None,
+                image_mime: None,
+                rgba_bytes: None,
+                width: 0,
+                height: 0,
+                screen_locked: false,
+                window_minimized: false,
+                timings: None,
+            })
+        }
+        async fn sample_window_luma_signature(&self, _: u64) -> Option<GridSignature> {
+            // Pattern per fallback click (3 reads: before, after_ax, after_fb): change ONLY on after_fb (n % 3 == 2).
+            let n = self.sig_reads.fetch_add(1, Ordering::SeqCst);
+            let mut luma_16x16 = [100u8; 256];
+            if n % 3 == 2 {
+                luma_16x16[10] = 240;
+            }
+            Some(GridSignature {
+                luma_16x16,
+                width: 800,
+                height: 600,
+            })
+        }
+        async fn execute_action(
+            &self,
+            req: &ActionRequest,
+            _: Option<&str>,
+            _: Option<Rect>,
+        ) -> ActionReceipt {
+            if let ActionRequest::Click { channel_pref, .. } = req {
+                self.calls.lock().unwrap().push(*channel_pref);
+                let ch = if *channel_pref == ActionChannelPreference::BgMsg {
+                    ChannelKind::BgMsg
+                } else {
+                    ChannelKind::Ax
+                };
+                return ActionReceipt::success(ch, 3, true);
+            }
+            ActionReceipt::success(ChannelKind::Ax, 3, true)
+        }
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport { items: vec![] }
+        }
+        fn open_permission_settings(&self, _: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn request_system_permission(&self, _: PermissionKind) -> bool {
+            true
+        }
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+    }
+
+    let backend = Arc::new(AffinityBackend {
+        calls: std::sync::Mutex::new(Vec::new()),
+        sig_reads: AtomicUsize::new(0),
+    });
+    let engine = AnyCuEngine::new(
+        backend.clone(),
+        Arc::new(BrowserManager::new()),
+        Arc::new(MockWorkspaceProvider),
+    );
+    let target = TargetId::DesktopWindow {
+        app_id: "com.kingsoft.wpsoffice.mac".into(),
+        pid: 44556,
+        window_id: 99001,
+    };
+
+    let DaemonResponse::Observed(obs) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Tree,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: false,
+            offset: 0,
+            limit: 120,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("expected Observed");
+    };
+    let snap = obs.snapshot_id.unwrap();
+
+    for _ in 0..3 {
+        let DaemonResponse::Action(receipt) = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Click {
+                    target: target.clone(),
+                    locator: TargetLocator::Ref {
+                        ref_id: "e1".into(),
+                        snapshot_id: snap.clone(),
+                    },
+                    button: Default::default(),
+                    count: 1,
+                    hold_ms: 35,
+                    channel_pref: ActionChannelPreference::Auto,
+                },
+            })
+            .await
+        else {
+            panic!("expected Action");
+        };
+        assert!(receipt.ok);
+        assert_eq!(receipt.channel, ChannelKind::BgMsg);
+    }
+
+    // 1st click: Auto + BgMsg fallback; 2nd click: Auto + BgMsg fallback; 3rd click: direct BgMsg!
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        vec![
+            ActionChannelPreference::Auto,
+            ActionChannelPreference::BgMsg,
+            ActionChannelPreference::Auto,
+            ActionChannelPreference::BgMsg,
+            ActionChannelPreference::BgMsg,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_reject_ungrounded_scroll() {
     #[derive(Clone)]
     struct RecordedCall {
@@ -1106,6 +1291,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
                 height: h,
                 screen_locked: false,
                 window_minimized: false,
+                timings: None,
             })
         }
         async fn execute_action(
@@ -1285,6 +1471,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
             .into(),
             scope: Some("cell".into()),
             timeout_ms: Some(3000),
+            session_id: None,
         })
         .await;
     match script_resp {
@@ -1303,4 +1490,458 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
         }
         other => panic!("expected ScriptResult, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn pre_execution_stale_snapshot_and_script_subcalls_are_audited_with_stall_tags() {
+    let engine = AnyCuEngine::new(
+        Arc::new(LockedAxMockBackend {
+            window_bounds_val: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        }),
+        Arc::new(BrowserManager::new()),
+        Arc::new(FullMockWorkspaceProvider),
+    );
+    let target = TargetId::DesktopWindow {
+        app_id: "com.example.App".into(),
+        pid: 4242,
+        window_id: 9001,
+    };
+
+    for _ in 0..2 {
+        let resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Click {
+                    target: target.clone(),
+                    locator: TargetLocator::Ref {
+                        ref_id: "e1".into(),
+                        snapshot_id: anycu_core::SnapshotId("snap_missing".into()),
+                    },
+                    button: Default::default(),
+                    count: 1,
+                    hold_ms: 35,
+                    channel_pref: Default::default(),
+                },
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error {
+                code: ActionErrorCode::StaleSnapshot,
+                ..
+            }
+        ));
+    }
+
+    let audits = engine.recent_audits();
+    let click_audits: Vec<_> = audits.iter().filter(|a| a.op == "click").collect();
+    assert_eq!(click_audits.len(), 2);
+    assert!(!click_audits[0].ok);
+    assert_eq!(click_audits[0].error_code.as_deref(), Some("StaleSnapshot"));
+    assert_eq!(click_audits[0].locator_kind.as_deref(), Some("ref"));
+    assert_eq!(click_audits[0].stall_tag, None);
+
+    assert!(!click_audits[1].ok);
+    assert_eq!(click_audits[1].error_code.as_deref(), Some("StaleSnapshot"));
+    assert_eq!(
+        click_audits[1].stall_tag.as_deref(),
+        Some("stale_id_loop")
+    );
+    assert_eq!(click_audits[1].repeat_streak, Some(2));
+
+    let script_resp = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: "return await anycu.listTargets();".into(),
+            scope: Some("cell".into()),
+            timeout_ms: Some(3000),
+            session_id: None,
+        })
+        .await;
+    assert!(matches!(
+        script_resp,
+        DaemonResponse::ScriptResult { ok: true, .. }
+    ));
+
+    let audits_after = engine.recent_audits();
+    let list_audit = audits_after
+        .iter()
+        .rev()
+        .find(|a| a.op == "list_targets")
+        .expect("list_targets audit recorded");
+    assert_eq!(list_audit.via_script, Some(true));
+    let script_audit = audits_after
+        .iter()
+        .rev()
+        .find(|a| a.op == "run_script")
+        .expect("run_script audit recorded");
+    assert!(script_audit.ok);
+    assert_ne!(script_audit.via_script, Some(true));
+}
+
+#[tokio::test]
+async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
+    struct TimedMultiAppBackend;
+    #[async_trait]
+    impl DesktopBackend for TimedMultiAppBackend {
+        async fn list_apps(&self, _running_only: bool) -> Result<Vec<AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn list_windows(&self, _app_id: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn launch_app_background(&self, _app_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        async fn observe_window(
+            &self,
+            _pid: u32,
+            _window_id: u64,
+            _mode: ObservationMode,
+            _crop: Option<Rect>,
+            _include_raw_rgba: bool,
+        ) -> Result<DesktopObserveData, PlatformError> {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(DesktopObserveData {
+                tree: Some(UiTree {
+                    title: "App".into(),
+                    url: None,
+                    roots: vec![UiNode {
+                        ref_id: "e1".into(),
+                        role: "AXButton".into(),
+                        name: Some("Go".into()),
+                        value: None,
+                        description: None,
+                        identifier: None,
+                        placeholder: None,
+                        url: None,
+                        bounds: Some(Rect {
+                            x: 10.0,
+                            y: 10.0,
+                            width: 80.0,
+                            height: 30.0,
+                        }),
+                        enabled: true,
+                        focused: false,
+                        checked: None,
+                        actions: vec!["AXPress".into()],
+                        backend_key: Some("k1".into()),
+                        children: vec![],
+                    }],
+                }),
+                png_bytes: None,
+                image_mime: None,
+                rgba_bytes: None,
+                width: 0,
+                height: 0,
+                screen_locked: false,
+                window_minimized: false,
+                timings: None,
+            })
+        }
+        async fn execute_action(
+            &self,
+            _: &ActionRequest,
+            _: Option<&str>,
+            _: Option<Rect>,
+        ) -> ActionReceipt {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            ActionReceipt::success(ChannelKind::BgMsg, 100, true)
+        }
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport::default()
+        }
+        fn open_permission_settings(&self, _: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn request_system_permission(&self, _: PermissionKind) -> bool {
+            true
+        }
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+        fn is_screen_locked(&self) -> bool {
+            false
+        }
+        fn window_bounds(&self, _: u64) -> Option<Rect> {
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            })
+        }
+    }
+
+    let engine = AnyCuEngine::new(
+        Arc::new(TimedMultiAppBackend),
+        Arc::new(BrowserManager::new()),
+        Arc::new(FullMockWorkspaceProvider),
+    );
+    let target_a = TargetId::DesktopWindow {
+        app_id: "com.example.AppA".into(),
+        pid: 1001,
+        window_id: 2001,
+    };
+    let target_b = TargetId::DesktopWindow {
+        app_id: "com.example.AppB".into(),
+        pid: 1002,
+        window_id: 2002,
+    };
+
+    // Warm up OS power assertion XPC & Tokio blocking pool before timing concurrency.
+    let _ = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target_a.clone(),
+            mode: ObservationMode::Tree,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: true,
+            offset: 0,
+            limit: 50,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await;
+
+    // 1) Observe App A & App B concurrently (~100ms total, well under 200ms sequential sum).
+    let t_obs = std::time::Instant::now();
+    let (obs_a, obs_b) = tokio::join!(
+        engine.dispatch(DaemonRequest::Observe {
+            target: target_a.clone(),
+            mode: ObservationMode::Tree,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: true,
+            offset: 0,
+            limit: 50,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        }),
+        engine.dispatch(DaemonRequest::Observe {
+            target: target_b.clone(),
+            mode: ObservationMode::Tree,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: true,
+            offset: 0,
+            limit: 50,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+    );
+    let obs_parallel_ms = t_obs.elapsed().as_millis();
+    assert!(
+        obs_parallel_ms < 190,
+        "expected cross-app observe in parallel (<190ms), got {obs_parallel_ms}ms"
+    );
+    let snap_a = match obs_a {
+        DaemonResponse::Observed(o) => o.snapshot_id.expect("snap_a"),
+        other => panic!("expected Observed A, got {other:?}"),
+    };
+    let snap_b = match obs_b {
+        DaemonResponse::Observed(o) => o.snapshot_id.expect("snap_b"),
+        other => panic!("expected Observed B, got {other:?}"),
+    };
+
+    // 2) Execute clicks across App A & App B in parallel (~100ms), while two on App A serialize (~200ms).
+    let t_clk = std::time::Instant::now();
+    let (ca, cb) = tokio::join!(
+        engine.dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target: target_a.clone(),
+                locator: TargetLocator::Ref {
+                    ref_id: "e1".into(),
+                    snapshot_id: snap_a.clone(),
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: ActionChannelPreference::BgMsg,
+            },
+        }),
+        engine.dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target: target_b.clone(),
+                locator: TargetLocator::Ref {
+                    ref_id: "e1".into(),
+                    snapshot_id: snap_b,
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: ActionChannelPreference::BgMsg,
+            },
+        })
+    );
+    let clk_parallel_ms = t_clk.elapsed().as_millis();
+    assert!(
+        clk_parallel_ms < 190,
+        "expected cross-app click in parallel (<190ms), got {clk_parallel_ms}ms"
+    );
+    assert!(matches!(ca, DaemonResponse::Action(r) if r.ok));
+    assert!(matches!(cb, DaemonResponse::Action(r) if r.ok));
+
+    let t_ser = std::time::Instant::now();
+    let (sa1, sa2) = tokio::join!(
+        engine.dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target: target_a.clone(),
+                locator: TargetLocator::Ref {
+                    ref_id: "e1".into(),
+                    snapshot_id: snap_a.clone(),
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: ActionChannelPreference::BgMsg,
+            },
+        }),
+        engine.dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target: target_a.clone(),
+                locator: TargetLocator::Ref {
+                    ref_id: "e1".into(),
+                    snapshot_id: snap_a,
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: ActionChannelPreference::BgMsg,
+            },
+        })
+    );
+    let same_target_ms = t_ser.elapsed().as_millis();
+    assert!(
+        same_target_ms >= 190,
+        "expected same-target clicks to serialize (>=190ms), got {same_target_ms}ms"
+    );
+    assert!(matches!(sa1, DaemonResponse::Action(r) if r.ok));
+    assert!(matches!(sa2, DaemonResponse::Action(r) if r.ok));
+
+    // 3) Two concurrent `cell` scripts run in parallel (~150ms sleep each -> <260ms total).
+    let t_cell = std::time::Instant::now();
+    let (c1, c2) = tokio::join!(
+        engine.dispatch(DaemonRequest::RunScript {
+            code: "await anycu.sleep(150); return 'c1';".into(),
+            scope: Some("cell".into()),
+            timeout_ms: Some(3000),
+            session_id: None,
+        }),
+        engine.dispatch(DaemonRequest::RunScript {
+            code: "await anycu.sleep(150); return 'c2';".into(),
+            scope: Some("cell".into()),
+            timeout_ms: Some(3000),
+            session_id: None,
+        })
+    );
+    let cell_ms = t_cell.elapsed().as_millis();
+    assert!(
+        cell_ms < 260,
+        "expected cell scripts in parallel (<260ms), got {cell_ms}ms"
+    );
+    assert!(matches!(c1, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "c1"));
+    assert!(matches!(c2, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "c2"));
+
+    // 4) Two distinct `persistent` session_ids run in parallel AND isolate state across turns.
+    let t_sess = std::time::Instant::now();
+    let (p1, p2) = tokio::join!(
+        engine.dispatch(DaemonRequest::RunScript {
+            code: "const tag = 'alpha'; await anycu.sleep(150); tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_a".into()),
+        }),
+        engine.dispatch(DaemonRequest::RunScript {
+            code: "const tag = 'beta'; await anycu.sleep(150); tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_b".into()),
+        })
+    );
+    let sess_ms = t_sess.elapsed().as_millis();
+    assert!(
+        sess_ms < 260,
+        "expected distinct persistent sessions in parallel (<260ms), got {sess_ms}ms"
+    );
+    assert!(matches!(p1, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "alpha"));
+    assert!(matches!(p2, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "beta"));
+
+    let check_a = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: "tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_a".into()),
+        })
+        .await;
+    let check_b = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: "tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_b".into()),
+        })
+        .await;
+    assert!(
+        matches!(check_a, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "alpha")
+    );
+    assert!(
+        matches!(check_b, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "beta")
+    );
+
+    // 5) `ResetScript` with session_id resets only that session, keeping the other intact.
+    let reset_a = engine
+        .dispatch(DaemonRequest::ResetScript {
+            session_id: Some("app_a".into()),
+        })
+        .await;
+    assert!(matches!(reset_a, DaemonResponse::Ack { ok: true, .. }));
+    let after_reset_a = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: "typeof tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_a".into()),
+        })
+        .await;
+    let still_b = engine
+        .dispatch(DaemonRequest::RunScript {
+            code: "tag;".into(),
+            scope: Some("persistent".into()),
+            timeout_ms: Some(3000),
+            session_id: Some("app_b".into()),
+        })
+        .await;
+    assert!(
+        matches!(after_reset_a, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "undefined")
+    );
+    assert!(
+        matches!(still_b, DaemonResponse::ScriptResult { ok: true, value, .. } if value == "beta")
+    );
+
+    // 6) PreviewHub isolates highlights per target key.
+    engine
+        .preview_hub()
+        .set_highlight(
+            Some(target_a.key()),
+            Some(Rect {
+                x: 0.1,
+                y: 0.2,
+                width: 0.3,
+                height: 0.4,
+            }),
+        )
+        .await;
+    assert!(engine.preview_hub().highlight_for_target(&target_a.key()).await.is_some());
+    assert!(engine.preview_hub().highlight_for_target(&target_b.key()).await.is_none());
 }

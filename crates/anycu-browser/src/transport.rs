@@ -30,6 +30,8 @@ pub enum BrowserError {
     Protocol { code: i64, message: String },
     #[error("no browser binary or native debug endpoint found: {0}")]
     NotFound(String),
+    #[error("permission denied reading browser DevToolsActivePort ({path}): {detail}")]
+    PermissionDenied { path: String, detail: String },
     #[error("Chrome remote debugging approval dialog is waiting for user confirmation: {0}")]
     AwaitingUserApproval(String),
     #[error("the user closed the debugging session on their main Chrome")]

@@ -375,6 +375,22 @@ if (!globalThis.__anycu_sdk_installed) {
       "- anycu.showImage(base64OrObservation)"
     ].join("\n")
   };
+  Object.assign(globalThis.anycu, {
+    list_targets: globalThis.anycu.listTargets,
+    launch_app: globalThis.anycu.launchApp,
+    type_text: globalThis.anycu.typeText,
+    set_value: globalThis.anycu.setValue,
+    press_key: globalThis.anycu.pressKey,
+    browser_tab: globalThis.anycu.browserTab,
+    browser_eval: globalThis.anycu.browserEval,
+    service_info: globalThis.anycu.serviceInfo,
+    is_screen_locked: globalThis.anycu.isScreenLocked,
+    find_nodes: globalThis.anycu.findNodes,
+    wait_for: globalThis.anycu.waitFor,
+    wait_until_unlocked: globalThis.anycu.waitUntilUnlocked,
+    show_image: globalThis.anycu.showImage,
+    wait_settled: globalThis.anycu.waitSettled,
+  });
 }
 "#;
 
@@ -903,27 +919,39 @@ impl InnerKernel {
                         .map_err(|e| format!("{e}"))?
                 }
                 ScriptScope::Persistent => {
-                    let promise = ctx
-                        .eval_promise(wrapped)
-                        .catch(&ctx)
-                        .map_err(|e| format!("{e}"))?;
-                    let wrapper = promise
-                        .into_future::<Value<'_>>()
-                        .await
-                        .catch(&ctx)
-                        .map_err(|e| format!("{e}"))?;
-                    let inner = wrapper
-                        .as_object()
-                        .and_then(|obj| obj.get::<_, Value<'_>>("value").ok())
-                        .unwrap_or(wrapper);
-                    if let Some(inner_promise) = inner.as_promise().cloned() {
-                        inner_promise
-                            .into_future::<Value<'_>>()
-                            .await
-                            .catch(&ctx)
-                            .map_err(|e| format!("{e}"))?
-                    } else {
-                        inner
+                    let promise_res = ctx.eval_promise(wrapped).catch(&ctx).map_err(|e| format!("{e}"));
+                    match promise_res {
+                        Ok(promise) => {
+                            let wrapper = promise
+                                .into_future::<Value<'_>>()
+                                .await
+                                .catch(&ctx)
+                                .map_err(|e| format!("{e}"))?;
+                            let inner = wrapper
+                                .as_object()
+                                .and_then(|obj| obj.get::<_, Value<'_>>("value").ok())
+                                .unwrap_or(wrapper);
+                            if let Some(inner_promise) = inner.as_promise().cloned() {
+                                inner_promise
+                                    .into_future::<Value<'_>>()
+                                    .await
+                                    .catch(&ctx)
+                                    .map_err(|e| format!("{e}"))?
+                            } else {
+                                inner
+                            }
+                        }
+                        Err(err) if err.contains("return not in a function") => {
+                            let iife = format!("(async () => {{\n{code}\n}})()");
+                            let promise: rquickjs::Promise<'_> =
+                                ctx.eval(iife).catch(&ctx).map_err(|e| format!("{e}"))?;
+                            promise
+                                .into_future::<Value<'_>>()
+                                .await
+                                .catch(&ctx)
+                                .map_err(|e| format!("{e}"))?
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             };
@@ -1453,5 +1481,41 @@ mod tests {
             out.meta.receipts[1].error.as_deref(),
             Some("coordinate locator requires a fresh screenshot_id")
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_scope_supports_top_level_return_and_snake_case_aliases() {
+        struct AliasHost;
+        #[async_trait]
+        impl ScriptHost for AliasHost {
+            async fn call(
+                &self,
+                method: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                if method == "list_targets" {
+                    Ok(json!({ "ok": true, "targets": [{ "id": "t1" }] }))
+                } else {
+                    Ok(json!({ "ok": true, "method": method }))
+                }
+            }
+        }
+
+        let mut kernel = ScriptKernel::new(Arc::new(AliasHost)).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const res = await anycu.list_targets({ running_only: true });
+                return res.targets.length;
+                "#,
+                ScriptScope::Persistent,
+                None,
+            )
+            .await;
+
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.value, json!(1));
+        assert_eq!(out.meta.receipts.len(), 1);
+        assert_eq!(out.meta.receipts[0].method, "list_targets");
     }
 }

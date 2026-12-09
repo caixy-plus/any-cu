@@ -45,6 +45,15 @@ pub struct DesktopObserveOptions {
     pub include_ocr: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DesktopObserveTimings {
+    pub ax_ms: Option<u64>,
+    pub capture_ms: Option<u64>,
+    pub ocr_ms: Option<u64>,
+    pub ocr_nodes: usize,
+    pub ocr_cached: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopObserveData {
     pub tree: Option<UiTree>,
@@ -55,6 +64,7 @@ pub struct DesktopObserveData {
     pub height: u32,
     pub screen_locked: bool,
     pub window_minimized: bool,
+    pub timings: Option<DesktopObserveTimings>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +165,18 @@ pub trait DesktopBackend: Send + Sync {
     }
     /// Immediately stops any active transient capture streams (e.g. on Pause / EmergencyStop).
     fn release_active_capture_sessions(&self) {}
+    fn set_window_tuck_enabled(&self, _enabled: bool) {}
+    fn is_window_tuck_enabled(&self) -> bool {
+        false
+    }
+    fn tuck_desktop_window(&self, _pid: u32, _window_id: u64, _app_id: &str) {}
+    fn set_desktop_action_in_flight(&self, _in_flight: bool) {}
+    fn restore_tucked_windows(&self) -> usize {
+        0
+    }
+    fn recover_tucked_windows_on_startup(&self) -> usize {
+        0
+    }
 }
 
 #[async_trait]
