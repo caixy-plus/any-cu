@@ -534,6 +534,17 @@ fn parse_paste_file_paths(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn resolve_locator_point(
+    resolved_rect: Option<Rect>,
+    locator: Option<&TargetLocator>,
+) -> Option<anycu_core::Point> {
+    match (resolved_rect, locator) {
+        (Some(r), _) => Some(r.center()),
+        (None, Some(TargetLocator::Coords { x, y, .. })) => Some(anycu_core::Point { x: *x, y: *y }),
+        _ => None,
+    }
+}
+
 fn execute_sync(
     req: &ActionRequest,
     backend_key: Option<&str>,
@@ -548,10 +559,18 @@ fn execute_sync(
             button,
             count,
             hold_ms,
-            ..
+            channel_pref,
         } => {
             let is_ocr_node = backend_key == Some("ocr");
-            if !is_ocr_node
+            let is_explicit_coords = matches!(locator, TargetLocator::Coords { .. });
+            let force_bg_msg = matches!(
+                channel_pref,
+                anycu_core::ActionChannelPreference::BgMsg
+                    | anycu_core::ActionChannelPreference::Skylight
+            );
+
+            if !force_bg_msg
+                && !is_ocr_node
                 && *button == anycu_core::MouseButton::Left
                 && *count == 1
                 && let Some(path) = backend_key
@@ -560,17 +579,16 @@ fn execute_sync(
                 return Ok((ChannelKind::Ax, Some("delivered via AXPress".into())));
             }
 
-            let pt = match (resolved_rect, locator) {
-                (Some(r), _) => r.center(),
-                (None, TargetLocator::Coords { x, y, .. }) => anycu_core::Point { x: *x, y: *y },
-                _ => {
-                    return Err(PlatformError::NotFound(
-                        "no bounds or coordinates for desktop click".into(),
-                    ));
-                }
+            let Some(pt) = resolve_locator_point(resolved_rect, Some(locator)) else {
+                return Err(PlatformError::NotFound(
+                    "no bounds or coordinates for desktop click".into(),
+                ));
             };
 
-            if !is_ocr_node
+            // Explicit coordinate clicks bypass AX hit-test when unlocked so Qt/CEF apps (e.g. WPS)
+            // receive real mouse down/up events rather than silent no-op AXPress responses.
+            if !force_bg_msg
+                && ((!is_explicit_coords && !is_ocr_node) || locked)
                 && *button == anycu_core::MouseButton::Left
                 && *count == 1
                 && ax::perform_ax_hit_test_press(*pid, pt.x, pt.y).is_ok()
@@ -599,19 +617,38 @@ fn execute_sync(
         }
         ActionRequest::SetValue {
             target: TargetId::DesktopWindow { pid, window_id, .. },
+            locator,
             value,
             autosubmit,
-            ..
         } => {
-            let path = backend_key.ok_or_else(|| {
-                PlatformError::NotFound("set_value requires an observed AX ref".into())
-            })?;
-            ax::perform_ax_set_value_by_path(*pid, path, value)?;
-            let mut note = "delivered via AXSetValue".to_string();
+            let ax_path = backend_key.filter(|k| *k != "ocr");
+            let pt = resolve_locator_point(resolved_rect, Some(locator));
+            let mut note = match (ax_path, pt) {
+                (Some(path), fallback_pt) => match ax::perform_ax_set_value_by_path(*pid, path, value) {
+                    Ok(()) => "delivered via AXSetValue".to_string(),
+                    Err(err) => {
+                        if let Some(p) = fallback_pt
+                            && ax::perform_ax_hit_test_write_text(*pid, p.x, p.y, value, false).is_ok()
+                        {
+                            "delivered via AX hit-test AXSetValue".to_string()
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                },
+                (None, Some(p)) => {
+                    ax::perform_ax_hit_test_write_text(*pid, p.x, p.y, value, false)?;
+                    "delivered via AX hit-test AXSetValue".to_string()
+                }
+                (None, None) => {
+                    return Err(PlatformError::NotFound(
+                        "set_value requires an observed AX ref or grounded coordinates".into(),
+                    ));
+                }
+            };
             if *autosubmit {
                 if locked {
-                    note = "delivered via AXSetValue (autosubmit key skipped while screen locked)"
-                        .to_string();
+                    note = format!("{note} (autosubmit key skipped while screen locked)");
                 } else {
                     input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
                 }
@@ -648,25 +685,36 @@ fn execute_sync(
         }
         ActionRequest::TypeText {
             target: TargetId::DesktopWindow { pid, window_id, .. },
+            locator,
             text,
             clear,
             submit,
-            ..
         } => {
             let secure_pid = if !locked {
                 non_loginwindow_secure_input_pid()
             } else {
                 None
             };
-            if let Some(path) = backend_key
-                && (*clear || locked || secure_pid.is_some())
-                && (text.is_ascii() || locked || secure_pid.is_some())
-                && ax::perform_ax_set_value_by_path(*pid, path, text).is_ok()
-            {
-                if *submit && !locked && secure_pid.is_none() {
-                    input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
+            let append = !*clear;
+            let prefer_ax = *clear || locked || secure_pid.is_some() || !text.is_ascii();
+            if prefer_ax {
+                let ax_note = if let Some(path) = backend_key.filter(|k| *k != "ocr")
+                    && ax::perform_ax_write_text_by_path(*pid, path, text, append).is_ok()
+                {
+                    Some("delivered via AXSetValue")
+                } else if let Some(pt) = resolve_locator_point(resolved_rect, locator.as_ref())
+                    && ax::perform_ax_hit_test_write_text(*pid, pt.x, pt.y, text, append).is_ok()
+                {
+                    Some("delivered via AX hit-test AXSetValue")
+                } else {
+                    None
+                };
+                if let Some(note) = ax_note {
+                    if *submit && !locked && secure_pid.is_none() {
+                        input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
+                    }
+                    return Ok((ChannelKind::Ax, Some(note.into())));
                 }
-                return Ok((ChannelKind::Ax, Some("delivered via AXSetValue".into())));
             }
             if locked {
                 return Err(PlatformError::ScreenLocked);

@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use anycu_browser::BrowserManager;
 use anycu_core::{
-    ActionErrorCode, ActionReceipt, ActionRequest, AppInfo, ChannelKind, DaemonRequest,
-    DaemonResponse, ObservationMode, PermissionKind, PermissionStatus, Rect,
-    SystemPermissionsReport, TargetId, TargetLocator, UiNode, UiTree, WindowInfo, WorkspaceAction,
+    ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AppInfo, ChannelKind,
+    DaemonRequest, DaemonResponse, GridSignature, ObservationMode, PermissionKind, PermissionStatus,
+    Rect, SystemPermissionsReport, TargetId, TargetLocator, UiNode, UiTree, WindowInfo,
+    WorkspaceAction,
 };
 use anycu_daemon::{
     AnyCuEngine, acquire_single_instance_lock_at, compute_highlight_norm, send_ipc_request,
@@ -104,6 +105,9 @@ impl IsolatedWorkspaceProvider for MockWorkspaceProvider {
             backend: "mock".into(),
             display: ":99".into(),
             pid: None,
+            isolated_display: false,
+            virtual_foreground: false,
+            note: None,
         })
     }
     async fn launch_in_workspace(&self, _: &str, _: &str, _: &[String]) -> Result<(), PlatformError> {
@@ -675,6 +679,9 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
             backend: "win32-desktop".into(),
             display: "anycu_ws-iso".into(),
             pid: Some(777),
+            isolated_display: true,
+            virtual_foreground: true,
+            note: None,
         }]
     }
     async fn create_workspace(&self, name: Option<&str>) -> Result<WorkspaceInfo, PlatformError> {
@@ -683,6 +690,9 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
             backend: "win32-desktop".into(),
             display: "anycu_ws-iso".into(),
             pid: Some(777),
+            isolated_display: true,
+            virtual_foreground: true,
+            note: None,
         })
     }
     async fn launch_in_workspace(&self, _: &str, _: &str, _: &[String]) -> Result<(), PlatformError> {
@@ -863,4 +873,182 @@ async fn workspace_window_observe_and_action_routes_end_to_end() {
     };
     assert!(r2.ok);
     assert_eq!(r2.delivery_note.as_deref(), Some("iso:r.0"));
+}
+
+#[tokio::test]
+async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SilentAxBackend {
+        calls: std::sync::Mutex<Vec<ActionChannelPreference>>,
+        sig_reads: AtomicUsize,
+        changed_after_bg: bool,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for SilentAxBackend {
+        async fn list_apps(&self, _: bool) -> Result<Vec<AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+        async fn launch_app_background(&self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        async fn observe_window(
+            &self,
+            _: u32,
+            _: u64,
+            _: ObservationMode,
+            _: Option<Rect>,
+            _: bool,
+        ) -> Result<DesktopObserveData, PlatformError> {
+            Ok(DesktopObserveData {
+                tree: Some(UiTree {
+                    title: "WPS".into(),
+                    url: None,
+                    roots: vec![UiNode {
+                        ref_id: "e1".into(),
+                        role: "AXButton".into(),
+                        name: Some("新建".into()),
+                        value: None,
+                        description: None,
+                        url: None,
+                        identifier: None,
+                        placeholder: None,
+                        bounds: Some(Rect {
+                            x: 10.0,
+                            y: 40.0,
+                            width: 80.0,
+                            height: 30.0,
+                        }),
+                        enabled: true,
+                        focused: false,
+                        checked: None,
+                        actions: vec!["AXPress".into()],
+                        children: vec![],
+                        backend_key: Some("w0.0".into()),
+                    }],
+                }),
+                png_bytes: None,
+                image_mime: None,
+                rgba_bytes: None,
+                width: 0,
+                height: 0,
+                screen_locked: false,
+                window_minimized: false,
+            })
+        }
+        async fn sample_window_luma_signature(&self, _: u64) -> Option<GridSignature> {
+            let n = self.sig_reads.fetch_add(1, Ordering::SeqCst);
+            let mut luma_16x16 = [100u8; 256];
+            if self.changed_after_bg && n >= 2 {
+                luma_16x16[10] = 240;
+            }
+            Some(GridSignature {
+                luma_16x16,
+                width: 800,
+                height: 600,
+            })
+        }
+        async fn execute_action(
+            &self,
+            req: &ActionRequest,
+            _: Option<&str>,
+            _: Option<Rect>,
+        ) -> ActionReceipt {
+            if let ActionRequest::Click { channel_pref, .. } = req {
+                self.calls.lock().unwrap().push(*channel_pref);
+                let ch = if *channel_pref == ActionChannelPreference::BgMsg {
+                    ChannelKind::BgMsg
+                } else {
+                    ChannelKind::Ax
+                };
+                return ActionReceipt::success(ch, 4, true);
+            }
+            ActionReceipt::success(ChannelKind::Ax, 4, true)
+        }
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport { items: vec![] }
+        }
+        fn open_permission_settings(&self, _: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn request_system_permission(&self, _: PermissionKind) -> bool {
+            true
+        }
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+    }
+
+    let backend = Arc::new(SilentAxBackend {
+        calls: std::sync::Mutex::new(Vec::new()),
+        sig_reads: AtomicUsize::new(0),
+        changed_after_bg: true,
+    });
+    let engine = AnyCuEngine::new(
+        backend.clone(),
+        Arc::new(BrowserManager::new()),
+        Arc::new(MockWorkspaceProvider),
+    );
+    let target = TargetId::DesktopWindow {
+        app_id: "com.kingsoft.wpsoffice.mac".into(),
+        pid: 30011,
+        window_id: 48881,
+    };
+
+    let DaemonResponse::Observed(obs) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Tree,
+            view: Default::default(),
+            filter: None,
+            rect: None,
+            disable_diff: false,
+            offset: 0,
+            limit: 120,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("expected Observed");
+    };
+
+    let DaemonResponse::Action(receipt) = engine
+        .dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Click {
+                target,
+                locator: TargetLocator::Ref {
+                    ref_id: "e1".into(),
+                    snapshot_id: obs.snapshot_id.unwrap(),
+                },
+                button: Default::default(),
+                count: 1,
+                hold_ms: 35,
+                channel_pref: ActionChannelPreference::Auto,
+            },
+        })
+        .await
+    else {
+        panic!("expected Action receipt");
+    };
+
+    assert!(receipt.ok);
+    assert!(receipt.verified);
+    assert_eq!(receipt.channel, ChannelKind::BgMsg);
+    assert!(
+        receipt
+            .delivery_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("CGEventPostToPid fallback")
+    );
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        vec![ActionChannelPreference::Auto, ActionChannelPreference::BgMsg]
+    );
 }

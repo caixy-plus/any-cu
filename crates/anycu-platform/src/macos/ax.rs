@@ -8,7 +8,7 @@ use accessibility_sys::{
     AXValueRef, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
 use anycu_core::{PermissionKind, Rect, UiNode, UiTree};
-use core_foundation::array::CFArray;
+use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
@@ -20,6 +20,12 @@ use crate::macos::permissions::has_accessibility_permission;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn _AXUIElementGetWindow(element: AXUIElementRef, out_wid: *mut u32) -> AXError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> AXError;
 }
 
 struct OwnedAxElement(AXUIElementRef);
@@ -136,7 +142,7 @@ pub fn extras_menu_bar_bounds(pid: u32) -> Option<Rect> {
         return None;
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }?;
-    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.08) };
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.03) };
     let extras = copy_single_element_attr(app.0, "AXExtrasMenuBar")?;
     let children = copy_children(extras.0);
     let first = children.first()?;
@@ -146,6 +152,28 @@ pub fn extras_menu_bar_bounds(pid: u32) -> Option<Rect> {
         width: 24.0,
         height: 24.0,
     }))
+}
+
+const AX_MAX_DEPTH: usize = 32;
+const AX_MAX_NODES: usize = 4000;
+const AX_TREE_DEADLINE: Duration = Duration::from_millis(1500);
+
+fn configure_ax_app(app: AXUIElementRef) {
+    // Bound individual AX IPC calls to avoid stalling on hung apps.
+    unsafe { AXUIElementSetMessagingTimeout(app, 0.35) };
+
+    // Best-effort opt-in for Qt / Electron apps to expose internal accessibility controls.
+    for attr_name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+        let attr = CFString::new(attr_name);
+        let val = CFBoolean::true_value();
+        unsafe {
+            let _ = AXUIElementSetAttributeValue(
+                app,
+                attr.as_concrete_TypeRef(),
+                val.as_CFTypeRef(),
+            );
+        }
+    }
 }
 
 pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError> {
@@ -158,21 +186,7 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX application pid {pid}")))?;
 
-    // Bound individual AX IPC calls to avoid stalling on hung apps.
-    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.35) };
-
-    // Best-effort opt-in for Qt / Electron apps to expose internal accessibility controls.
-    for attr_name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
-        let attr = CFString::new(attr_name);
-        let val = CFBoolean::true_value();
-        unsafe {
-            let _ = AXUIElementSetAttributeValue(
-                app.0,
-                attr.as_concrete_TypeRef(),
-                val.as_CFTypeRef(),
-            );
-        }
-    }
+    configure_ax_app(app.0);
 
     if window_id == 0 {
         let Some(extras) = copy_single_element_attr(app.0, "AXExtrasMenuBar") else {
@@ -185,7 +199,17 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
         let start = Instant::now();
         let deadline = Duration::from_millis(650);
         let mut counter = 1usize;
-        let root = build_ax_node(extras.0, "x0", 0, &mut counter, start, deadline);
+        let mut ancestors = vec![app.0];
+        let root = build_ax_node(
+            extras.0,
+            "x0",
+            0,
+            &mut counter,
+            AX_MAX_NODES,
+            start,
+            deadline,
+            &mut ancestors,
+        );
         return Ok(UiTree {
             title: "[MenuBar]".into(),
             url: None,
@@ -193,8 +217,22 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
         });
     }
 
-    let windows = copy_children_by_attr(app.0, "AXWindows");
-    if windows.is_empty() {
+    let raw_windows = copy_children_by_attr(app.0, "AXWindows");
+    let valid_windows: Vec<(usize, OwnedAxElement)> = raw_windows
+        .into_iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            let eq_app =
+                unsafe { core_foundation::base::CFEqual(w.0 as *const c_void, app.0 as *const c_void) != 0 };
+            if eq_app {
+                return false;
+            }
+            let role = copy_string_attr(w.0, "AXRole").unwrap_or_default();
+            role != "AXApplication"
+        })
+        .collect();
+
+    if valid_windows.is_empty() {
         return Ok(UiTree {
             title: String::new(),
             url: None,
@@ -202,16 +240,26 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
         });
     }
 
-    // Match window index via title/position if possible; default to primary window 0.
-    let chosen_idx = choose_window_index(&windows, window_id);
-    let win = &windows[chosen_idx];
+    // Match window index via CGWindowID if possible; default to first valid window.
+    let chosen_pos = choose_valid_window_pos(&valid_windows, window_id);
+    let (orig_idx, win) = &valid_windows[chosen_pos];
     let title = copy_string_attr(win.0, "AXTitle").unwrap_or_default();
 
     let start = Instant::now();
-    let deadline = Duration::from_millis(650);
+    let deadline = AX_TREE_DEADLINE;
     let mut counter = 1usize;
-    let root_path = format!("w{chosen_idx}");
-    let root = build_ax_node(win.0, &root_path, 0, &mut counter, start, deadline);
+    let mut ancestors = vec![app.0];
+    let root_path = format!("w{orig_idx}");
+    let root = build_ax_node(
+        win.0,
+        &root_path,
+        0,
+        &mut counter,
+        AX_MAX_NODES,
+        start,
+        deadline,
+        &mut ancestors,
+    );
 
     Ok(UiTree {
         title,
@@ -237,74 +285,247 @@ fn copy_children_by_attr(elem: AXUIElementRef, attr: &str) -> Vec<OwnedAxElement
     out
 }
 
-fn choose_window_index(windows: &[OwnedAxElement], window_id: u64) -> usize {
+fn choose_valid_window_pos(windows: &[(usize, OwnedAxElement)], window_id: u64) -> usize {
     if let Ok(target_wid) = u32::try_from(window_id) {
-        for (idx, w) in windows.iter().enumerate() {
+        for (pos, (_, w)) in windows.iter().enumerate() {
             let mut wid: u32 = 0;
             // SAFETY: `_AXUIElementGetWindow` is an ApplicationServices SPI taking a valid AXUIElementRef.
             let err = unsafe { _AXUIElementGetWindow(w.0, &mut wid) };
             if err == kAXErrorSuccess && wid == target_wid {
-                return idx;
+                return pos;
             }
         }
     }
     0
 }
 
+fn child_node_cap(
+    counter: usize,
+    node_cap: usize,
+    depth: usize,
+    idx: usize,
+    total_siblings: usize,
+) -> usize {
+    if depth > 15 || idx + 1 >= total_siblings {
+        return node_cap;
+    }
+    let remaining = node_cap.saturating_sub(counter);
+    let siblings_after = total_siblings - 1 - idx;
+    let reserve = (siblings_after * 120).min(remaining / 2);
+    counter + remaining.saturating_sub(reserve)
+}
+
+struct BatchedAxAttrs {
+    role: String,
+    name: Option<String>,
+    value: Option<String>,
+    description: Option<String>,
+    identifier: Option<String>,
+    placeholder: Option<String>,
+    enabled: bool,
+    focused: bool,
+    bounds: Option<Rect>,
+}
+
+fn cftype_as_string(item: &CFType) -> Option<String> {
+    item.downcast::<CFString>().map(|s| s.to_string())
+}
+
+fn cftype_as_bool(item: &CFType) -> Option<bool> {
+    item.downcast::<CFBoolean>().map(bool::from)
+}
+
+fn cftype_pair_as_rect(pos_raw: &CFType, size_raw: &CFType) -> Option<Rect> {
+    let mut pt = CGPoint::new(0.0, 0.0);
+    let mut sz = CGSize::new(0.0, 0.0);
+    // SAFETY: AXValueGetValue verifies runtime CFTypeID + AXValueType before writing into `pt` and `sz`.
+    let ok_pt = unsafe {
+        AXValueGetValue(
+            pos_raw.as_CFTypeRef() as AXValueRef,
+            kAXValueTypeCGPoint,
+            &mut pt as *mut _ as *mut c_void,
+        )
+    };
+    let ok_sz = unsafe {
+        AXValueGetValue(
+            size_raw.as_CFTypeRef() as AXValueRef,
+            kAXValueTypeCGSize,
+            &mut sz as *mut _ as *mut c_void,
+        )
+    };
+    if ok_pt && ok_sz {
+        Some(Rect {
+            x: pt.x,
+            y: pt.y,
+            width: sz.width,
+            height: sz.height,
+        })
+    } else {
+        None
+    }
+}
+
+fn copy_node_attrs_batched(elem: AXUIElementRef) -> BatchedAxAttrs {
+    let attr_names = CFArray::from_CFTypes(&[
+        CFString::new("AXRole"),
+        CFString::new("AXTitle"),
+        CFString::new("AXDescription"),
+        CFString::new("AXValue"),
+        CFString::new("AXHelp"),
+        CFString::new("AXIdentifier"),
+        CFString::new("AXPlaceholderValue"),
+        CFString::new("AXEnabled"),
+        CFString::new("AXFocused"),
+        CFString::new("AXPosition"),
+        CFString::new("AXSize"),
+    ]);
+
+    let mut out_ref: CFArrayRef = std::ptr::null();
+    // options = 0: do not abort batch if individual attributes return AXError sentinel values.
+    let err = unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            elem,
+            attr_names.as_concrete_TypeRef(),
+            0,
+            &mut out_ref,
+        )
+    };
+
+    if err == kAXErrorSuccess && !out_ref.is_null() {
+        let vals: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out_ref) };
+        if vals.len() >= 11 {
+            let role = vals
+                .get(0)
+                .and_then(|v| cftype_as_string(&v))
+                .unwrap_or_else(|| "AXUnknown".to_string());
+            let title = vals.get(1).and_then(|v| cftype_as_string(&v));
+            let ax_desc = vals.get(2).and_then(|v| cftype_as_string(&v));
+            let value = vals.get(3).and_then(|v| cftype_as_string(&v));
+            let description = vals.get(4).and_then(|v| cftype_as_string(&v));
+            let identifier = vals.get(5).and_then(|v| cftype_as_string(&v));
+            let placeholder = vals.get(6).and_then(|v| cftype_as_string(&v));
+            let enabled = vals.get(7).and_then(|v| cftype_as_bool(&v)).unwrap_or(true);
+            let focused = vals.get(8).and_then(|v| cftype_as_bool(&v)).unwrap_or(false);
+            let bounds = match (vals.get(9), vals.get(10)) {
+                (Some(pos), Some(sz)) => cftype_pair_as_rect(&pos, &sz),
+                _ => None,
+            };
+            let name = title.or(ax_desc).or_else(|| placeholder.clone());
+            return BatchedAxAttrs {
+                role,
+                name,
+                value,
+                description,
+                identifier,
+                placeholder,
+                enabled,
+                focused,
+                bounds,
+            };
+        }
+    }
+
+    // Fallback to individual attribute IPC calls if batching is unsupported for this element.
+    let role = copy_string_attr(elem, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    let placeholder = copy_string_attr(elem, "AXPlaceholderValue");
+    let name = copy_string_attr(elem, "AXTitle")
+        .or_else(|| copy_string_attr(elem, "AXDescription"))
+        .or_else(|| placeholder.clone());
+    BatchedAxAttrs {
+        role,
+        name,
+        value: copy_string_attr(elem, "AXValue"),
+        description: copy_string_attr(elem, "AXHelp"),
+        identifier: copy_string_attr(elem, "AXIdentifier"),
+        placeholder,
+        enabled: copy_bool_attr(elem, "AXEnabled").unwrap_or(true),
+        focused: copy_bool_attr(elem, "AXFocused").unwrap_or(false),
+        bounds: copy_rect_attr(elem),
+    }
+}
+
+fn copy_children_for_node(elem: AXUIElementRef, role: &str) -> (Vec<OwnedAxElement>, bool) {
+    if matches!(role, "AXOutline" | "AXTable" | "AXList" | "AXBrowser") {
+        let visible = copy_children_by_attr(elem, "AXVisibleChildren");
+        if !visible.is_empty() {
+            return (visible, true);
+        }
+    }
+    (copy_children(elem), false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_ax_node(
     elem: AXUIElementRef,
     path: &str,
     depth: usize,
     counter: &mut usize,
+    node_cap: usize,
     start: Instant,
     deadline: Duration,
+    ancestors: &mut Vec<AXUIElementRef>,
 ) -> UiNode {
-    let role = copy_string_attr(elem, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
-    let name = copy_string_attr(elem, "AXTitle")
-        .or_else(|| copy_string_attr(elem, "AXDescription"))
-        .or_else(|| copy_string_attr(elem, "AXPlaceholderValue"));
-    let value = copy_string_attr(elem, "AXValue");
-    let description = copy_string_attr(elem, "AXHelp");
-    let identifier = copy_string_attr(elem, "AXIdentifier");
-    let placeholder = copy_string_attr(elem, "AXPlaceholderValue");
-    let enabled = copy_bool_attr(elem, "AXEnabled").unwrap_or(true);
-    let focused = copy_bool_attr(elem, "AXFocused").unwrap_or(false);
-    let bounds = copy_rect_attr(elem);
-    let actions = copy_actions(elem);
+    let attrs = copy_node_attrs_batched(elem);
+    let actions = if matches!(attrs.role.as_str(), "AXStaticText" | "AXImage" | "AXUnknown") {
+        Vec::new()
+    } else {
+        copy_actions(elem)
+    };
 
     let ref_id = format!("e{}", *counter);
     *counter += 1;
 
     let mut children = Vec::new();
-    if depth < 14 && *counter < 1500 && start.elapsed() < deadline {
-        for (idx, child) in copy_children(elem).into_iter().enumerate() {
-            if *counter >= 1500 || start.elapsed() >= deadline {
+    let effective_cap = node_cap.min(AX_MAX_NODES);
+    if depth < AX_MAX_DEPTH && *counter < effective_cap && start.elapsed() < deadline {
+        ancestors.push(elem);
+        let (raw_children, used_visible) = copy_children_for_node(elem, &attrs.role);
+        let total_siblings = raw_children.len();
+        for (idx, child) in raw_children.into_iter().enumerate() {
+            if *counter >= effective_cap || start.elapsed() >= deadline {
                 break;
             }
-            let child_path = format!("{path}.{idx}");
+            let is_cycle = ancestors.iter().any(|&a| unsafe {
+                core_foundation::base::CFEqual(a as *const c_void, child.0 as *const c_void) != 0
+            });
+            if is_cycle {
+                continue;
+            }
+            let sub_cap = child_node_cap(*counter, effective_cap, depth, idx, total_siblings);
+            if *counter >= sub_cap {
+                continue;
+            }
+            let child_path = if used_visible {
+                format!("{path}.v{idx}")
+            } else {
+                format!("{path}.{idx}")
+            };
             children.push(build_ax_node(
                 child.0,
                 &child_path,
                 depth + 1,
                 counter,
+                sub_cap,
                 start,
                 deadline,
+                ancestors,
             ));
         }
+        ancestors.pop();
     }
 
     UiNode {
         ref_id,
-        role,
-        name,
-        value,
-        description,
+        role: attrs.role,
+        name: attrs.name,
+        value: attrs.value,
+        description: attrs.description,
         url: None,
-        identifier,
-        placeholder,
-        bounds,
-        enabled,
-        focused,
+        identifier: attrs.identifier,
+        placeholder: attrs.placeholder,
+        bounds: attrs.bounds,
+        enabled: attrs.enabled,
+        focused: attrs.focused,
         checked: None,
         actions,
         children,
@@ -338,10 +559,15 @@ fn resolve_element_by_path(pid: u32, path: &str) -> Result<OwnedAxElement, Platf
     };
 
     for idx_str in parts {
-        let idx = idx_str
+        let (attr, num_str) = if let Some(rest) = idx_str.strip_prefix('v') {
+            ("AXVisibleChildren", rest)
+        } else {
+            ("AXChildren", idx_str)
+        };
+        let idx = num_str
             .parse::<usize>()
             .map_err(|_| PlatformError::NotFound(format!("invalid AX path `{path}`")))?;
-        let children = copy_children(current.0);
+        let children = copy_children_by_attr(current.0, attr);
         current = children
             .into_iter()
             .nth(idx)
@@ -351,40 +577,128 @@ fn resolve_element_by_path(pid: u32, path: &str) -> Result<OwnedAxElement, Platf
     Ok(current)
 }
 
-pub fn perform_ax_press_by_path(pid: u32, path: &str) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
-        return Err(PlatformError::PermissionRequired(
-            PermissionKind::Accessibility,
-        ));
+fn is_actionable_press_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXMenuItem"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXMenuButton"
+            | "AXTab"
+            | "AXDisclosureTriangle"
+            | "AXComboBox"
+    )
+}
+
+fn is_non_actionable_layout_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup" | "AXWebArea" | "AXScrollArea" | "AXWindow" | "AXSplitGroup"
+    )
+}
+
+fn is_editable_ax_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+    )
+}
+
+fn is_editable_element(elem: AXUIElementRef) -> bool {
+    let role = copy_string_attr(elem, "AXRole").unwrap_or_default();
+    is_editable_ax_role(&role) || copy_bool_attr(elem, "AXEditable") == Some(true)
+}
+
+fn compose_ax_text(existing: Option<&str>, incoming: &str, append: bool) -> String {
+    if !append {
+        return incoming.to_string();
     }
-    let elem = resolve_element_by_path(pid, path)?;
-    let action = CFString::new("AXPress");
-    let err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
-    if err == kAXErrorSuccess {
-        Ok(())
-    } else {
-        Err(PlatformError::BackgroundDeliveryUnsupported(format!(
-            "AXPress returned AXError {err}"
-        )))
+    match existing {
+        Some(prev) if !prev.is_empty() => format!("{prev}{incoming}"),
+        _ => incoming.to_string(),
     }
 }
 
-pub fn perform_ax_set_value_by_path(
-    pid: u32,
-    path: &str,
-    value: &str,
-) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
-        return Err(PlatformError::PermissionRequired(
-            PermissionKind::Accessibility,
-        ));
+fn find_editable_descendant(
+    root: AXUIElementRef,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Option<OwnedAxElement> {
+    if depth >= max_depth || *budget == 0 {
+        return None;
     }
-    let elem = resolve_element_by_path(pid, path)?;
+    for child in copy_children(root) {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if is_editable_element(child.0) {
+            return Some(child);
+        }
+        if let Some(found) = find_editable_descendant(child.0, depth + 1, max_depth, budget) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_editable_target(anchor: AXUIElementRef) -> Option<OwnedAxElement> {
+    if is_editable_element(anchor) {
+        return unsafe { OwnedAxElement::from_borrowed(anchor) };
+    }
+    let mut desc_budget = 64usize;
+    if let Some(found) = find_editable_descendant(anchor, 0, 6, &mut desc_budget) {
+        return Some(found);
+    }
+
+    let mut cur = copy_single_element_attr(anchor, "AXParent");
+    for _ in 0..4 {
+        let Some(parent) = cur else {
+            break;
+        };
+        if is_editable_element(parent.0) {
+            return Some(parent);
+        }
+        let mut sibling_budget = 24usize;
+        if let Some(found) = find_editable_descendant(parent.0, 0, 3, &mut sibling_budget) {
+            return Some(found);
+        }
+        cur = copy_single_element_attr(parent.0, "AXParent");
+    }
+    None
+}
+
+fn write_ax_value_on_element(
+    elem: AXUIElementRef,
+    value: &str,
+    append: bool,
+) -> Result<(), PlatformError> {
+    let focus_attr = CFString::new("AXFocused");
+    let focus_val = CFBoolean::true_value();
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(
+            elem,
+            focus_attr.as_concrete_TypeRef(),
+            focus_val.as_CFTypeRef(),
+        );
+    }
+
+    let existing = if append {
+        copy_string_attr(elem, "AXValue")
+    } else {
+        None
+    };
+    let final_value = compose_ax_text(existing.as_deref(), value, append);
+
     let attr = CFString::new("AXValue");
-    let val = CFString::new(value);
+    let val = CFString::new(&final_value);
     let err = unsafe {
         AXUIElementSetAttributeValue(
-            elem.0,
+            elem,
             attr.as_concrete_TypeRef(),
             val.as_concrete_TypeRef() as *const c_void,
         )
@@ -398,6 +712,87 @@ pub fn perform_ax_set_value_by_path(
     }
 }
 
+pub fn perform_ax_press_by_path(pid: u32, path: &str) -> Result<(), PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    let elem = resolve_element_by_path(pid, path)?;
+    let role = copy_string_attr(elem.0, "AXRole").unwrap_or_default();
+    if is_non_actionable_layout_role(&role) {
+        let label = copy_string_attr(elem.0, "AXTitle")
+            .or_else(|| copy_string_attr(elem.0, "AXDescription"))
+            .unwrap_or_default();
+        if label.trim().is_empty() {
+            return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                "refusing no-op AXPress on unlabeled layout container `{role}`"
+            )));
+        }
+    }
+    let action = CFString::new("AXPress");
+    let err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
+    if err == kAXErrorSuccess {
+        Ok(())
+    } else {
+        Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+            "AXPress returned AXError {err}"
+        )))
+    }
+}
+
+pub fn perform_ax_write_text_by_path(
+    pid: u32,
+    path: &str,
+    value: &str,
+    append: bool,
+) -> Result<(), PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    let elem = resolve_element_by_path(pid, path)?;
+    let target = resolve_editable_target(elem.0).unwrap_or(elem);
+    write_ax_value_on_element(target.0, value, append)
+}
+
+pub fn perform_ax_set_value_by_path(
+    pid: u32,
+    path: &str,
+    value: &str,
+) -> Result<(), PlatformError> {
+    perform_ax_write_text_by_path(pid, path, value, false)
+}
+
+pub fn perform_ax_hit_test_write_text(
+    pid: u32,
+    x: f64,
+    y: f64,
+    value: &str,
+    append: bool,
+) -> Result<(), PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
+        .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
+    configure_ax_app(app.0);
+
+    let mut hit: AXUIElementRef = std::ptr::null_mut();
+    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };
+    if err != kAXErrorSuccess || hit.is_null() {
+        return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+            "AXCopyElementAtPosition returned AXError {err}"
+        )));
+    }
+    let hit_elem = unsafe { OwnedAxElement::from_create(hit) }.unwrap();
+    let target = resolve_editable_target(hit_elem.0).unwrap_or(hit_elem);
+    write_ax_value_on_element(target.0, value, append)
+}
+
 pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), PlatformError> {
     if !has_accessibility_permission() {
         return Err(PlatformError::PermissionRequired(
@@ -406,6 +801,8 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
+    configure_ax_app(app.0);
+
     let mut hit: AXUIElementRef = std::ptr::null_mut();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };
     if err != kAXErrorSuccess || hit.is_null() {
@@ -413,16 +810,39 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
             "AXCopyElementAtPosition returned AXError {err}"
         )));
     }
-    let elem = unsafe { OwnedAxElement::from_create(hit) }.unwrap();
+    let mut cur = unsafe { OwnedAxElement::from_create(hit) };
     let action = CFString::new("AXPress");
-    let press_err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
-    if press_err == kAXErrorSuccess {
-        Ok(())
-    } else {
-        Err(PlatformError::BackgroundDeliveryUnsupported(format!(
-            "AXPress at ({x},{y}) returned AXError {press_err}"
-        )))
+    for _ in 0..5 {
+        let Some(elem) = cur else {
+            break;
+        };
+        let role = copy_string_attr(elem.0, "AXRole").unwrap_or_default();
+        if is_actionable_press_role(&role) {
+            let press_err =
+                unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
+            if press_err == kAXErrorSuccess {
+                return Ok(());
+            }
+        } else if is_editable_ax_role(&role) {
+            let focus_attr = CFString::new("AXFocused");
+            let focus_val = CFBoolean::true_value();
+            let focus_err = unsafe {
+                AXUIElementSetAttributeValue(
+                    elem.0,
+                    focus_attr.as_concrete_TypeRef(),
+                    focus_val.as_CFTypeRef(),
+                )
+            };
+            let _ = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
+            if focus_err == kAXErrorSuccess {
+                return Ok(());
+            }
+        }
+        cur = copy_single_element_attr(elem.0, "AXParent");
     }
+    Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+        "no actionable AX element found at ({x},{y})"
+    )))
 }
 
 fn find_menu_item_matching(root: AXUIElementRef, target_lc: &str, depth: usize) -> Option<OwnedAxElement> {
@@ -504,4 +924,43 @@ pub fn probe_ax_live() -> Result<(String, usize), PlatformError> {
         .unwrap_or(0);
 
     Ok((target.name.clone(), win_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actionable_and_editable_roles_classified_accurately() {
+        assert!(is_actionable_press_role("AXButton"));
+        assert!(is_actionable_press_role("AXMenuItem"));
+        assert!(!is_actionable_press_role("AXGroup"));
+        assert!(!is_actionable_press_role("AXWebArea"));
+
+        assert!(is_non_actionable_layout_role("AXGroup"));
+        assert!(is_non_actionable_layout_role("AXWebArea"));
+        assert!(!is_non_actionable_layout_role("AXButton"));
+
+        assert!(is_editable_ax_role("AXTextArea"));
+        assert!(is_editable_ax_role("AXTextField"));
+        assert!(!is_editable_ax_role("AXStaticText"));
+    }
+
+    #[test]
+    fn compose_ax_text_handles_replace_and_append() {
+        assert_eq!(compose_ax_text(Some("hi"), "hello", false), "hello");
+        assert_eq!(compose_ax_text(Some("hi "), "world", true), "hi world");
+        assert_eq!(compose_ax_text(Some(""), "world", true), "world");
+        assert_eq!(compose_ax_text(None, "world", true), "world");
+    }
+
+    #[test]
+    fn sibling_budget_reserves_headroom_for_trailing_composer_and_modals() {
+        // Middle sibling (e.g. long chat list at idx=1 of 3) leaves budget reserved for idx=2 (composer).
+        let cap_for_chat = child_node_cap(100, 4000, 12, 1, 3);
+        assert!(cap_for_chat < 4000);
+        assert_eq!(4000 - cap_for_chat, 120);
+        // Trailing sibling gets full remaining budget.
+        assert_eq!(child_node_cap(3880, 4000, 12, 2, 3), 4000);
+    }
 }

@@ -83,6 +83,9 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     backend: "weston-headless".into(),
                     display: socket,
                     pid: Some(child.id()),
+                    isolated_display: true,
+                    virtual_foreground: true,
+                    note: None,
                 };
                 self.workspaces.lock().unwrap().insert(
                     id,
@@ -107,6 +110,9 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     backend: "xvfb".into(),
                     display: disp,
                     pid: Some(child.id()),
+                    isolated_display: true,
+                    virtual_foreground: true,
+                    note: None,
                 };
                 self.workspaces.lock().unwrap().insert(
                     id,
@@ -142,6 +148,9 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                         cap.ipc_endpoint
                     ),
                     pid: None,
+                    isolated_display: true,
+                    virtual_foreground: true,
+                    note: None,
                 };
                 self.workspaces.lock().unwrap().insert(
                     id,
@@ -166,6 +175,9 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                 backend: mode.backend_id().into(),
                 display: desk_name,
                 pid: None,
+                isolated_display: true,
+                virtual_foreground: true,
+                note: None,
             };
             self.workspaces.lock().unwrap().insert(
                 id,
@@ -189,6 +201,12 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                 backend: "macos-bg-session".into(),
                 display: id.clone(),
                 pid: None,
+                isolated_display: false,
+                virtual_foreground: false,
+                note: Some(
+                    "macOS workspace groups background PIDs without an isolated virtual display or independent foreground focus; prefer coordinate/bg_msg clicks or Stealth CDP for apps ignoring background input."
+                        .into(),
+                ),
             };
             self.workspaces.lock().unwrap().insert(
                 id,

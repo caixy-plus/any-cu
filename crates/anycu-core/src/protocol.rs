@@ -41,6 +41,7 @@ impl Default for PasteFormat {
 pub enum ActionChannelPreference {
     Auto,
     Public,
+    BgMsg,
     Skylight,
 }
 
@@ -181,6 +182,19 @@ pub enum BrowserTabAction {
         target: TargetId,
         locator: TargetLocator,
         files: Vec<String>,
+    },
+    SetDownloadBehavior {
+        target: TargetId,
+        /// One of "allow", "deny", or "default".
+        behavior: String,
+        download_path: Option<String>,
+    },
+    /// Executes an arbitrary CDP command guarded by the Stealth CDP policy (blocks Runtime.enable,
+    /// Console.enable, Page.bringToFront, Target.activateTarget).
+    Cdp {
+        target: TargetId,
+        method: String,
+        params: Option<serde_json::Value>,
     },
 }
 

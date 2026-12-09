@@ -171,27 +171,7 @@ fn convert_node(
     });
 }
 
-pub async fn get_dom_box_rect(
-    client: &CdpClient,
-    session_id: Option<&str>,
-    backend_node_id: i64,
-) -> Result<Rect, BrowserError> {
-    let _ = client
-        .send(
-            "DOM.scrollIntoViewIfNeeded",
-            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
-            session_id,
-        )
-        .await;
-
-    let res = client
-        .send(
-            "DOM.getBoxModel",
-            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
-            session_id,
-        )
-        .await?;
-
+fn parse_box_model_rect(res: &serde_json::Value) -> Result<Rect, BrowserError> {
     let content = res
         .pointer("/model/content")
         .and_then(|v| v.as_array())
@@ -221,4 +201,47 @@ pub async fn get_dom_box_rect(
         width: (max_x - min_x).max(1.0),
         height: (max_y - min_y).max(1.0),
     })
+}
+
+pub async fn get_dom_box_rect(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    backend_node_id: i64,
+) -> Result<Rect, BrowserError> {
+    let initial = client
+        .send(
+            "DOM.getBoxModel",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            session_id,
+        )
+        .await;
+    if let Ok(ref res) = initial
+        && let Ok(rect) = parse_box_model_rect(res)
+        && rect.x >= 0.0
+        && rect.y >= 0.0
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return Ok(rect);
+    }
+
+    // Bound scrollIntoViewIfNeeded so background/occluded tabs cannot stall for 5+ seconds.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(350),
+        client.send(
+            "DOM.scrollIntoViewIfNeeded",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            session_id,
+        ),
+    )
+    .await;
+
+    let res = client
+        .send(
+            "DOM.getBoxModel",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            session_id,
+        )
+        .await?;
+    parse_box_model_rect(&res)
 }

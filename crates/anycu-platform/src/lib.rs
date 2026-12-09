@@ -70,6 +70,10 @@ pub struct WorkspaceInfo {
     pub backend: String,
     pub display: String,
     pub pid: Option<u32>,
+    pub isolated_display: bool,
+    pub virtual_foreground: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[async_trait]

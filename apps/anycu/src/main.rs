@@ -4,8 +4,8 @@ use std::sync::Arc;
 use anycu_browser::BrowserDiscovery;
 use anycu_core::DaemonRequest;
 use anycu_daemon::{
-    AnyCuEngine, acquire_single_instance_lock, bind_ipc_listener, default_ipc_socket_path,
-    send_ipc_request, serve_ipc_listener,
+    AnyCuEngine, acquire_single_instance_lock, bind_ipc_listener, default_audit_log_path,
+    default_ipc_socket_path, read_recent_audit_entries, send_ipc_request, serve_ipc_listener,
 };
 use anycu_ui::{McpClientKind, render_mcp_config_json};
 use clap::{Parser, Subcommand};
@@ -252,6 +252,41 @@ fn run_doctor() {
                 .as_deref()
                 .unwrap_or("stealth --remote-debugging-pipe ready");
             println!("  - {} ({}) [{}]", b.name, b.executable.display(), ws);
+        }
+    }
+
+    let audit_path = default_audit_log_path();
+    let recent = read_recent_audit_entries(&audit_path, 200);
+    println!("\nRecent Daemon Audit ({}):", audit_path.display());
+    if recent.is_empty() {
+        println!("  (no audit entries recorded yet)");
+    } else {
+        let interesting: Vec<_> = recent
+            .iter()
+            .filter(|e| !e.ok || e.verified == Some(false) || e.elapsed_ms >= 500)
+            .collect();
+        let shown: Vec<_> = if interesting.is_empty() {
+            recent.iter().rev().take(5).collect()
+        } else {
+            interesting.into_iter().rev().take(10).collect()
+        };
+        println!(
+            "  loaded {} recent entries (showing {} slow>=500ms / failed / latest):",
+            recent.len(),
+            shown.len()
+        );
+        for e in shown.into_iter().rev() {
+            println!(
+                "  - op={} ok={} verified={:?} elapsed={}ms ch={} target={} err={} note={}",
+                e.op,
+                e.ok,
+                e.verified,
+                e.elapsed_ms,
+                e.channel.as_deref().unwrap_or("-"),
+                e.target.as_deref().unwrap_or("-"),
+                e.error_code.as_deref().unwrap_or("-"),
+                e.delivery_note.as_deref().unwrap_or("-"),
+            );
         }
     }
 }

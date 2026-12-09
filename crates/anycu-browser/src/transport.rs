@@ -30,6 +30,8 @@ pub enum BrowserError {
     Protocol { code: i64, message: String },
     #[error("no browser binary or native debug endpoint found: {0}")]
     NotFound(String),
+    #[error("Chrome remote debugging approval dialog is waiting for user confirmation: {0}")]
+    AwaitingUserApproval(String),
     #[error("invalid response or missing field: {0}")]
     InvalidResponse(String),
     #[error("timeout waiting for browser condition")]

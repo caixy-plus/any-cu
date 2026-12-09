@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anycu_core::{AppInfo, Rect, TargetId, WindowInfo};
 use core_foundation::base::{CFType, TCFType};
@@ -9,7 +12,6 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::window::{copy_window_info, kCGNullWindowID, kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
-use screencapturekit::shareable_content::ContentSnapshot;
 
 use crate::PlatformError;
 
@@ -178,14 +180,6 @@ fn is_supported_window_layer(layer: i32, width: f64, height: f64) -> bool {
 }
 
 pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
-    let _ = core_graphics::display::CGDisplay::main();
-    let ContentSnapshot {
-        applications: app_snaps,
-        windows: window_snaps,
-        ..
-    } = crate::macos::capture::with_shareable_content(true, |content| content.snapshot())?
-        .ok_or_else(|| PlatformError::Internal("failed to snapshot shareable content".into()))?;
-
     let own_pid = std::process::id() as i32;
     let ws = NSWorkspace::sharedWorkspace();
     let front_pid = ws
@@ -209,12 +203,6 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
             .unwrap_or_else(|| bundle_id.clone());
         pid_to_bundle.insert(pid, (bundle_id, name));
     }
-    for app in &app_snaps {
-        pid_to_bundle.insert(
-            app.process_id,
-            (app.bundle_identifier.clone(), app.application_name.clone()),
-        );
-    }
 
     let filter_lc = app_filter.map(|f| f.to_ascii_lowercase());
     let matches_filter = |bundle_id: &str, app_name: &str| -> bool {
@@ -227,52 +215,6 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
 
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
-    for w in &window_snaps {
-        let Some(app_idx) = w.owning_app_index else {
-            continue;
-        };
-        let Some(owner) = app_snaps.get(app_idx) else {
-            continue;
-        };
-        if owner.process_id == own_pid || owner.process_id <= 0 {
-            continue;
-        }
-        if !is_supported_window_layer(w.window_layer, w.frame.size.width, w.frame.size.height) {
-            continue;
-        }
-        if !matches_filter(&owner.bundle_identifier, &owner.application_name) {
-            continue;
-        }
-
-        let wid = u64::from(w.window_id);
-        seen_ids.insert(wid);
-        let app_id = if owner.bundle_identifier.is_empty() {
-            owner.application_name.clone()
-        } else {
-            owner.bundle_identifier.clone()
-        };
-
-        out.push(WindowInfo {
-            target: TargetId::DesktopWindow {
-                app_id,
-                pid: owner.process_id as u32,
-                window_id: wid,
-            },
-            app_name: owner.application_name.clone(),
-            title: w.title.clone().unwrap_or_default(),
-            bounds: Rect {
-                x: w.frame.origin.x,
-                y: w.frame.origin.y,
-                width: w.frame.size.width,
-                height: w.frame.size.height,
-            },
-            is_minimized: !w.is_on_screen,
-            is_focused: owner.process_id == front_pid,
-        });
-    }
-
-    // Fallback merge from CGWindowListCopyWindowInfo for Qt/off-space/multi-space windows
-    // that SCContentSnapshot occasionally omits when `owning_app_index` is missing.
     for rec in cg_windows_all() {
         if rec.owner_pid <= 0
             || rec.owner_pid == own_pid
@@ -318,6 +260,7 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
     // Expose `AXExtrasMenuBar` (`window_id: 0`, title `"[MenuBar]"`) for running menu-bar apps
     // (e.g. `LSUIElement` / status-item utilities like Klip) so they can be controlled via `anyCu`.
     if crate::macos::permissions::has_accessibility_permission() {
+        let mut candidates: Vec<(u32, String, String)> = Vec::new();
         for app in ws.runningApplications().iter() {
             let pid = app.processIdentifier();
             if pid <= 0 || pid == own_pid {
@@ -342,21 +285,9 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
             } else {
                 bundle_id
             };
-            if let Some(bounds) = crate::macos::ax::extras_menu_bar_bounds(pid as u32) {
-                out.push(WindowInfo {
-                    target: TargetId::DesktopWindow {
-                        app_id,
-                        pid: pid as u32,
-                        window_id: 0,
-                    },
-                    app_name,
-                    title: "[MenuBar]".into(),
-                    bounds,
-                    is_minimized: false,
-                    is_focused: false,
-                });
-            }
+            candidates.push((pid as u32, app_id, app_name));
         }
+        out.extend(probe_menu_bar_windows_cached(&candidates));
     }
 
     // Prioritize focused / on-screen / normal-sized windows above tiny helper strips.
@@ -372,6 +303,84 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
     });
 
     Ok(out)
+}
+
+struct MenuBarCache {
+    pids_hash: u64,
+    captured_at: Instant,
+    windows: Vec<WindowInfo>,
+}
+
+const MENU_BAR_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn hash_menu_bar_candidates(candidates: &[(u32, String, String)]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (pid, app_id, _) in candidates {
+        pid.hash(&mut hasher);
+        app_id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn probe_menu_bar_windows_cached(candidates: &[(u32, String, String)]) -> Vec<WindowInfo> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    static CACHE: OnceLock<Mutex<Option<MenuBarCache>>> = OnceLock::new();
+    let cache_lock = CACHE.get_or_init(|| Mutex::new(None));
+    let pids_hash = hash_menu_bar_candidates(candidates);
+
+    {
+        let guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref entry) = *guard
+            && entry.pids_hash == pids_hash
+            && entry.captured_at.elapsed() < MENU_BAR_CACHE_TTL
+        {
+            return entry.windows.clone();
+        }
+    }
+
+    let worker_count = candidates.len().min(8);
+    let chunk_size = candidates.len().div_ceil(worker_count);
+    let mut probed = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in candidates.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                for (pid, app_id, app_name) in chunk {
+                    if let Some(bounds) = crate::macos::ax::extras_menu_bar_bounds(*pid) {
+                        local.push(WindowInfo {
+                            target: TargetId::DesktopWindow {
+                                app_id: app_id.clone(),
+                                pid: *pid,
+                                window_id: 0,
+                            },
+                            app_name: app_name.clone(),
+                            title: "[MenuBar]".into(),
+                            bounds,
+                            is_minimized: false,
+                            is_focused: false,
+                        });
+                    }
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                probed.extend(part);
+            }
+        }
+    });
+
+    let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(MenuBarCache {
+        pids_hash,
+        captured_at: Instant::now(),
+        windows: probed.clone(),
+    });
+    probed
 }
 
 /// Launches an application completely in the background (`open -g -j` does not activate or steal focus).

@@ -156,8 +156,19 @@ if (!globalThis.__anycu_sdk_installed) {
   };
   globalThis.anycu = {
     listTargets: (opts) => invoke("list_targets", opts ?? {}),
-    launchApp: (app_id, opts) => invoke("launch_app", { app_id, ...(opts ?? {}) }),
-    observe: (target, opts) => invoke("observe", { target, ...(opts ?? {}) }),
+    launchApp: (app_id, opts) => {
+      if (app_id && typeof app_id === "object" && !Array.isArray(app_id)) {
+        const resolvedId = app_id.app_id ?? app_id.appId ?? app_id.app;
+        return invoke("launch_app", { ...app_id, ...(resolvedId ? { app_id: resolvedId } : {}) });
+      }
+      return invoke("launch_app", { app_id, ...(opts ?? {}) });
+    },
+    observe: (target, opts) => {
+      if (target && typeof target === "object" && "target" in target && opts === undefined) {
+        return invoke("observe", target);
+      }
+      return invoke("observe", { target, ...(opts ?? {}) });
+    },
     click: (args) => invoke("click", args),
     typeText: (args) => invoke("type_text", args),
     setValue: (args) => invoke("set_value", args),
@@ -335,17 +346,19 @@ if (!globalThis.__anycu_sdk_installed) {
     },
     help: () => [
       "anycu QuickJS SDK:",
-      "- await anycu.listTargets({ running_only?: true })",
-      "- await anycu.observe(target, { mode?: 'tree'|'image'|'full', view?: 'compact'|'interactive', filter?, rect?, disable_diff?, fast_jpeg?, include_ocr?, som? })",
-      "- await anycu.click({ target, ref, snapshot_id } | { target, x, y, screenshot_id } | { target, selector | role | name })",
-      "- await anycu.typeText({ target, text, ref?, snapshot_id?, clear?, submit? })",
-      "- await anycu.setValue({ target, ref, snapshot_id, value, autosubmit? })",
+      "- await anycu.listTargets({ running_only?: true }) // returns { apps, targets }",
+      "- await anycu.launchApp(app_id, { isolated? }) | await anycu.launchApp({ app_id, isolated? })",
+      "- await anycu.workspace({ sub_action: 'list'|'create'|'launch'|'stop', ... })",
+      "- await anycu.observe(target, { mode?: 'tree'|'image'|'full', view?: 'compact'|'interactive', filter?, rect?, disable_diff?, fast_jpeg?, include_ocr?, som? }) | await anycu.observe({ target, ... })",
+      "- await anycu.click({ target, ref_id|ref, snapshot_id } | { target, x, y, screenshot_id, channel_pref? } | { target, selector | role | name })",
+      "- await anycu.typeText({ target, text, ref_id?, snapshot_id?, clear?, submit? })",
+      "- await anycu.setValue({ target, ref_id, snapshot_id, value, autosubmit? })",
       "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files' })",
       "- await anycu.pressKey({ target, keys })",
-      "- await anycu.scroll({ target, page?, dx?, dy?, ref?, snapshot_id? })",
-      "- await anycu.select({ target, ref, snapshot_id, value })",
+      "- await anycu.scroll({ target, page?, dx?, dy?, ref_id?, snapshot_id? })",
+      "- await anycu.select({ target, ref_id, snapshot_id, value })",
       "- await anycu.drag({ target, from, to, screenshot_id, steps? })",
-      "- await anycu.browserTab({ sub_action: 'open'|'goto'|'wait_for'|'close'|..., ... })",
+      "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... })",
       "- await anycu.browserEval({ target, code })",
       "- await anycu.waitSettled(target, { min_quiet_ms?: 28, timeout_ms?: 450 })",
       "- await anycu.batch(target, steps, { settle?: true })",
@@ -359,6 +372,189 @@ if (!globalThis.__anycu_sdk_installed) {
   };
 }
 "#;
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Rewrites top-level statement `const`/`let` declarations into `var` for `ScriptScope::Persistent`
+/// so multi-turn REPL calls can safely re-assign top-level scratch variables without `redeclaration`
+/// errors, while preserving block-scoped `{ const ... }` and loop headers `for (const ...)`.
+fn rewrite_top_level_lexical_to_var(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut stmt_start = true;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < len {
+        let ch = bytes[i];
+        if in_line_comment {
+            if ch == b'\n' {
+                in_line_comment = false;
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    stmt_start = true;
+                }
+            }
+            let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&code[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        if in_block_comment {
+            if ch == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                out.push_str("*/");
+                i += 2;
+            } else {
+                let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&code[i..i + ch_len]);
+                i += ch_len;
+            }
+            continue;
+        }
+        if in_single || in_double || in_backtick {
+            if ch == b'\\' && i + 1 < len {
+                let next_len = code[i + 1..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&code[i..i + 1 + next_len]);
+                i += 1 + next_len;
+                continue;
+            }
+            if (in_single && ch == b'\'')
+                || (in_double && ch == b'"')
+                || (in_backtick && ch == b'`')
+            {
+                in_single = false;
+                in_double = false;
+                in_backtick = false;
+            }
+            let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&code[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            out.push_str("//");
+            i += 2;
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if ch == b'\'' {
+            in_single = true;
+            stmt_start = false;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_double = true;
+            stmt_start = false;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if ch == b'`' {
+            in_backtick = true;
+            stmt_start = false;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+
+        if ch.is_ascii_whitespace() {
+            if ch == b'\n' && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                stmt_start = true;
+            }
+            out.push(ch as char);
+            i += 1;
+            continue;
+        }
+
+        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && stmt_start {
+            let matched_kw = if code[i..].starts_with("const")
+                && (i + 5 >= len || !is_ident_continue(bytes[i + 5]))
+            {
+                Some(5usize)
+            } else if code[i..].starts_with("let")
+                && (i + 3 >= len || !is_ident_continue(bytes[i + 3]))
+            {
+                Some(3usize)
+            } else {
+                None
+            };
+            if let Some(kw_len) = matched_kw {
+                let mut lookahead = i + kw_len;
+                while lookahead < len && bytes[lookahead].is_ascii_whitespace() {
+                    lookahead += 1;
+                }
+                if lookahead < len
+                    && (is_ident_continue(bytes[lookahead])
+                        || bytes[lookahead] == b'{'
+                        || bytes[lookahead] == b'[')
+                {
+                    out.push_str("var");
+                    i += kw_len;
+                    stmt_start = false;
+                    continue;
+                }
+            }
+        }
+
+        match ch {
+            b'{' => {
+                brace_depth += 1;
+                stmt_start = false;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                stmt_start = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+            }
+            b'(' => {
+                paren_depth += 1;
+                stmt_start = false;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                stmt_start = false;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                stmt_start = false;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                stmt_start = false;
+            }
+            b';' => {
+                stmt_start = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+            }
+            _ => {
+                stmt_start = false;
+            }
+        }
+
+        let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&code[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    out
+}
 
 enum KernelCommand {
     Run {
@@ -663,7 +859,7 @@ impl InnerKernel {
 
         let wrapped = match scope {
             ScriptScope::Cell => format!("(async () => {{\n{code}\n}})()"),
-            ScriptScope::Persistent => code.to_string(),
+            ScriptScope::Persistent => rewrite_top_level_lexical_to_var(code),
         };
 
         let eval_fut = self.ctx.async_with(async |ctx| {
@@ -1075,5 +1271,78 @@ mod tests {
             !calls.iter().any(|(m, a)| m == "click" && a["name"] == "ShouldNeverRun"),
             "circuit breaker must stop after failed step 1"
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_scope_rewrites_top_level_const_let_and_launch_app_accepts_object() {
+        struct CaptureHost {
+            calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        }
+        #[async_trait]
+        impl ScriptHost for CaptureHost {
+            async fn call(
+                &self,
+                method: &str,
+                args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), args.clone()));
+                Ok(json!({ "ok": true, "method": method, "args": args }))
+            }
+        }
+
+        let host = Arc::new(CaptureHost {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut kernel = ScriptKernel::new(host.clone()).await.unwrap();
+
+        // Two consecutive persistent cells declaring `const x` and `let y` must not collide.
+        let r1 = kernel
+            .run(
+                r#"
+                const x = 1;
+                let y = "hello";
+                for (const k of [1, 2]) { const inner = k; }
+                { const inner = 99; }
+                const l1 = await anycu.launchApp({ app_id: "/Applications/wpsoffice.app", isolated: false });
+                const l2 = await anycu.launchApp("com.example.App");
+                const o1 = await anycu.observe({ target: { kind: "desktop_window", app_id: "x", pid: 1, window_id: 2 }, mode: "tree" });
+                ({ x, y, l1_id: l1.args.app_id, l2_id: l2.args.app_id, o1_mode: o1.args.mode, help: anycu.help() });
+                "#,
+                ScriptScope::Persistent,
+                None,
+            )
+            .await;
+        assert!(r1.ok, "err: {:?}", r1.error);
+        assert_eq!(r1.value["l1_id"], json!("/Applications/wpsoffice.app"));
+        assert_eq!(r1.value["l2_id"], json!("com.example.App"));
+        assert_eq!(r1.value["o1_mode"], json!("tree"));
+        let help = r1.value["help"].as_str().unwrap_or("");
+        assert!(help.contains("launchApp"));
+        assert!(help.contains("workspace"));
+        assert!(help.contains("{ apps, targets }"));
+
+        let r2 = kernel
+            .run(
+                r#"
+                const x = 2;
+                let y = "world";
+                ({ x, y });
+                "#,
+                ScriptScope::Persistent,
+                None,
+            )
+            .await;
+        assert!(r2.ok, "redeclaration should not occur: {:?}", r2.error);
+        assert_eq!(r2.value, json!({ "x": 2, "y": "world" }));
+
+        let rewritten = rewrite_top_level_lexical_to_var(
+            "const msg = 'const x = 1;';\nfunction f() { const z = 3; return z; }\nlet arr = [1];",
+        );
+        assert!(rewritten.starts_with("var msg = 'const x = 1;';"));
+        assert!(rewritten.contains("const z = 3;"));
+        assert!(rewritten.contains("var arr = [1];"));
     }
 }

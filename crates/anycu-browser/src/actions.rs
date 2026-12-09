@@ -216,13 +216,15 @@ pub async fn handle_js_dialog(
     Ok(())
 }
 
-/// Evaluates JavaScript inside a freshly created isolated world (`Page.createIsolatedWorld`),
-/// avoiding `Runtime.enable` and main-world debugger detection side effects.
-pub async fn eval_in_isolated_world(
+const ANYCU_ISOLATED_WORLD_NAME: &str = "anycu_isolated";
+
+/// Creates a named isolated world (`Page.createIsolatedWorld`) on the main frame without calling
+/// `Runtime.enable`, returning its `executionContextId`.
+pub async fn create_named_isolated_world(
     client: &CdpClient,
     session_id: Option<&str>,
-    expression: &str,
-) -> Result<Value, BrowserError> {
+    world_name: &str,
+) -> Result<i64, BrowserError> {
     let frame_tree = client.send("Page.getFrameTree", None, session_id).await?;
     let frame_id = frame_tree
         .pointer("/frameTree/frame/id")
@@ -234,17 +236,25 @@ pub async fn eval_in_isolated_world(
             "Page.createIsolatedWorld",
             Some(json!({
                 "frameId": frame_id,
-                "worldName": "",
+                "worldName": world_name,
                 "grantUniveralAccess": true,
             })),
             session_id,
         )
         .await?;
-    let context_id = world
+    world
         .get("executionContextId")
         .and_then(|v| v.as_i64())
-        .ok_or_else(|| BrowserError::InvalidResponse("missing executionContextId".into()))?;
+        .ok_or_else(|| BrowserError::InvalidResponse("missing executionContextId".into()))
+}
 
+/// Evaluates JavaScript inside an existing isolated `executionContextId`.
+pub async fn eval_in_existing_context(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    context_id: i64,
+    expression: &str,
+) -> Result<Value, BrowserError> {
     let res = client
         .send(
             "Runtime.evaluate",
@@ -268,6 +278,18 @@ pub async fn eval_in_isolated_world(
         .pointer("/result/value")
         .cloned()
         .unwrap_or(Value::Null))
+}
+
+/// Evaluates JavaScript inside a freshly created isolated world (`Page.createIsolatedWorld`),
+/// avoiding `Runtime.enable` and main-world debugger detection side effects.
+pub async fn eval_in_isolated_world(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    expression: &str,
+) -> Result<Value, BrowserError> {
+    let context_id =
+        create_named_isolated_world(client, session_id, ANYCU_ISOLATED_WORLD_NAME).await?;
+    eval_in_existing_context(client, session_id, context_id, expression).await
 }
 
 fn normalize_cdp_key(raw: &str) -> &str {

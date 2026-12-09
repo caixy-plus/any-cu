@@ -51,12 +51,22 @@ impl UiNode {
                 | "axcombobox"
                 | "menuitem"
                 | "axmenuitem"
+                | "axmenubutton"
                 | "tab"
+                | "axtab"
+                | "axtabgroup"
                 | "slider"
                 | "axslider"
                 | "switch"
                 | "option"
                 | "listbox"
+                | "axrow"
+                | "axcell"
+                | "axdisclosuretriangle"
+                | "axsegmentedcontrol"
+                | "axincrementor"
+                | "axoutline"
+                | "axtoolbar"
         )
     }
 
@@ -162,6 +172,18 @@ pub fn format_node_line(node: &UiNode, depth: usize) -> String {
     }
 
     let mut meta = vec![format!("ref={}", node.ref_id)];
+    if let Some(b) = node.bounds
+        && b.width > 0.0
+        && b.height > 0.0
+    {
+        meta.push(format!(
+            "@({},{},{}x{})",
+            b.x.round() as i64,
+            b.y.round() as i64,
+            b.width.round() as i64,
+            b.height.round() as i64
+        ));
+    }
     if !node.enabled {
         meta.push("disabled".to_string());
     }
@@ -505,5 +527,35 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].ref_id, "e3");
         assert!(tree.find_by_ref("@e2").is_some());
+        assert!(matches[0].line.contains("@(10,60,100x32)"));
+    }
+
+    #[test]
+    fn native_macos_roles_are_interactive_and_include_bounds() {
+        let row = UiNode {
+            ref_id: "e9".into(),
+            role: "AXRow".into(),
+            name: Some("Documents".into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect {
+                x: 24.4,
+                y: 118.6,
+                width: 210.0,
+                height: 24.0,
+            }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec![],
+            children: vec![],
+            backend_key: Some("w0.v0".into()),
+        };
+        assert!(row.is_interactive());
+        let line = format_node_line(&row, 1);
+        assert!(line.contains("[ref=e9, @(24,119,210x24)]"));
     }
 }

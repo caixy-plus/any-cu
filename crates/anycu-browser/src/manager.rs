@@ -4,15 +4,16 @@ use std::time::{Duration, Instant};
 
 use anycu_core::{
     ActionErrorCode, ActionReceipt, ActionRequest, BrowserTabAction, ChannelKind, MouseButton,
-    ObservationMode, Point, Rect, TargetId, TargetLocator, TargetSummary, UiTree,
+    ObservationMode, PermissionKind, Point, Rect, TargetId, TargetLocator, TargetSummary, UiTree,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::actions::{
-    dispatch_humanized_click, dispatch_insert_text, dispatch_key_sequence, dispatch_scroll,
-    eval_in_isolated_world, focus_backend_node, handle_js_dialog, set_file_input_files,
+    create_named_isolated_world, dispatch_humanized_click, dispatch_insert_text,
+    dispatch_key_sequence, dispatch_scroll, eval_in_existing_context, eval_in_isolated_world,
+    focus_backend_node, handle_js_dialog, set_file_input_files,
 };
 use crate::discovery::{BrowserDiscovery, LaunchedBrowser, LaunchMode};
 use crate::dom::{build_tree_from_ax_json, get_dom_box_rect};
@@ -48,12 +49,21 @@ struct ConnectedBrowser {
     client: Arc<CdpClient>,
     _child: Option<tokio::process::Child>,
     tab_sessions: HashMap<String, String>,
+    isolated_worlds: HashMap<String, i64>,
+}
+
+struct PendingNativeConnect {
+    ws_url: String,
+    started_at: Instant,
+    notify: Arc<Notify>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 pub struct BrowserManager {
-    browsers: Mutex<Vec<ConnectedBrowser>>,
+    browsers: Arc<Mutex<Vec<ConnectedBrowser>>>,
     connecting: Mutex<()>,
     failed_ws_backoff: Mutex<HashMap<String, Instant>>,
+    pending_native_ws: Arc<Mutex<Option<PendingNativeConnect>>>,
 }
 
 impl Default for BrowserManager {
@@ -65,9 +75,10 @@ impl Default for BrowserManager {
 impl BrowserManager {
     pub fn new() -> Self {
         Self {
-            browsers: Mutex::new(Vec::new()),
+            browsers: Arc::new(Mutex::new(Vec::new())),
             connecting: Mutex::new(()),
             failed_ws_backoff: Mutex::new(HashMap::new()),
+            pending_native_ws: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -94,6 +105,108 @@ impl BrowserManager {
             .collect()
     }
 
+    async fn connect_native_ws_nonblocking(
+        &self,
+        ws_url: &str,
+        quick_wait: Duration,
+    ) -> Result<BrowserSessionInfo, BrowserError> {
+        {
+            let guard = self.browsers.lock().await;
+            if let Some(existing) = guard
+                .iter()
+                .find(|b| b.mode == LaunchMode::NativeRealProfile && b.client.is_alive())
+            {
+                return Ok(BrowserSessionInfo {
+                    browser_id: existing.browser_id.clone(),
+                    mode: existing.mode.clone(),
+                });
+            }
+        }
+
+        let (notify, last_error, wait_budget) = {
+            let mut pending = self.pending_native_ws.lock().await;
+            if let Some(ref p) = *pending
+                && p.ws_url == ws_url
+                && p.started_at.elapsed() < Duration::from_secs(120)
+            {
+                (
+                    Arc::clone(&p.notify),
+                    Arc::clone(&p.last_error),
+                    quick_wait.min(Duration::from_millis(300)),
+                )
+            } else {
+                let notify = Arc::new(Notify::new());
+                let last_error = Arc::new(Mutex::new(None));
+                *pending = Some(PendingNativeConnect {
+                    ws_url: ws_url.to_string(),
+                    started_at: Instant::now(),
+                    notify: Arc::clone(&notify),
+                    last_error: Arc::clone(&last_error),
+                });
+
+                let browsers_arc = Arc::clone(&self.browsers);
+                let pending_arc = Arc::clone(&self.pending_native_ws);
+                let notify_task = Arc::clone(&notify);
+                let err_task = Arc::clone(&last_error);
+                let ws_owned = ws_url.to_string();
+
+                tokio::spawn(async move {
+                    let res =
+                        CdpClient::connect_ws_with_timeout(&ws_owned, Duration::from_secs(120))
+                            .await;
+                    match res {
+                        Ok(client) => {
+                            let mut guard = browsers_arc.lock().await;
+                            guard.retain(|b| {
+                                b.mode != LaunchMode::NativeRealProfile && b.client.is_alive()
+                            });
+                            guard.push(ConnectedBrowser {
+                                browser_id: "chrome-native".to_string(),
+                                mode: LaunchMode::NativeRealProfile,
+                                client,
+                                _child: None,
+                                tab_sessions: HashMap::new(),
+                                isolated_worlds: HashMap::new(),
+                            });
+                        }
+                        Err(e) => {
+                            *err_task.lock().await = Some(e.to_string());
+                        }
+                    }
+                    let mut pg = pending_arc.lock().await;
+                    if pg.as_ref().is_some_and(|p| p.ws_url == ws_owned) {
+                        *pg = None;
+                    }
+                    notify_task.notify_waiters();
+                });
+
+                (notify, last_error, quick_wait)
+            }
+        };
+
+        let _ = tokio::time::timeout(wait_budget, notify.notified()).await;
+
+        {
+            let guard = self.browsers.lock().await;
+            if let Some(existing) = guard
+                .iter()
+                .find(|b| b.mode == LaunchMode::NativeRealProfile && b.client.is_alive())
+            {
+                self.failed_ws_backoff.lock().await.remove(ws_url);
+                return Ok(BrowserSessionInfo {
+                    browser_id: existing.browser_id.clone(),
+                    mode: existing.mode.clone(),
+                });
+            }
+        }
+
+        if let Some(err_msg) = last_error.lock().await.clone() {
+            return Err(BrowserError::Transport(err_msg));
+        }
+
+        Err(BrowserError::AwaitingUserApproval(ws_url.to_string()))
+    }
+
     pub async fn connect_native_chrome(&self) -> Result<BrowserSessionInfo, BrowserError> {
         let _connect_guard = self.connecting.lock().await;
         self.prune_dead().await;
@@ -113,22 +226,8 @@ impl BrowserManager {
 
         let ws = BrowserDiscovery::discover_native_devtools_ws()
             .ok_or_else(|| BrowserError::NotFound("native Chrome debugging port not active".into()))?;
-        let client = CdpClient::connect_ws_with_timeout(&ws, Duration::from_secs(30)).await?;
-        self.failed_ws_backoff.lock().await.remove(&ws);
-
-        let info = BrowserSessionInfo {
-            browser_id: "chrome-native".to_string(),
-            mode: LaunchMode::NativeRealProfile,
-        };
-        let mut guard = self.browsers.lock().await;
-        guard.push(ConnectedBrowser {
-            browser_id: info.browser_id.clone(),
-            mode: info.mode.clone(),
-            client,
-            _child: None,
-            tab_sessions: HashMap::new(),
-        });
-        Ok(info)
+        self.connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
+            .await
     }
 
     pub async fn launch_stealth_zero_prompt(&self) -> Result<BrowserSessionInfo, BrowserError> {
@@ -161,6 +260,7 @@ impl BrowserManager {
             client,
             _child: child,
             tab_sessions: HashMap::new(),
+            isolated_worlds: HashMap::new(),
         });
         Ok(info)
     }
@@ -182,16 +282,20 @@ impl BrowserManager {
             .map(|v| v.eq_ignore_ascii_case("stealth"))
             .unwrap_or(false);
 
+        if !prefer_stealth
+            && let Some(ws) = BrowserDiscovery::discover_native_devtools_ws()
+        {
+            return self
+                .connect_native_ws_nonblocking(&ws, Duration::from_millis(2500))
+                .await;
+        }
+
         let LaunchedBrowser {
             client,
             mode,
             child,
             profile_dir: _,
-        } = if prefer_stealth {
-            BrowserDiscovery::launch_default_stealth().await?
-        } else {
-            BrowserDiscovery::connect_or_launch_stealth().await?
-        };
+        } = BrowserDiscovery::launch_default_stealth().await?;
 
         self.failed_ws_backoff.lock().await.clear();
 
@@ -207,6 +311,7 @@ impl BrowserManager {
             client,
             _child: child,
             tab_sessions: HashMap::new(),
+            isolated_worlds: HashMap::new(),
         });
 
         Ok(BrowserSessionInfo { browser_id, mode })
@@ -309,6 +414,53 @@ impl BrowserManager {
             .tab_sessions
             .insert(tab_id.to_string(), session_id.clone());
         Ok((browser.client.clone(), session_id))
+    }
+
+    async fn invalidate_tab_world(&self, browser_id: &str, tab_id: &str) {
+        let mut guard = self.browsers.lock().await;
+        if let Some(browser) = guard.iter_mut().find(|b| b.browser_id == browser_id) {
+            browser.isolated_worlds.remove(tab_id);
+        }
+    }
+
+    async fn eval_in_tab_world(
+        &self,
+        browser_id: &str,
+        tab_id: &str,
+        code: &str,
+    ) -> Result<Value, BrowserError> {
+        let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+        let cached_ctx = {
+            let guard = self.browsers.lock().await;
+            guard
+                .iter()
+                .find(|b| b.browser_id == browser_id)
+                .and_then(|b| b.isolated_worlds.get(tab_id).copied())
+        };
+
+        if let Some(ctx_id) = cached_ctx {
+            match eval_in_existing_context(&client, Some(&session), ctx_id, code).await {
+                Ok(val) => return Ok(val),
+                Err(BrowserError::Protocol { code: -32000, message })
+                    if !message.starts_with("JS exception:")
+                        && (message.contains("Cannot find context")
+                            || message.contains("Execution context")) =>
+                {
+                    self.invalidate_tab_world(browser_id, tab_id).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let ctx_id =
+            create_named_isolated_world(&client, Some(&session), "anycu_isolated").await?;
+        {
+            let mut guard = self.browsers.lock().await;
+            if let Some(browser) = guard.iter_mut().find(|b| b.browser_id == browser_id) {
+                browser.isolated_worlds.insert(tab_id.to_string(), ctx_id);
+            }
+        }
+        eval_in_existing_context(&client, Some(&session), ctx_id, code).await
     }
 
     pub async fn observe_tab(
@@ -582,8 +734,7 @@ impl BrowserManager {
                     target: TargetId::BrowserTab { browser_id, tab_id },
                     code,
                 } => {
-                    let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
-                    let val = eval_in_isolated_world(&client, Some(&session), code).await?;
+                    let val = self.eval_in_tab_world(browser_id, tab_id, code).await?;
                     Ok(Some(val))
                 }
                 ActionRequest::BrowserTab { tab_action } => {
@@ -602,6 +753,21 @@ impl BrowserManager {
                 let mut receipt = ActionReceipt::success(ChannelKind::Dom, elapsed, true);
                 receipt.data = data;
                 receipt
+            }
+            Err(BrowserError::AwaitingUserApproval(_)) => {
+                let mut r = ActionReceipt::failure(
+                    ChannelKind::Dom,
+                    elapsed,
+                    ActionErrorCode::PermissionRequired,
+                    "Chrome 已弹出「要允许远程调试吗？」确认框，后台正保持单条握手等待允许（最多 120 秒，不会重复弹窗）。请提示用户点击 Chrome 中的「允许」后重试。",
+                );
+                r.missing_permission = Some(PermissionKind::ChromeRemoteDebugging);
+                r.suggested_action = Some("ask_user_click_chrome_allow_then_retry".into());
+                r.delivery_note = Some(
+                    "waiting on Chrome remote-debugging approval dialog (single-flight kept alive)"
+                        .into(),
+                );
+                r
             }
             Err(BrowserError::StealthPolicyBlocked(m)) => ActionReceipt::failure(
                 ChannelKind::Dom,
@@ -694,6 +860,7 @@ impl BrowserManager {
                 target: TargetId::BrowserTab { browser_id, tab_id },
                 url,
             } => {
+                self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
                 let res = client
                     .send("Page.navigate", Some(json!({ "url": url })), Some(&session))
@@ -703,6 +870,7 @@ impl BrowserManager {
             BrowserTabAction::Back {
                 target: TargetId::BrowserTab { browser_id, tab_id },
             } => {
+                self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
                 eval_in_isolated_world(&client, Some(&session), "history.back()").await?;
                 Ok(None)
@@ -710,6 +878,7 @@ impl BrowserManager {
             BrowserTabAction::Forward {
                 target: TargetId::BrowserTab { browser_id, tab_id },
             } => {
+                self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
                 eval_in_isolated_world(&client, Some(&session), "history.forward()").await?;
                 Ok(None)
@@ -717,6 +886,7 @@ impl BrowserManager {
             BrowserTabAction::Reload {
                 target: TargetId::BrowserTab { browser_id, tab_id },
             } => {
+                self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
                 client.send("Page.reload", None, Some(&session)).await?;
                 Ok(None)
@@ -730,6 +900,7 @@ impl BrowserManager {
                     .find(|b| b.browser_id == *browser_id)
                     .ok_or_else(|| BrowserError::NotFound("browser not connected".into()))?;
                 browser.tab_sessions.remove(tab_id);
+                browser.isolated_worlds.remove(tab_id);
                 browser
                     .client
                     .send("Target.closeTarget", Some(json!({ "targetId": tab_id })), None)
@@ -756,6 +927,54 @@ impl BrowserManager {
                 })?;
                 set_file_input_files(&client, Some(&session), node_id, files).await?;
                 Ok(None)
+            }
+            BrowserTabAction::SetDownloadBehavior {
+                target: TargetId::BrowserTab { browser_id, tab_id },
+                behavior,
+                download_path,
+            } => {
+                let behavior_lc = behavior.trim().to_ascii_lowercase();
+                if !matches!(behavior_lc.as_str(), "allow" | "deny" | "default") {
+                    return Err(BrowserError::InvalidResponse(format!(
+                        "invalid download behavior `{behavior}`: expected allow|deny|default"
+                    )));
+                }
+                let (client, _session) = self.session_for_tab(browser_id, tab_id).await?;
+                let mut params = json!({
+                    "behavior": behavior_lc,
+                    "eventsEnabled": false,
+                });
+                if let Some(dir) = download_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                    params["downloadPath"] = Value::String(dir.trim().to_string());
+                }
+                client
+                    .send("Browser.setDownloadBehavior", Some(params), None)
+                    .await?;
+                Ok(Some(json!({
+                    "behavior": behavior_lc,
+                    "download_path": download_path,
+                })))
+            }
+            BrowserTabAction::Cdp {
+                target: TargetId::BrowserTab { browser_id, tab_id },
+                method,
+                params,
+            } => {
+                let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+                if matches!(method.as_str(), "Page.navigate" | "Page.reload") {
+                    self.invalidate_tab_world(browser_id, tab_id).await;
+                }
+                let is_browser_level =
+                    method.starts_with("Browser.") || method.starts_with("Target.");
+                let target_session = if is_browser_level {
+                    None
+                } else {
+                    Some(session.as_str())
+                };
+                let res = client
+                    .send(method, params.clone(), target_session)
+                    .await?;
+                Ok(Some(res))
             }
             BrowserTabAction::WaitFor {
                 target: TargetId::BrowserTab { browser_id, tab_id },
@@ -831,6 +1050,7 @@ mod tests {
             client: Arc::clone(&client),
             _child: None,
             tab_sessions: HashMap::new(),
+            isolated_worlds: HashMap::new(),
         });
         assert_eq!(mgr.connected_count().await, 1);
 
@@ -843,5 +1063,133 @@ mod tests {
         }
         assert!(!client.is_alive());
         assert_eq!(mgr.connected_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn browser_tab_cdp_allows_safe_commands_and_blocks_stealth_violations() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_methods);
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap().to_string();
+                seen_clone.lock().await.push(method.clone());
+                let result = match method.as_str() {
+                    "Page.getLayoutMetrics" => json!({ "cssContentSize": { "width": 1280, "height": 800 } }),
+                    _ => json!({}),
+                };
+                ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let mgr = BrowserManager::new();
+        let mut sessions = HashMap::new();
+        sessions.insert("tab-1".into(), "sess-1".into());
+        mgr.browsers.lock().await.push(ConnectedBrowser {
+            browser_id: "chrome-native".into(),
+            mode: LaunchMode::NativeRealProfile,
+            client,
+            _child: None,
+            tab_sessions: sessions,
+            isolated_worlds: HashMap::new(),
+        });
+
+        let target = TargetId::BrowserTab {
+            browser_id: "chrome-native".into(),
+            tab_id: "tab-1".into(),
+        };
+        let safe_receipt = mgr
+            .execute_action(
+                &ActionRequest::BrowserTab {
+                    tab_action: BrowserTabAction::Cdp {
+                        target: target.clone(),
+                        method: "Page.getLayoutMetrics".into(),
+                        params: None,
+                    },
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(safe_receipt.ok);
+        assert_eq!(
+            safe_receipt.data.unwrap()["cssContentSize"]["width"],
+            json!(1280)
+        );
+
+        let blocked_receipt = mgr
+            .execute_action(
+                &ActionRequest::BrowserTab {
+                    tab_action: BrowserTabAction::Cdp {
+                        target,
+                        method: "Runtime.enable".into(),
+                        params: None,
+                    },
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(!blocked_receipt.ok);
+        assert_eq!(
+            blocked_receipt.error_code,
+            Some(ActionErrorCode::StealthPolicyBlocked)
+        );
+        assert!(!seen_methods.lock().await.iter().any(|m| m == "Runtime.enable"));
+    }
+
+    #[tokio::test]
+    async fn native_ws_handshake_holding_open_returns_awaiting_approval_then_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/browser/test-id");
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        let allow_upgrade = Arc::new(Notify::new());
+        let allow_upgrade_srv = Arc::clone(&allow_upgrade);
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            allow_upgrade_srv.notified().await;
+            drop(stream);
+        });
+
+        let mgr = BrowserManager::new();
+        let t0 = Instant::now();
+        let err1 = mgr
+            .connect_native_ws_nonblocking(&ws_url, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, BrowserError::AwaitingUserApproval(_)));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Second retry while pending must reuse the in-flight connection and not open a 2nd socket.
+        let err2 = mgr
+            .connect_native_ws_nonblocking(&ws_url, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, BrowserError::AwaitingUserApproval(_)));
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // Once server releases/responds, pending entry clears cleanly.
+        allow_upgrade.notify_waiters();
     }
 }

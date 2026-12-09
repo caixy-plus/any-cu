@@ -1,7 +1,9 @@
+pub mod audit;
 pub mod engine;
 pub mod ipc;
 pub mod preview;
 
+pub use audit::{AuditEntry, default_audit_log_path, read_recent_audit_entries, record_audit_entry};
 pub use engine::{AnyCuEngine, DetectedBrowserSummary, compute_highlight_norm};
 pub use ipc::{
     IpcError, SingleInstanceGuard, acquire_single_instance_lock, acquire_single_instance_lock_at,

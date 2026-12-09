@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use anycu_browser::{BrowserDiscovery, BrowserManager};
 use anycu_core::{
-    ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache, AppPolicyStore, BrowserTabAction,
-    ChannelKind, DaemonRequest, DaemonResponse, GridSignature, HudEvent, HudStateKind, NodeQuery,
-    ObservationMode, ObservationView, ObserveResult, PermissionKind, PermissionReminderTracker,
-    PermissionStatus, PlaybookSpec, PolicyDecision, Rect, SnapshotError, SnapshotStore,
-    SystemPermissionsReport, TargetId, TargetLocator, TargetSummary, WorkspaceAction,
-    compute_grid_signature, default_playbooks_dir, diff_dirty_roi, find_nodes, load_playbook_from,
-    render_som_annotated_jpeg, render_tree, save_playbook_to, substitute_playbook_params,
+    ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache,
+    AppPolicyStore, BrowserTabAction, ChannelKind, DaemonRequest, DaemonResponse, GridSignature,
+    HudEvent, HudStateKind, NodeQuery, ObservationMode, ObservationView, ObserveResult,
+    PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, PolicyDecision,
+    Rect, SnapshotError, SnapshotStore, SystemPermissionsReport, TargetId, TargetLocator,
+    TargetSummary, WorkspaceAction, compute_grid_signature, default_playbooks_dir,
+    diff_dirty_roi, find_nodes, load_playbook_from, render_som_annotated_jpeg, render_tree,
+    save_playbook_to, substitute_playbook_params,
 };
 use anycu_platform::{
     DesktopBackend, DesktopObserveOptions, IsolatedWorkspaceProvider, PlatformError,
@@ -23,6 +24,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 
+use crate::audit::{AuditEntry, now_unix_ms, record_audit_entry};
 use crate::preview::PreviewHub;
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,8 @@ pub struct AnyCuEngine {
     paused: AtomicBool,
     privacy_curtain: AtomicBool,
     privacy_curtain_wake: std::sync::Mutex<Option<WakeAssertionGuard>>,
+    active_wake_lease: Arc<std::sync::Mutex<Option<(u64, WakeAssertionGuard)>>>,
+    wake_generation: Arc<std::sync::atomic::AtomicU64>,
     hud_tx: broadcast::Sender<HudEvent>,
     preview: Arc<PreviewHub>,
     tokio_handle: std::sync::Mutex<Option<tokio::runtime::Handle>>,
@@ -72,6 +76,8 @@ impl AnyCuEngine {
             paused: AtomicBool::new(false),
             privacy_curtain: AtomicBool::new(false),
             privacy_curtain_wake: std::sync::Mutex::new(None),
+            active_wake_lease: Arc::new(std::sync::Mutex::new(None)),
+            wake_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             hud_tx,
             preview: Arc::new(PreviewHub::new()),
             tokio_handle: std::sync::Mutex::new(tokio::runtime::Handle::try_current().ok()),
@@ -92,6 +98,41 @@ impl AnyCuEngine {
             .unwrap()
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    /// Extends a 90-second display/system wake assertion across active multi-turn MCP automation
+    /// so the OS does not idle-lock between tool calls while the agent thinks, dropping cleanly to
+    /// zero assertions once idle (`ZERO_IDLE_OVERHEAD`).
+    fn refresh_active_wake_lease(&self, reason: &str) -> WakeAssertionGuard {
+        let generation = self
+            .wake_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        {
+            let mut lease = self
+                .active_wake_lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let guard = match lease.take() {
+                Some((_, existing)) => existing,
+                None => WakeAssertionGuard::acquire(reason),
+            };
+            *lease = Some((generation, guard));
+        }
+        if let Some(handle) = self.runtime_handle() {
+            let lease_arc = Arc::clone(&self.active_wake_lease);
+            let gen_arc = Arc::clone(&self.wake_generation);
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                if gen_arc.load(std::sync::atomic::Ordering::SeqCst) == generation {
+                    let mut lease = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if lease.as_ref().is_some_and(|(g, _)| *g == generation) {
+                        *lease = None;
+                    }
+                }
+            });
+        }
+        WakeAssertionGuard::acquire(reason)
     }
 
     /// Dispatches a `DaemonRequest` onto the Tokio runtime safely from non-Tokio threads (e.g. GPUI UI).
@@ -432,10 +473,15 @@ impl AnyCuEngine {
     }
 
     async fn handle_list_targets(&self, running_only: bool) -> DaemonResponse {
-        let apps = self.desktop.list_apps(running_only).await.unwrap_or_default();
-        let windows = self.desktop.list_windows(None).await.unwrap_or_default();
-        let tabs = self.browser.list_tabs().await;
-        let workspaces = self.workspaces.list_workspaces().await;
+        let t0 = Instant::now();
+        let (apps_res, windows_res, tabs, workspaces) = tokio::join!(
+            self.desktop.list_apps(running_only),
+            self.desktop.list_windows(None),
+            self.browser.list_tabs(),
+            self.workspaces.list_workspaces(),
+        );
+        let apps = apps_res.unwrap_or_default();
+        let windows = windows_res.unwrap_or_default();
 
         let mut targets = Vec::with_capacity(windows.len() + tabs.len() + workspaces.len());
         targets.extend(tabs);
@@ -492,6 +538,17 @@ impl AnyCuEngine {
             }
         }
 
+        record_audit_entry(&AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: "list_targets".into(),
+            target: None,
+            channel: None,
+            ok: true,
+            verified: None,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            error_code: None,
+            delivery_note: Some(format!("apps={} targets={}", apps.len(), targets.len())),
+        });
         DaemonResponse::Targets { apps, targets }
     }
 
@@ -557,7 +614,7 @@ impl AnyCuEngine {
         som: bool,
     ) -> DaemonResponse {
         let t0 = Instant::now();
-        let _wake_guard = WakeAssertionGuard::acquire("anyCu observe");
+        let _wake_guard = self.refresh_active_wake_lease("anyCu observe");
         let lock = self.lock_for_target(&target.key()).await;
         let _guard = lock.lock().await;
 
@@ -814,10 +871,18 @@ impl AnyCuEngine {
         if screen_locked
             && let Some(ref mut obs) = observation
         {
-            obs.tree_text = format!(
-                "[screen_locked=true: screenshot unavailable, AX semantic refs active]\n{}",
-                obs.tree_text
-            );
+            let empty_roots = tree.as_ref().is_some_and(|t| t.roots.is_empty());
+            if empty_roots && matches!(target, TargetId::DesktopWindow { .. }) {
+                obs.tree_text = format!(
+                    "[screen_locked=true: OS lock screen masks console desktop AX trees unless L3 AnyCuLockGuardian is installed; Stealth CDP browsers & isolated workspaces remain active]\n{}",
+                    obs.tree_text
+                );
+            } else {
+                obs.tree_text = format!(
+                    "[screen_locked=true: screenshot unavailable, AX semantic refs active]\n{}",
+                    obs.tree_text
+                );
+            }
         }
 
         let snapshot_id = tree
@@ -862,6 +927,19 @@ impl AnyCuEngine {
             highlight_norm: None,
         });
 
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        record_audit_entry(&AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: "observe".into(),
+            target: Some(target.app_identifier().to_string()),
+            channel: Some(channel_name(channel).into()),
+            ok: true,
+            verified: Some(true),
+            elapsed_ms,
+            error_code: None,
+            delivery_note: None,
+        });
+
         DaemonResponse::Observed(Box::new(ObserveResult {
             target,
             channel,
@@ -889,7 +967,7 @@ impl AnyCuEngine {
             };
         }
 
-        let _wake_guard = WakeAssertionGuard::acquire("anyCu action");
+        let _wake_guard = self.refresh_active_wake_lease("anyCu action");
 
         match self.policy.lock().await.evaluate(&req) {
             PolicyDecision::Allow => {}
@@ -909,6 +987,21 @@ impl AnyCuEngine {
 
         if let ActionRequest::BrowserTab { .. } = &req {
             let receipt = self.browser.execute_action(&req, None, None).await;
+            if let Some(kind) = receipt.missing_permission {
+                self.notify_missing_permission(kind, "等待你在 Chrome 点击「允许」远程调试")
+                    .await;
+            }
+            record_audit_entry(&AuditEntry {
+                ts_unix_ms: now_unix_ms(),
+                op: "browser_tab".into(),
+                target: Some("browser".into()),
+                channel: Some(channel_name(receipt.channel).into()),
+                ok: receipt.ok,
+                verified: Some(receipt.verified),
+                elapsed_ms: receipt.elapsed_ms,
+                error_code: receipt.error_code.map(|c| format!("{c:?}")),
+                delivery_note: receipt.delivery_note.clone(),
+            });
             return DaemonResponse::Action(receipt);
         }
 
@@ -924,12 +1017,26 @@ impl AnyCuEngine {
         let lock = self.lock_for_target(&target.key()).await;
         let _guard = lock.lock().await;
 
+        let action_started = Instant::now();
         let (backend_key, resolved_rect) = match self.ground_action(&target, &req).await {
             Ok(pair) => pair,
             Err(resp) => return resp,
         };
 
-        let receipt = match &target {
+        let click_check_before = if let ActionRequest::Click {
+            channel_pref: ActionChannelPreference::Auto,
+            ..
+        } = &req
+            && let TargetId::DesktopWindow { window_id, .. } = &target
+            && resolved_rect.is_some()
+            && !self.desktop.is_screen_locked()
+        {
+            self.desktop.sample_window_luma_signature(*window_id).await
+        } else {
+            None
+        };
+
+        let mut receipt = match &target {
             TargetId::BrowserTab { .. } => {
                 let backend_node_id = backend_key.as_deref().and_then(|k| k.parse::<i64>().ok());
                 self.browser
@@ -952,6 +1059,71 @@ impl AnyCuEngine {
                     .await
             }
         };
+
+        // Qt/CEF apps (e.g. WPS) may return `kAXErrorSuccess` on `AXPress` without triggering any
+        // UI change. Verify luma visual delta and automatically fall back once to `CGEventPostToPid`.
+        if receipt.ok
+            && receipt.channel == ChannelKind::Ax
+            && let Some(before) = click_check_before
+            && let TargetId::DesktopWindow { window_id, .. } = &target
+            && let ActionRequest::Click {
+                target: click_target,
+                locator,
+                button,
+                count,
+                hold_ms,
+                channel_pref: ActionChannelPreference::Auto,
+            } = &req
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            let after_ax = self.desktop.sample_window_luma_signature(*window_id).await;
+            let ax_changed = after_ax
+                .as_ref()
+                .is_some_and(|after| diff_dirty_roi(&before, after, 6).is_some());
+            if !ax_changed {
+                let fb_req = ActionRequest::Click {
+                    target: click_target.clone(),
+                    locator: locator.clone(),
+                    button: *button,
+                    count: *count,
+                    hold_ms: *hold_ms,
+                    channel_pref: ActionChannelPreference::BgMsg,
+                };
+                let fb_receipt = self
+                    .desktop
+                    .execute_action(&fb_req, None, resolved_rect)
+                    .await;
+                if fb_receipt.ok {
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                    let after_fb = self.desktop.sample_window_luma_signature(*window_id).await;
+                    let fb_changed = after_fb
+                        .as_ref()
+                        .is_some_and(|after| diff_dirty_roi(&before, after, 6).is_some());
+                    receipt.channel = fb_receipt.channel;
+                    receipt.verified = fb_changed;
+                    receipt.elapsed_ms = action_started.elapsed().as_millis() as u64;
+                    receipt.delivery_note = Some(if fb_changed {
+                        "AXPress had no visual effect; succeeded via CGEventPostToPid fallback"
+                            .into()
+                    } else {
+                        "AXPress had no visual effect; auto-retried via CGEventPostToPid (no visual diff detected)"
+                            .into()
+                    });
+                }
+            }
+        }
+
+        record_audit_entry(&AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: action_op_name(&req).into(),
+            target: Some(target.app_identifier().to_string()),
+            channel: Some(channel_name(receipt.channel).into()),
+            ok: receipt.ok,
+            verified: Some(receipt.verified),
+            elapsed_ms: receipt.elapsed_ms,
+            error_code: receipt.error_code.map(|c| format!("{c:?}")),
+            delivery_note: receipt.delivery_note.clone(),
+        });
 
         if let Some(kind) = receipt.missing_permission {
             self.notify_missing_permission(kind, "执行后台动作").await;
@@ -1409,7 +1581,7 @@ impl AnyCuEngine {
         scope: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> DaemonResponse {
-        let _wake_guard = WakeAssertionGuard::acquire("anyCu run_script");
+        let _wake_guard = self.refresh_active_wake_lease("anyCu run_script");
         let mut kernel_guard = self.script_kernel.lock().await;
         if kernel_guard.is_none() {
             let host = Arc::new(EngineScriptHost {
@@ -1428,10 +1600,27 @@ impl AnyCuEngine {
             }
         }
 
+        let t0 = Instant::now();
         let kernel = kernel_guard.as_mut().unwrap();
         let out = kernel
             .run(code, ScriptScope::from_opt(scope), timeout_ms)
             .await;
+
+        record_audit_entry(&AuditEntry {
+            ts_unix_ms: now_unix_ms(),
+            op: "run_script".into(),
+            target: None,
+            channel: None,
+            ok: out.ok,
+            verified: Some(out.ok),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            error_code: if out.ok {
+                None
+            } else {
+                Some("script_error".into())
+            },
+            delivery_note: Some(format!("receipts={}", out.meta.receipts.len())),
+        });
 
         DaemonResponse::ScriptResult {
             ok: out.ok,
@@ -1579,7 +1768,7 @@ impl ScriptHost for EngineScriptHost {
                     rect,
                     disable_diff,
                     offset: args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                    limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(120) as usize,
+                    limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(300) as usize,
                     fast_jpeg: args
                         .get("fast_jpeg")
                         .and_then(|v| v.as_bool())
@@ -1686,6 +1875,33 @@ fn action_target(req: &ActionRequest) -> Option<&TargetId> {
         | ActionRequest::Drag { target, .. }
         | ActionRequest::BrowserEval { target, .. } => Some(target),
         ActionRequest::BrowserTab { .. } | ActionRequest::Workspace { .. } => None,
+    }
+}
+
+fn channel_name(ch: ChannelKind) -> &'static str {
+    match ch {
+        ChannelKind::Dom => "dom",
+        ChannelKind::Ax => "ax",
+        ChannelKind::Uia => "uia",
+        ChannelKind::AtSpi => "atspi",
+        ChannelKind::BgMsg => "bg_msg",
+        ChannelKind::Isolated => "isolated",
+    }
+}
+
+fn action_op_name(req: &ActionRequest) -> &'static str {
+    match req {
+        ActionRequest::Click { .. } => "click",
+        ActionRequest::TypeText { .. } => "type_text",
+        ActionRequest::SetValue { .. } => "set_value",
+        ActionRequest::Paste { .. } => "paste",
+        ActionRequest::PressKey { .. } => "press_key",
+        ActionRequest::Scroll { .. } => "scroll",
+        ActionRequest::Select { .. } => "select",
+        ActionRequest::Drag { .. } => "drag",
+        ActionRequest::BrowserEval { .. } => "browser_eval",
+        ActionRequest::BrowserTab { .. } => "browser_tab",
+        ActionRequest::Workspace { .. } => "workspace",
     }
 }
 

@@ -317,7 +317,7 @@ impl AnyCuMcpServer {
                 rect: p.rect,
                 disable_diff: p.disable_diff.unwrap_or(false),
                 offset: p.offset.unwrap_or(0),
-                limit: p.limit.unwrap_or(120),
+                limit: p.limit.unwrap_or(300),
                 fast_jpeg: p.fast_jpeg.unwrap_or(false),
                 include_ocr: p.include_ocr,
                 som: p.som.unwrap_or(false),
@@ -537,7 +537,7 @@ impl AnyCuMcpServer {
         json_result(&resp)
     }
 
-    #[tool(description = "Manage background stealth browser tabs (open, attach, goto, back, forward, reload, close, wait_for, handle_dialog, upload_file).")]
+    #[tool(description = "Manage background stealth browser tabs (open, attach, goto, back, forward, reload, close, wait_for, handle_dialog, upload_file, set_download_behavior, cdp).")]
     async fn browser_tab(
         &self,
         Parameters(p): Parameters<BrowserTabParams>,
