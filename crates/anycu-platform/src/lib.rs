@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod ppocr_logic;
 pub mod wake;
 pub mod windows_logic;
 pub mod workspace;
@@ -177,6 +178,25 @@ pub trait DesktopBackend: Send + Sync {
     fn recover_tucked_windows_on_startup(&self) -> usize {
         0
     }
+    fn active_ocr_engine(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            Some("apple-vision".into())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+}
+
+/// Decodes a PNG/JPEG screenshot file on disk into top-down RGBA8 pixels + `(width, height)`.
+pub fn decode_image_file_rgba(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32), PlatformError> {
+    let img = image::open(path)
+        .map_err(|e| PlatformError::Internal(format!("failed to open image {}: {e}", path.display())))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
 }
 
 #[async_trait]

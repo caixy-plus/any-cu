@@ -45,6 +45,14 @@ enum Commands {
         #[arg(long, default_value = "claude")]
         client: String,
     },
+    /// Download/verify Windows PP-OCRv5 ONNX models & DirectML runtime and warm up sessions
+    InitOcr,
+    /// Benchmark Windows OCR engines (PP-OCRv5 vs WinRT fallback) on a local screenshot image
+    BenchOcr {
+        image: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+    },
     /// Optional macOS L3 LockScreenGuardian (`AuthorizationPlugin`) helper
     LockHelper {
         #[command(subcommand)]
@@ -68,6 +76,9 @@ enum LockHelperAction {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    anycu_platform::windows::win32::ensure_per_monitor_v2_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -117,6 +128,8 @@ fn main() {
         }
         Some(Commands::Doctor) => run_doctor(),
         Some(Commands::InstallMcp { client }) => run_install_mcp(&client),
+        Some(Commands::InitOcr) => run_init_ocr(),
+        Some(Commands::BenchOcr { image, runs }) => run_bench_ocr(&image, runs),
         Some(Commands::LockHelper { action }) => run_lock_helper(action),
     }
 }
@@ -208,8 +221,20 @@ fn run_doctor() {
         let tok = anycu_platform::windows::win32::current_process_token_info();
         let child = anycu_platform::windows::child_session::probe_child_session_support();
         let disp = anycu_platform::windows::win32::probe_display_topology();
+        let ppocr_cached = anycu_platform::windows::ocr_models::verified_assets_if_ready().is_some();
+        let ocr_dir = anycu_platform::windows::ocr_models::default_model_cache_dir();
         println!("  Windows Capture : WGC (3s Burst Pool, borderless) + PrintWindow fallback");
-        println!("  Windows UIA     : CacheRequest (TreeScope_Subtree) + Windows.Media.Ocr");
+        println!(
+            "  Windows UIA     : CacheRequest (TreeScope_Subtree) + PP-OCRv5 ({})",
+            if ppocr_cached {
+                format!("cached @ {}", ocr_dir.display())
+            } else {
+                format!("WinRT zh-Hans-CN fallback; run `anycu init-ocr` -> {}", ocr_dir.display())
+            }
+        );
+        if let Some(DaemonResponse::ServiceInfo { ocr_engine: Some(ref eng), .. }) = daemon_info {
+            println!("  Daemon OCR      : {eng}");
+        }
         println!(
             "  Windows UIPI    : Integrity={}, uiAccess={}",
             tok.integrity_label, tok.ui_access
@@ -538,6 +563,115 @@ fn run_lock_helper(action: LockHelperAction) {
 #[cfg(not(target_os = "macos"))]
 fn run_lock_helper(_action: LockHelperAction) {
     println!("anycu lock-helper is only applicable on macOS (Windows/Linux use native CreateDesktopW / Weston / Xvfb workspaces).");
+}
+
+fn run_init_ocr() {
+    #[cfg(target_os = "windows")]
+    {
+        println!(
+            "Downloading and verifying PP-OCRv5 Mobile ONNX models + ONNX Runtime DirectML into {} ...",
+            anycu_platform::windows::ocr_models::default_model_cache_dir().display()
+        );
+        match anycu_platform::windows::ppocr::warm_up_ppocr_sync() {
+            Ok((kind, paths)) => {
+                println!("PP-OCRv5 ready!");
+                println!("  Active Engine : {}", kind.as_str());
+                println!("  Det Model     : {}", paths.det_model.display());
+                println!("  Rec Model     : {}", paths.rec_model.display());
+                println!("  Dictionary    : {}", paths.dict_file.display());
+                println!("  ORT Runtime   : {}", paths.ort_dll.display());
+            }
+            Err(e) => {
+                eprintln!("anycu init-ocr failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        println!("macOS uses built-in Apple Vision (ANE-accelerated); no model download required.");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        println!("init-ocr is only required on Windows.");
+    }
+}
+
+fn run_bench_ocr(image: &std::path::Path, runs: usize) {
+    let iters = runs.clamp(1, 20);
+    let (rgba, width, height) = match anycu_platform::decode_image_file_rgba(image) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bench-ocr image error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let bounds = anycu_core::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(width),
+        height: f64::from(height),
+    };
+    println!(
+        "Benchmarking OCR on {} ({width}x{height}, {iters} runs)...",
+        image.display()
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        match anycu_platform::windows::ppocr::warm_up_ppocr_sync() {
+            Ok((kind, _)) => {
+                let mut total_ms = 0u128;
+                let mut last_nodes = Vec::new();
+                for idx in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    let (nodes, _) = anycu_platform::windows::ocr::recognize_window_text_nodes_with_engine(
+                        &rgba, width, height, bounds,
+                    )
+                    .expect("ppocr run");
+                    let ms = t0.elapsed().as_millis();
+                    if idx > 0 || iters == 1 {
+                        total_ms += ms;
+                    }
+                    println!("  [{}] run {}: {}ms ({} lines)", kind.as_str(), idx + 1, ms, nodes.len());
+                    last_nodes = nodes;
+                }
+                let avg_div = if iters > 1 { (iters - 1) as u128 } else { 1 };
+                println!(
+                    "  {} avg (excl. cold warmup if runs>1): {}ms",
+                    kind.as_str(),
+                    total_ms / avg_div
+                );
+                for n in last_nodes.iter().take(12) {
+                    println!("    - {}", n.name.as_deref().unwrap_or(""));
+                }
+            }
+            Err(e) => eprintln!("PP-OCRv5 unavailable ({e}); skipping PP-OCRv5 benchmark."),
+        }
+
+        let t_winrt = std::time::Instant::now();
+        match anycu_platform::windows::ocr::recognize_window_text_nodes_with_winrt(
+            &rgba, width, height, bounds,
+        ) {
+            Ok(nodes) => {
+                println!(
+                    "  [winrt] {}ms ({} lines)",
+                    t_winrt.elapsed().as_millis(),
+                    nodes.len()
+                );
+                for n in nodes.iter().take(12) {
+                    println!("    - {}", n.name.as_deref().unwrap_or(""));
+                }
+            }
+            Err(e) => eprintln!("  [winrt] failed: {e}"),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (&rgba, bounds, iters);
+        println!("bench-ocr targets Windows PP-OCRv5 vs WinRT comparison; run this command on Windows.");
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 pub mod child_session;
 pub mod desktop_worker;
 pub mod ocr;
+pub mod ocr_models;
+pub mod ppocr;
 pub mod uia;
 pub mod wgc;
 pub mod win32;
@@ -29,6 +31,7 @@ impl Default for WindowsBackend {
 
 impl WindowsBackend {
     pub fn new() -> Self {
+        win32::ensure_per_monitor_v2_dpi_awareness();
         Self
     }
 }
@@ -161,7 +164,7 @@ impl DesktopBackend for WindowsBackend {
                     ),
                     settings_uri: None,
                     inherited_from: None,
-                    evidence: Some("IUIAutomationCacheRequest + Windows.Media.Ocr".into()),
+                    evidence: Some("IUIAutomationCacheRequest + PP-OCRv5 (DirectML/CPU) + WinRT OCR".into()),
                 },
                 PermissionStatus {
                     kind: PermissionKind::ScreenRecording,
@@ -193,6 +196,10 @@ impl DesktopBackend for WindowsBackend {
 
     fn window_bounds(&self, window_id: u64) -> Option<Rect> {
         win32::window_bounds_by_hwnd(window_id)
+    }
+
+    fn active_ocr_engine(&self) -> Option<String> {
+        Some(ocr::current_ocr_engine_label().to_string())
     }
 
     async fn sample_window_luma_signature(&self, window_id: u64) -> Option<GridSignature> {
@@ -377,15 +384,51 @@ pub fn execute_sync(
             win32::post_key_sequence(window_id, keys)?;
             Ok((ChannelKind::BgMsg, Some("delivered via PostMessageW".into())))
         }
-        ActionRequest::Scroll { page, dx, dy, .. } => {
-            let sy = dy.map(|d| -d).unwrap_or_else(|| page.unwrap_or(-1.0) * 120.0) as i32;
-            let sx = dx.map(|d| -d).unwrap_or(0.0) as i32;
-            let pt = resolved_rect
-                .or_else(|| win32::window_bounds_by_hwnd(window_id))
-                .map(|r| r.center())
-                .unwrap_or(Point { x: 0.0, y: 0.0 });
-            win32::post_scroll(window_id, pt, sx, sy)?;
-            Ok((ChannelKind::BgMsg, Some("scroll delivered via PostMessageW".into())))
+        ActionRequest::Scroll {
+            locator,
+            page,
+            dx,
+            dy,
+            ..
+        } => {
+            let sy = crate::windows_logic::compute_win32_wheel_delta(*page, *dy, true);
+            let sx = crate::windows_logic::compute_win32_wheel_delta(None, *dx, true);
+            let pt = match (resolved_rect, locator.as_ref()) {
+                (Some(r), _) => r.center(),
+                (None, Some(TargetLocator::Coords { x, y, .. })) => Point { x: *x, y: *y },
+                _ => win32::window_bounds_by_hwnd(window_id)
+                    .map(|r| r.center())
+                    .unwrap_or(Point { x: 0.0, y: 0.0 }),
+            };
+            if locked {
+                if uia::perform_uia_scroll_at(window_id, pt, sx, sy).unwrap_or(false) {
+                    return Ok((
+                        ChannelKind::Uia,
+                        Some("scroll delivered via UIA ScrollPattern (lock-safe)".into()),
+                    ));
+                }
+                return Err(PlatformError::ScreenLocked);
+            }
+            let before = wgc::capture_burst_or_fallback_rgba(window_id, Some(640), true)
+                .ok()
+                .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
+            let note = win32::post_scroll(window_id, pt, sx, sy)?;
+            if let Some(prev_sig) = before {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                let after = wgc::capture_burst_or_fallback_rgba(window_id, Some(640), true)
+                    .ok()
+                    .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
+                let changed = after
+                    .as_ref()
+                    .is_some_and(|a| anycu_core::diff_dirty_roi(&prev_sig, a, 4).is_some());
+                if !changed && uia::perform_uia_scroll_at(window_id, pt, sx, sy).unwrap_or(false) {
+                    return Ok((
+                        ChannelKind::Uia,
+                        Some("PostMessageW scroll had no visual diff; scrolled via UIA ScrollPattern".into()),
+                    ));
+                }
+            }
+            Ok((ChannelKind::BgMsg, Some(note)))
         }
         ActionRequest::Drag {
             from, to, steps, ..

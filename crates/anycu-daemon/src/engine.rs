@@ -714,6 +714,7 @@ impl AnyCuEngine {
                     permissions: self.check_permissions(),
                     connected_browsers,
                     zero_hijack_enforced: true,
+                    ocr_engine: self.desktop.active_ocr_engine(),
                 }
             }
             DaemonRequest::CheckPermissions => {

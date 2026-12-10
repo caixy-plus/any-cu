@@ -436,6 +436,8 @@ pub enum DaemonResponse {
         permissions: SystemPermissionsReport,
         connected_browsers: usize,
         zero_hijack_enforced: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ocr_engine: Option<String>,
     },
     Targets {
         apps: Vec<AppInfo>,

@@ -153,13 +153,19 @@ pub fn is_iddcx_virtual_adapter(device_string: &str, device_id: &str) -> bool {
 }
 
 /// Generates a Windows application manifest with `uiAccess="false"` by default or `uiAccess="true"`
-/// when `ANYCU_WINDOWS_UIACCESS=1` is opted in for signed enterprise builds.
+/// when `ANYCU_WINDOWS_UIACCESS=1` is opted in for signed enterprise builds, plus `PerMonitorV2` DPI awareness.
 pub fn render_windows_manifest(ui_access: bool) -> String {
     let ui_access_str = if ui_access { "true" } else { "false" };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="anycu" type="win32"/>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -170,6 +176,80 @@ pub fn render_windows_manifest(ui_access: bool) -> String {
 </assembly>
 "#
     )
+}
+
+/// Converts unified scroll `(page, delta)` (`dy`/`dx` DOM convention: positive=down/right)
+/// into Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` signed `WHEEL_DELTA` units.
+pub fn compute_win32_wheel_delta(page: Option<f64>, delta: Option<f64>, flip_sign: bool) -> i32 {
+    let raw = if let Some(d) = delta {
+        let mag = d.abs();
+        if mag > 0.0 && mag <= 15.0 {
+            d * 120.0
+        } else if mag > 0.0 && mag < 120.0 {
+            d.signum() * 120.0
+        } else {
+            d
+        }
+    } else {
+        page.unwrap_or(-1.0) * 360.0
+    };
+    let signed = if flip_sign { -raw } else { raw };
+    (signed.round() as i32).clamp(-2400, 2400)
+}
+
+/// Splits a Win32 wheel delta into natural `WHEEL_DELTA` (120) pulses so Chromium compositors
+/// process multi-notch background scroll smoothly without collapsing events.
+pub fn split_wheel_pulses(total_delta: i32) -> Vec<i16> {
+    if total_delta == 0 {
+        return Vec::new();
+    }
+    let sign = if total_delta > 0 { 1i32 } else { -1i32 };
+    let mut rem = total_delta.abs().min(2400);
+    let mut pulses = Vec::new();
+    while rem > 0 && pulses.len() < 12 {
+        let step = rem.min(120);
+        pulses.push((step * sign) as i16);
+        rem -= step;
+    }
+    pulses
+}
+
+/// Checks whether a desktop window's central content canvas lacks UIA semantic coverage
+/// (common in Electron/Chromium windows where outer toolbar controls >= 6 but web canvas has sparse UIA).
+pub fn main_canvas_lacks_uia_coverage(roots: &[anycu_core::UiNode], window_bounds: Rect) -> bool {
+    if window_bounds.width < 320.0 || window_bounds.height < 220.0 {
+        return false;
+    }
+    let left = window_bounds.x + 64.0;
+    let top = window_bounds.y + 52.0;
+    let right = window_bounds.x + window_bounds.width - 12.0;
+    let bottom = window_bounds.y + window_bounds.height - 12.0;
+
+    fn count_in_canvas(nodes: &[anycu_core::UiNode], l: f64, t: f64, r: f64, b: f64) -> usize {
+        let mut hits = 0usize;
+        for n in nodes {
+            let is_semantic = n.is_interactive()
+                || n.name.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if is_semantic
+                && let Some(rect) = n.bounds
+                && rect.width < (r - l) * 0.92
+                && rect.height < (b - t) * 0.92
+            {
+                let cx = rect.x + rect.width * 0.5;
+                let cy = rect.y + rect.height * 0.5;
+                if cx >= l && cx <= r && cy >= t && cy <= b {
+                    hits += 1;
+                }
+            }
+            hits += count_in_canvas(&n.children, l, t, r, b);
+            if hits >= 4 {
+                return hits;
+            }
+        }
+        hits
+    }
+
+    count_in_canvas(roots, left, top, right, bottom) < 4
 }
 
 #[cfg(test)]
@@ -270,5 +350,12 @@ mod tests {
 
         assert!(render_windows_manifest(false).contains("uiAccess=\"false\""));
         assert!(render_windows_manifest(true).contains("uiAccess=\"true\""));
+        assert!(render_windows_manifest(false).contains("PerMonitorV2"));
+
+        assert_eq!(compute_win32_wheel_delta(None, Some(300.0), true), -300);
+        assert_eq!(compute_win32_wheel_delta(None, Some(-3.0), true), 360);
+        assert_eq!(compute_win32_wheel_delta(Some(-1.0), None, false), -360);
+        assert_eq!(split_wheel_pulses(-360), vec![-120, -120, -120]);
+        assert_eq!(split_wheel_pulses(250), vec![120, 120, 10]);
     }
 }

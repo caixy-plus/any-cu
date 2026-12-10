@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anycu_core::{
     AppInfo, MouseButton, Point, Rect, TargetId, UiNode, UiTree, WindowInfo,
@@ -34,23 +34,28 @@ use windows::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, GetForegroundWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SW_SHOWNOACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    EDD_GET_DEVICE_INTERFACE_NAME, EnumChildWindows, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SW_SHOWNOACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::windows_logic::{
     SECURITY_MANDATORY_MEDIUM_RID, evaluate_uipi_access, integrity_label, is_iddcx_virtual_adapter,
+    main_canvas_lacks_uia_coverage, split_wheel_pulses,
 };
-use crate::{DesktopObserveData, DesktopObserveOptions, PlatformError};
+use crate::{DesktopObserveData, DesktopObserveOptions, DesktopObserveTimings, PlatformError};
 
 const DESKTOP_READOBJECTS_U32: u32 = 0x0001;
 const DESKTOP_CREATEWINDOW_U32: u32 = 0x0002;
@@ -84,6 +89,106 @@ impl Drop for OwnedDesktop {
             self.raw = 0;
         }
     }
+}
+
+static DPI_AWARENESS_ONCE: Once = Once::new();
+
+/// Ensures the current process runs in `PerMonitorV2` DPI awareness mode so Win32 window bounds
+/// and background `WM_MOUSEWHEEL` coordinates match high-DPI Chromium/Electron windows 1:1.
+pub fn ensure_per_monitor_v2_dpi_awareness() {
+    DPI_AWARENESS_ONCE.call_once(|| {
+        // SAFETY: Idempotent process-wide Win32 DPI awareness configuration.
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    });
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: Standard Win32 read-only class name query.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+struct ChildMatchState {
+    pt_x: i32,
+    pt_y: i32,
+    chrome_render_at_pt: Option<HWND>,
+    chrome_render_largest: Option<(i64, HWND)>,
+    best_child_at_pt: Option<(i64, HWND)>,
+}
+
+unsafe extern "system" fn enum_child_match_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut ChildMatchState) };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return BOOL(1);
+    }
+    let w = i64::from(rc.right - rc.left);
+    let h = i64::from(rc.bottom - rc.top);
+    if w < 16 || h < 16 {
+        return BOOL(1);
+    }
+    let contains = state.pt_x >= rc.left
+        && state.pt_x <= rc.right
+        && state.pt_y >= rc.top
+        && state.pt_y <= rc.bottom;
+    let area = w.saturating_mul(h);
+    let cls = window_class_name(hwnd);
+    if cls == "Chrome_RenderWidgetHostHWND" {
+        if contains {
+            state.chrome_render_at_pt = Some(hwnd);
+        }
+        if state
+            .chrome_render_largest
+            .is_none_or(|(best_area, _)| area > best_area)
+        {
+            state.chrome_render_largest = Some((area, hwnd));
+        }
+    }
+    if contains
+        && state
+            .best_child_at_pt
+            .is_none_or(|(best_area, _)| area < best_area)
+    {
+        state.best_child_at_pt = Some((area, hwnd));
+    }
+    BOOL(1)
+}
+
+/// Resolves the inner child window (`Chrome_RenderWidgetHostHWND` for Electron/Chromium, or
+/// smallest visible child containing `screen_pt`) so background scroll/mouse messages reach
+/// the renderer instead of being dropped by the top-level frame.
+pub fn resolve_child_input_hwnd(top_hwnd: HWND, screen_pt: Point) -> HWND {
+    let top_class = window_class_name(top_hwnd);
+    let mut state = ChildMatchState {
+        pt_x: screen_pt.x.round() as i32,
+        pt_y: screen_pt.y.round() as i32,
+        chrome_render_at_pt: None,
+        chrome_render_largest: None,
+        best_child_at_pt: None,
+    };
+    let ptr = &mut state as *mut ChildMatchState as isize;
+    // SAFETY: Enumerates child windows of `top_hwnd` synchronously on the calling stack.
+    let _ = unsafe { EnumChildWindows(Some(top_hwnd), Some(enum_child_match_proc), LPARAM(ptr)) };
+
+    if let Some(chwnd) = state.chrome_render_at_pt {
+        return chwnd;
+    }
+    if top_class.starts_with("Chrome_WidgetWin_")
+        && let Some((_, chwnd)) = state.chrome_render_largest
+    {
+        return chwnd;
+    }
+    state
+        .best_child_at_pt
+        .map(|(_, h)| h)
+        .unwrap_or(top_hwnd)
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -662,7 +767,12 @@ pub fn post_click(
     hold_ms: u64,
 ) -> Result<(), PlatformError> {
     check_uipi_access(hwnd_u64)?;
-    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let top_hwnd = hwnd_from_u64(hwnd_u64)?;
+    let hwnd = if window_class_name(top_hwnd).starts_with("Chrome_WidgetWin_") {
+        resolve_child_input_hwnd(top_hwnd, pt)
+    } else {
+        top_hwnd
+    };
     let lp = screen_to_client_lparam(hwnd, pt);
     let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
 
@@ -770,21 +880,45 @@ pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError>
     Ok(())
 }
 
-pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<(), PlatformError> {
+pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
-    let hwnd = hwnd_from_u64(hwnd_u64)?;
-    let lp = LPARAM(((pt.x.round() as i16 as u16) as isize) | (((pt.y.round() as i16 as u16) as isize) << 16));
-    if dy != 0 {
-        let delta = (dy.clamp(-3200, 3200) as i16 as u16) as usize;
-        unsafe { PostMessageW(Some(hwnd), WM_MOUSEWHEEL, WPARAM(delta << 16), lp) }
+    let top_hwnd = hwnd_from_u64(hwnd_u64)?;
+    let target_hwnd = resolve_child_input_hwnd(top_hwnd, pt);
+    let target_class = window_class_name(target_hwnd);
+
+    // Refresh Chromium/child hover hit-test at `pt` without moving the physical cursor.
+    let lp_client = screen_to_client_lparam(target_hwnd, pt);
+    let _ = unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEMOVE, WPARAM(0), lp_client) };
+
+    // WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry physical screen coordinates in lParam.
+    let lp_screen = LPARAM(
+        ((pt.x.round() as i16 as u16) as isize) | (((pt.y.round() as i16 as u16) as isize) << 16),
+    );
+    let v_pulses = split_wheel_pulses(dy);
+    for (idx, pulse) in v_pulses.iter().enumerate() {
+        let delta = (*pulse as u16) as usize;
+        unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEWHEEL, WPARAM(delta << 16), lp_screen) }
             .map_err(|e| PlatformError::Internal(e.to_string()))?;
+        if idx + 1 < v_pulses.len() {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
-    if dx != 0 {
-        let delta = (dx.clamp(-3200, 3200) as i16 as u16) as usize;
-        unsafe { PostMessageW(Some(hwnd), WM_MOUSEHWHEEL, WPARAM(delta << 16), lp) }
+    let h_pulses = split_wheel_pulses(dx);
+    for (idx, pulse) in h_pulses.iter().enumerate() {
+        let delta = (*pulse as u16) as usize;
+        unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEHWHEEL, WPARAM(delta << 16), lp_screen) }
             .map_err(|e| PlatformError::Internal(e.to_string()))?;
+        if idx + 1 < h_pulses.len() {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
-    Ok(())
+
+    let cls_note = if target_class.is_empty() {
+        "HWND".to_string()
+    } else {
+        target_class
+    };
+    Ok(format!("scroll delivered via PostMessageW -> {cls_note}"))
 }
 
 pub fn clipboard_safe_paste(hwnd_u64: u64, text: &str) -> Result<bool, PlatformError> {
@@ -877,7 +1011,7 @@ fn max_ref_num(nodes: &[UiNode]) -> u32 {
     max_n
 }
 
-fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>) {
+fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>, engine_label: &str) {
     let mut next_id = max_ref_num(&tree.roots) + 1;
     let group_ref = format!("e{next_id}");
     next_id += 1;
@@ -890,7 +1024,7 @@ fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>) {
         role: "Group".into(),
         name: Some("OCR_TEXT".into()),
         value: None,
-        description: Some("Windows.Media.Ocr offline text nodes".into()),
+        description: Some(format!("{engine_label} offline text nodes")),
         url: None,
         identifier: Some("anycu.ocr".into()),
         placeholder: None,
@@ -917,12 +1051,17 @@ pub fn observe_window_with_options_sync(
     options: DesktopObserveOptions,
     allow_wgc: bool,
 ) -> Result<DesktopObserveData, PlatformError> {
+    ensure_per_monitor_v2_dpi_awareness();
     let locked = is_workstation_locked();
+    let mut ax_ms: Option<u64> = None;
     let mut tree = if matches!(
         mode,
         anycu_core::ObservationMode::Tree | anycu_core::ObservationMode::Full
     ) {
-        Some(super::uia::observe_uia_tree(hwnd_u64)?)
+        let t_ax = Instant::now();
+        let res = super::uia::observe_uia_tree(hwnd_u64)?;
+        ax_ms = Some(t_ax.elapsed().as_millis() as u64);
+        Some(res)
     } else {
         None
     };
@@ -944,11 +1083,12 @@ pub fn observe_window_with_options_sync(
         None
     };
 
+    let t_cap = Instant::now();
     let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
         anycu_core::ObservationMode::Tree => {
             if want_auto_ocr
                 && let Ok((rgba_arc, w, h)) =
-                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1280), allow_wgc)
+                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1600), allow_wgc)
             {
                 let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
                 (None, None, Some(buf), w, h)
@@ -1006,21 +1146,30 @@ pub fn observe_window_with_options_sync(
             )
         }
     };
+    let capture_ms = if width > 0 && height > 0 {
+        Some(t_cap.elapsed().as_millis() as u64)
+    } else {
+        None
+    };
+
+    let mut ocr_ms: Option<u64> = None;
+    let mut ocr_nodes_count = 0usize;
 
     if want_auto_ocr
         && let (Some(t), Some(rgba)) = (tree.as_mut(), rgba_bytes.as_deref())
         && width > 0
         && height > 0
     {
+        let base = window_bounds_by_hwnd(hwnd_u64).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(width),
+            height: f64::from(height),
+        });
         let force_ocr = options.include_ocr == Some(true);
         let interactive_count = count_interactive_uia_nodes(&t.roots, 0);
-        if force_ocr || interactive_count < 6 {
-            let base = window_bounds_by_hwnd(hwnd_u64).unwrap_or(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+        let sparse_canvas = main_canvas_lacks_uia_coverage(&t.roots, base);
+        if force_ocr || interactive_count < 6 || sparse_canvas {
             let ocr_bounds = match crop {
                 Some(c) => Rect {
                     x: base.x + c.x,
@@ -1030,11 +1179,15 @@ pub fn observe_window_with_options_sync(
                 },
                 None => base,
             };
-            if let Ok(ocr_nodes) =
-                super::ocr::recognize_window_text_nodes(rgba, width, height, ocr_bounds)
-                && !ocr_nodes.is_empty()
+            let t_ocr = Instant::now();
+            if let Ok((ocr_nodes, engine_kind)) =
+                super::ocr::recognize_window_text_nodes_with_engine(rgba, width, height, ocr_bounds)
             {
-                append_ocr_group(t, ocr_nodes);
+                ocr_ms = Some(t_ocr.elapsed().as_millis() as u64);
+                ocr_nodes_count = ocr_nodes.len();
+                if !ocr_nodes.is_empty() {
+                    append_ocr_group(t, ocr_nodes, engine_kind.as_str());
+                }
             }
         }
     }
@@ -1056,7 +1209,13 @@ pub fn observe_window_with_options_sync(
         height,
         screen_locked: locked,
         window_minimized: false,
-        timings: None,
+        timings: Some(DesktopObserveTimings {
+            ax_ms,
+            capture_ms,
+            ocr_ms,
+            ocr_nodes: ocr_nodes_count,
+            ocr_cached: false,
+        }),
     })
 }
 

@@ -8,11 +8,14 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Subtree,
+    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Subtree,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_NamePropertyId, UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ValuePatternId,
 };
 use windows::core::{BSTR, Interface};
 
@@ -455,4 +458,93 @@ pub fn perform_uia_hit_test_invoke(_hwnd_u64: u64, pt: Point) -> Result<(), Plat
     Err(PlatformError::BackgroundDeliveryUnsupported(
         "no UIA Invoke/Toggle ancestor at coordinates".into(),
     ))
+}
+
+/// Zero-hijack UIA scroll fallback (`ElementFromPoint` -> walk up to scrollable container
+/// within target PID -> `IUIAutomationScrollPattern::Scroll`). Works even behind Chrome/Electron
+/// or when background `PostMessageW` is ignored.
+pub fn perform_uia_scroll_at(
+    hwnd_u64: u64,
+    pt: Point,
+    dx: i32,
+    dy: i32,
+) -> Result<bool, PlatformError> {
+    let _com = ComGuard::init();
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let mut target_pid: u32 = 0;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd,
+            Some(&mut target_pid),
+        );
+    }
+    let uia = create_uia()?;
+    let screen_pt = POINT {
+        x: pt.x.round() as i32,
+        y: pt.y.round() as i32,
+    };
+    let mut current = unsafe { uia.ElementFromPoint(screen_pt) }
+        .or_else(|_| unsafe { uia.ElementFromHandle(hwnd) })
+        .map_err(|e| PlatformError::NotFound(format!("UIA ElementFromPoint failed: {e}")))?;
+    let walker = unsafe { uia.ControlViewWalker() }.ok();
+
+    let h_amt = if dx > 180 {
+        ScrollAmount_LargeDecrement
+    } else if dx > 0 {
+        ScrollAmount_SmallDecrement
+    } else if dx < -180 {
+        ScrollAmount_LargeIncrement
+    } else if dx < 0 {
+        ScrollAmount_SmallIncrement
+    } else {
+        ScrollAmount_NoAmount
+    };
+    let v_amt = if dy > 180 {
+        ScrollAmount_LargeDecrement
+    } else if dy > 0 {
+        ScrollAmount_SmallDecrement
+    } else if dy < -180 {
+        ScrollAmount_LargeIncrement
+    } else if dy < 0 {
+        ScrollAmount_SmallIncrement
+    } else {
+        ScrollAmount_NoAmount
+    };
+    if h_amt == ScrollAmount_NoAmount && v_amt == ScrollAmount_NoAmount {
+        return Ok(false);
+    }
+
+    for _ in 0..12 {
+        if target_pid != 0
+            && let Ok(elem_pid) = unsafe { current.CurrentProcessId() }
+            && elem_pid > 0
+            && elem_pid as u32 != target_pid
+        {
+            break;
+        }
+        if let Ok(sp) =
+            unsafe { current.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
+        {
+            let v_ok = dy == 0
+                || unsafe { sp.CurrentVerticallyScrollable() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+            let h_ok = dx == 0
+                || unsafe { sp.CurrentHorizontallyScrollable() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+            if v_ok && h_ok && unsafe { sp.Scroll(h_amt, v_amt) }.is_ok() {
+                return Ok(true);
+            }
+        }
+        let Some(ref w) = walker else {
+            break;
+        };
+        let Ok(parent) = (unsafe { w.GetParentElement(&current) }) else {
+            break;
+        };
+        current = parent;
+    }
+
+    Ok(false)
 }
