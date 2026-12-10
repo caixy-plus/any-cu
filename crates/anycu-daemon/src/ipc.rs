@@ -191,12 +191,34 @@ pub async fn serve_ipc(
     serve_ipc_listener(engine, listener).await
 }
 
+async fn connect_ipc_stream(custom_path: Option<&Path>) -> Result<Stream, IpcError> {
+    #[cfg(windows)]
+    {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        for attempt in 0..20 {
+            let name = resolve_socket_name(custom_path)?;
+            match Stream::connect(name).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 19 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                Err(e) => return Err(IpcError::Io(e)),
+            }
+        }
+        unreachable!("loop returns on final attempt");
+    }
+    #[cfg(not(windows))]
+    {
+        let name = resolve_socket_name(custom_path)?;
+        Ok(Stream::connect(name).await?)
+    }
+}
+
 pub async fn send_ipc_request(
     custom_path: Option<&Path>,
     req: &DaemonRequest,
 ) -> Result<DaemonResponse, IpcError> {
-    let name = resolve_socket_name(custom_path)?;
-    let conn = Stream::connect(name).await?;
+    let conn = connect_ipc_stream(custom_path).await?;
     let mut reader = BufReader::new(&conn);
     let mut writer = &conn;
 

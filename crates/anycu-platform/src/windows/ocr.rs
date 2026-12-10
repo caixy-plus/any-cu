@@ -2,7 +2,10 @@
 //! - Primary: `PP-OCRv5 Mobile` (ONNX Runtime with DirectML GPU acceleration + CPU AVX2 fallback)
 //! - Offline Fallback: Fixed `Windows.Media.Ocr` preferring `zh-Hans-CN` + `Bgra8` (`BitmapAlphaMode::Ignore`)
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anycu_core::{Rect, UiNode};
 use windows::Globalization::Language;
@@ -13,6 +16,7 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::HSTRING;
 
 use crate::PlatformError;
+use crate::ppocr_logic::compute_frame_hash64;
 use crate::windows::ocr_models::trigger_background_download_if_needed;
 use crate::windows::ppocr::{
     WindowsOcrEngineKind, last_active_engine, record_active_engine, try_recognize_with_ppocr,
@@ -20,6 +24,35 @@ use crate::windows::ppocr::{
 use crate::windows_logic::{deduplicate_ocr_lines, merge_ocr_word_rects};
 
 static LOGGED_WINRT_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+const WINDOW_OCR_CACHE_MAX: usize = 32;
+const WINDOW_OCR_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct CachedWindowOcr {
+    width: u32,
+    height: u32,
+    bounds_key: (i64, i64, i64, i64),
+    frame_hash: u64,
+    engine_kind: WindowsOcrEngineKind,
+    nodes: Vec<UiNode>,
+    cached_at: Instant,
+}
+
+static WINDOW_OCR_CACHE: OnceLock<Mutex<HashMap<u64, CachedWindowOcr>>> = OnceLock::new();
+
+fn window_ocr_cache() -> &'static Mutex<HashMap<u64, CachedWindowOcr>> {
+    WINDOW_OCR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bounds_cache_key(b: Rect) -> (i64, i64, i64, i64) {
+    (
+        b.x.round() as i64,
+        b.y.round() as i64,
+        b.width.round() as i64,
+        b.height.round() as i64,
+    )
+}
 
 pub fn current_ocr_engine_label() -> &'static str {
     last_active_engine().as_str()
@@ -250,4 +283,67 @@ pub fn recognize_window_text_nodes(
 ) -> Result<Vec<UiNode>, PlatformError> {
     let (nodes, _) = recognize_window_text_nodes_with_engine(rgba, width, height, window_bounds)?;
     Ok(nodes)
+}
+
+/// Whole-frame per-window OCR with sub-millisecond strided FNV-1a frame-hash caching so
+/// unchanged static windows skip PP-OCRv5 inference & `RUNTIME_CELL` lock contention completely.
+/// Returns `(nodes, engine_kind, ocr_cached)`.
+pub fn recognize_window_text_nodes_cached(
+    hwnd_u64: u64,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    window_bounds: Rect,
+) -> Result<(Vec<UiNode>, WindowsOcrEngineKind, bool), PlatformError> {
+    if width == 0 || height == 0 || window_bounds.width <= 1.0 || window_bounds.height <= 1.0 {
+        return Ok((Vec::new(), last_active_engine(), false));
+    }
+
+    let frame_hash = compute_frame_hash64(rgba, width, height);
+    let bkey = bounds_cache_key(window_bounds);
+    {
+        let mut cache = window_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&hwnd_u64) {
+            if entry.cached_at.elapsed() <= WINDOW_OCR_CACHE_TTL
+                && entry.width == width
+                && entry.height == height
+                && entry.bounds_key == bkey
+                && entry.frame_hash == frame_hash
+            {
+                let nodes = entry.nodes.clone();
+                let kind = entry.engine_kind;
+                record_active_engine(kind);
+                return Ok((nodes, kind, true));
+            }
+            cache.remove(&hwnd_u64);
+        }
+    }
+
+    let (nodes, engine_kind) =
+        recognize_window_text_nodes_with_engine(rgba, width, height, window_bounds)?;
+
+    // Only cache PP-OCRv5 results (never cache temporary WinRT cold-start fallback).
+    if engine_kind != WindowsOcrEngineKind::WinRt {
+        let mut cache = window_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= WINDOW_OCR_CACHE_MAX {
+            cache.retain(|_, v| v.cached_at.elapsed() <= WINDOW_OCR_CACHE_TTL);
+            if cache.len() >= WINDOW_OCR_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            hwnd_u64,
+            CachedWindowOcr {
+                width,
+                height,
+                bounds_key: bkey,
+                frame_hash,
+                engine_kind,
+                nodes: nodes.clone(),
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    Ok((nodes, engine_kind, false))
 }

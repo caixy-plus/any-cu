@@ -610,6 +610,78 @@ pub fn map_det_box_to_window_rect(b: &DetBox, img_w: u32, img_h: u32, window_bou
     }
 }
 
+/// Computes a fast 64-bit strided FNV-1a signature over an RGBA8 frame (sub-millisecond on 4K)
+/// so unchanged windows skip redundant OCR inference completely.
+pub fn compute_frame_hash64(rgba: &[u8], width: u32, height: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, v: u64| {
+        *hash ^= v;
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, u64::from(width));
+    mix(&mut h, u64::from(height));
+
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let len = rgba.len().min(expected);
+    if len < 4 {
+        return h;
+    }
+    // Sample roughly ~8,000 pixels across the frame (stride in pixels * 4 bytes).
+    let total_px = len / 4;
+    let px_stride = (total_px / 8192).max(1);
+    let byte_stride = px_stride * 4;
+    let mut off = 0usize;
+    while off + 4 <= len {
+        let px = u32::from_le_bytes([rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]);
+        mix(&mut h, u64::from(px));
+        off += byte_stride;
+    }
+    h
+}
+
+/// Computes a fast 64-bit FNV-1a signature of a cropped text box's pixels (`cw`, `ch`, sampled RGB)
+/// so unchanged UI labels/lines across dynamic windows skip `rec` ONNX inference.
+pub fn compute_det_box_hash64(rgba: &[u8], img_w: u32, img_h: u32, b: &DetBox) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, v: u64| {
+        *hash ^= v;
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    if img_w == 0 || img_h == 0 {
+        return h;
+    }
+    let cx = b.x.min(img_w.saturating_sub(1)) as usize;
+    let cy = b.y.min(img_h.saturating_sub(1)) as usize;
+    let cw = b.width.clamp(1, img_w - cx as u32) as usize;
+    let ch = b.height.clamp(1, img_h - cy as u32) as usize;
+    mix(&mut h, cw as u64);
+    mix(&mut h, ch as u64);
+
+    let stride = (img_w as usize) * 4;
+    if rgba.len() < (cy + ch).saturating_mul(stride) {
+        return h;
+    }
+    let y_step = (ch / 8).max(1);
+    let x_step = (cw / 32).max(1);
+    let mut y = cy;
+    while y < cy + ch {
+        let row_base = y * stride;
+        let mut x = cx;
+        while x < cx + cw {
+            let off = row_base + x * 4;
+            let rgb = u32::from(rgba[off])
+                | (u32::from(rgba[off + 1]) << 8)
+                | (u32::from(rgba[off + 2]) << 16);
+            mix(&mut h, u64::from(rgb));
+            x += x_step;
+        }
+        y += y_step;
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +843,27 @@ mod tests {
         // Unused batch slot 1 remains zeroed.
         let sample1_offset = 3 * 48 * 320;
         assert_eq!(rec.tensor[sample1_offset], 0.0);
+    }
+
+    #[test]
+    fn frame_and_box_hashes_detect_pixel_edits() {
+        let mut rgba = vec![42u8; 200 * 100 * 4];
+        let b = DetBox {
+            x: 20,
+            y: 20,
+            width: 40,
+            height: 16,
+            score: 0.9,
+        };
+        let fh1 = compute_frame_hash64(&rgba, 200, 100);
+        let bh1 = compute_det_box_hash64(&rgba, 200, 100, &b);
+        assert_eq!(fh1, compute_frame_hash64(&rgba, 200, 100));
+        assert_eq!(bh1, compute_det_box_hash64(&rgba, 200, 100, &b));
+
+        // Mutate a pixel inside `b` -> both frame and box hashes change.
+        let off = (20 * 200 + 20) * 4;
+        rgba[off] = 200;
+        assert_ne!(fh1, compute_frame_hash64(&rgba, 200, 100));
+        assert_ne!(bh1, compute_det_box_hash64(&rgba, 200, 100, &b));
     }
 }

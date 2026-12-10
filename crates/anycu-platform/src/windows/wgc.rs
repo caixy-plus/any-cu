@@ -147,6 +147,7 @@ pub struct WgcBurstStreamPool {
     ctx: Mutex<Option<D3dContext>>,
     d3d_io_lock: Mutex<()>,
     slots: Mutex<HashMap<u64, ActiveWgcSlot>>,
+    failed_cooldown: Mutex<HashMap<u64, Instant>>,
     reaper_running: Arc<AtomicBool>,
 }
 
@@ -157,6 +158,7 @@ impl WgcBurstStreamPool {
             ctx: Mutex::new(None),
             d3d_io_lock: Mutex::new(()),
             slots: Mutex::new(HashMap::new()),
+            failed_cooldown: Mutex::new(HashMap::new()),
             reaper_running: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -241,6 +243,17 @@ impl WgcBurstStreamPool {
         hwnd_u64: u64,
         max_width: Option<u32>,
     ) -> Result<(Arc<Vec<u8>>, u32, u32), PlatformError> {
+        {
+            let mut cd = self.failed_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&until) = cd.get(&hwnd_u64) {
+                if Instant::now() < until {
+                    return Err(PlatformError::Internal(
+                        "WGC in cooldown; using PrintWindow".into(),
+                    ));
+                }
+                cd.remove(&hwnd_u64);
+            }
+        }
         let hwnd = hwnd_from_u64(hwnd_u64)?;
         if unsafe { IsIconic(hwnd) }.as_bool() {
             return Err(PlatformError::WindowMinimized);
@@ -283,26 +296,28 @@ impl WgcBurstStreamPool {
             self.spawn_reaper_if_needed();
         }
 
-        // Pull newest pending GPU frame (poll up to 80ms cleanly on first cold frame).
-        let frame_res = {
-            let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get(&hwnd_u64)
-                .ok_or_else(|| PlatformError::NotFound("WGC slot closed".into()))?;
-            let mut polled = slot.pool.TryGetNextFrame().ok();
-            if polled.is_none() && slot.latest.is_none() {
-                for _ in 0..16 {
-                    std::thread::sleep(Duration::from_millis(5));
-                    if let Ok(fr) = slot.pool.TryGetNextFrame() {
-                        polled = Some(fr);
-                        break;
-                    }
-                }
+        // Poll without holding `self.slots.lock()` across `sleep` so concurrent windows never stall.
+        let mut polled_frame = None;
+        let mut cached_latest = None;
+        for attempt in 0..11 {
+            let (polled, latest) = {
+                let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                let slot = guard
+                    .get(&hwnd_u64)
+                    .ok_or_else(|| PlatformError::NotFound("WGC slot closed".into()))?;
+                (slot.pool.TryGetNextFrame().ok(), slot.latest.clone())
+            };
+            if polled.is_some() || latest.is_some() {
+                polled_frame = polled;
+                cached_latest = latest;
+                break;
             }
-            (polled, slot.latest.clone())
-        };
+            if attempt < 10 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
-        let raw_frame = match frame_res {
+        let raw_frame = match (polled_frame, cached_latest) {
             (Some(winrt_frame), _) => {
                 let surface = winrt_frame.Surface().map_err(|e| {
                     PlatformError::Internal(format!("WGC frame.Surface failed: {e}"))
@@ -329,8 +344,21 @@ impl WgcBurstStreamPool {
             }
             (None, Some(cached)) => cached,
             (None, None) => {
+                if let Some(dead) = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&hwnd_u64)
+                {
+                    dead.close();
+                }
+                let mut cd = self.failed_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+                if cd.len() >= 128 {
+                    cd.clear();
+                }
+                cd.insert(hwnd_u64, Instant::now() + Duration::from_secs(10));
                 return Err(PlatformError::Internal(
-                    "WGC frame not ready within 80ms".into(),
+                    "WGC frame not ready within 50ms".into(),
                 ));
             }
         };
@@ -488,10 +516,11 @@ pub fn capture_burst_or_fallback_rgba(
         let ratio = f64::from(max_w) / f64::from(w);
         let nw = max_w.max(2);
         let nh = ((f64::from(h) * ratio).round() as u32).max(2);
-        if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba.clone()) {
+        if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba) {
             let scaled = imageops::resize(&img, nw, nh, imageops::FilterType::Triangle);
             return Ok((Arc::new(scaled.into_raw()), nw, nh));
         }
+        return Err(PlatformError::Internal("invalid PrintWindow RGBA buffer".into()));
     }
     Ok((Arc::new(rgba), w, h))
 }

@@ -1,6 +1,7 @@
 //! Windows `PP-OCRv5 Mobile` (ONNX) persistent inference runtime via `ort`
 //! with DirectML hardware acceleration and automatic CPU fallback.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -14,9 +15,9 @@ use ort::value::Tensor;
 use crate::PlatformError;
 use crate::ppocr_logic::{
     DEFAULT_DET_BOX_THRESH, DEFAULT_DET_MAX_SIDE, DEFAULT_DET_THRESH, DEFAULT_DET_UNCLIP_RATIO,
-    DEFAULT_REC_MAX_WIDTH, DetBox, decode_ctc_batch_probs, map_det_box_to_window_rect,
-    parse_ppocrv5_dict, postprocess_det_prob_map, preprocess_det_rgba, preprocess_rec_batch,
-    preprocess_rec_batch_fixed, rec_target_width,
+    DEFAULT_REC_MAX_WIDTH, DetBox, compute_det_box_hash64, decode_ctc_batch_probs,
+    map_det_box_to_window_rect, parse_ppocrv5_dict, postprocess_det_prob_map, preprocess_det_rgba,
+    preprocess_rec_batch, preprocess_rec_batch_fixed, rec_target_width,
 };
 use crate::windows::ocr_models::{PpOcrAssetPaths, ensure_assets_downloaded_sync, verified_assets_if_ready};
 use crate::windows_logic::deduplicate_ocr_lines;
@@ -27,6 +28,7 @@ const DML_NARROW_WIDTH: usize = 320;
 const DML_WIDE_BATCH: usize = 8;
 const DML_WIDE_WIDTH: usize = 768;
 const REC_SCORE_THRESH: f32 = 0.50;
+const BOX_REC_CACHE_MAX_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -76,6 +78,7 @@ struct PpOcrRuntime {
     rec_sessions: RecSessions,
     dict: Vec<String>,
     engine_kind: WindowsOcrEngineKind,
+    box_rec_cache: HashMap<u64, (String, f32)>,
 }
 
 fn runtime_cell() -> &'static Mutex<Option<PpOcrRuntime>> {
@@ -189,6 +192,7 @@ fn init_runtime_for_mode(
         rec_sessions,
         dict,
         engine_kind,
+        box_rec_cache: HashMap::with_capacity(256),
     })
 }
 
@@ -224,8 +228,9 @@ impl PpOcrRuntime {
         width: u32,
         height: u32,
         window_bounds: Rect,
+        use_box_cache: bool,
     ) -> Result<Vec<UiNode>, PlatformError> {
-        self.recognize_rgba_with_timings(rgba, width, height, window_bounds)
+        self.recognize_rgba_with_timings(rgba, width, height, window_bounds, use_box_cache)
             .map(|(nodes, _)| nodes)
     }
 
@@ -235,6 +240,7 @@ impl PpOcrRuntime {
         width: u32,
         height: u32,
         window_bounds: Rect,
+        use_box_cache: bool,
     ) -> Result<(Vec<UiNode>, PpOcrStageTimings), PlatformError> {
         let mut timings = PpOcrStageTimings::default();
 
@@ -268,7 +274,7 @@ impl PpOcrRuntime {
         timings.det_ort_ms = t_det_ort.elapsed().as_millis();
 
         let t_det_post = std::time::Instant::now();
-        let mut boxes = postprocess_det_prob_map(
+        let boxes = postprocess_det_prob_map(
             prob_slice,
             map_w,
             map_h,
@@ -286,11 +292,33 @@ impl PpOcrRuntime {
         }
 
         let mut raw_lines = Vec::with_capacity(boxes.len());
+        let mut pending_boxes: Vec<(DetBox, u64)> = Vec::with_capacity(boxes.len());
+        if use_box_cache {
+            for &b in &boxes {
+                let bh = compute_det_box_hash64(rgba, width, height, &b);
+                if let Some((text, score)) = self.box_rec_cache.get(&bh) {
+                    if !text.is_empty() && *score >= REC_SCORE_THRESH {
+                        let rect = map_det_box_to_window_rect(&b, width, height, window_bounds);
+                        raw_lines.push((text.clone(), rect));
+                    }
+                } else {
+                    pending_boxes.push((b, bh));
+                }
+            }
+        } else {
+            for &b in &boxes {
+                pending_boxes.push((b, 0));
+            }
+        }
+
+        let dict = &self.dict;
+        let box_cache = &mut self.box_rec_cache;
         let run_rec_batch = |session: &mut Session,
-                             chunk: &[DetBox],
+                             chunk: &[(DetBox, u64)],
                              rec_in: crate::ppocr_logic::RecBatchInput,
                              timings: &mut PpOcrStageTimings,
-                             raw_lines: &mut Vec<(String, Rect)>|
+                             raw_lines: &mut Vec<(String, Rect)>,
+                             box_cache: &mut HashMap<u64, (String, f32)>|
          -> Result<(), PlatformError> {
             timings.rec_batches += 1;
             timings.max_rec_w = timings.max_rec_w.max(rec_in.width);
@@ -320,8 +348,14 @@ impl PpOcrRuntime {
             timings.num_classes = timings.num_classes.max(num_classes);
 
             let t_ctc = std::time::Instant::now();
-            let decoded = decode_ctc_batch_probs(probs, out_b, seq_len, num_classes, &self.dict);
-            for (det_box, (text, score)) in chunk.iter().zip(decoded) {
+            let decoded = decode_ctc_batch_probs(probs, out_b, seq_len, num_classes, dict);
+            for ((det_box, bh), (text, score)) in chunk.iter().zip(decoded) {
+                if use_box_cache {
+                    if box_cache.len() >= BOX_REC_CACHE_MAX_ENTRIES {
+                        box_cache.clear();
+                    }
+                    box_cache.insert(*bh, (text.clone(), score));
+                }
                 if text.is_empty() || score < REC_SCORE_THRESH {
                     continue;
                 }
@@ -332,64 +366,73 @@ impl PpOcrRuntime {
             Ok(())
         };
 
-        match &mut self.rec_sessions {
-            RecSessions::DirectMlBuckets { narrow, wide } => {
-                let mut narrow_boxes = Vec::new();
-                let mut wide_boxes = Vec::new();
-                for &b in &boxes {
-                    if rec_target_width(&b, DML_WIDE_WIDTH as u32) <= DML_NARROW_WIDTH as u32 {
-                        narrow_boxes.push(b);
-                    } else {
-                        wide_boxes.push(b);
+        if !pending_boxes.is_empty() {
+            match &mut self.rec_sessions {
+                RecSessions::DirectMlBuckets { narrow, wide } => {
+                    let mut narrow_boxes = Vec::new();
+                    let mut wide_boxes = Vec::new();
+                    for &(b, bh) in &pending_boxes {
+                        if rec_target_width(&b, DML_WIDE_WIDTH as u32) <= DML_NARROW_WIDTH as u32 {
+                            narrow_boxes.push((b, bh));
+                        } else {
+                            wide_boxes.push((b, bh));
+                        }
+                    }
+                    for chunk in narrow_boxes.chunks(DML_NARROW_BATCH) {
+                        let t_rec_pre = std::time::Instant::now();
+                        let det_chunk: Vec<DetBox> = chunk.iter().map(|(b, _)| *b).collect();
+                        let Some(rec_in) = preprocess_rec_batch_fixed(
+                            rgba,
+                            width,
+                            height,
+                            &det_chunk,
+                            DML_NARROW_BATCH,
+                            DML_NARROW_WIDTH,
+                        ) else {
+                            continue;
+                        };
+                        timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
+                        run_rec_batch(narrow, chunk, rec_in, &mut timings, &mut raw_lines, box_cache)?;
+                    }
+                    for chunk in wide_boxes.chunks(DML_WIDE_BATCH) {
+                        let t_rec_pre = std::time::Instant::now();
+                        let det_chunk: Vec<DetBox> = chunk.iter().map(|(b, _)| *b).collect();
+                        let Some(rec_in) = preprocess_rec_batch_fixed(
+                            rgba,
+                            width,
+                            height,
+                            &det_chunk,
+                            DML_WIDE_BATCH,
+                            DML_WIDE_WIDTH,
+                        ) else {
+                            continue;
+                        };
+                        timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
+                        run_rec_batch(wide, chunk, rec_in, &mut timings, &mut raw_lines, box_cache)?;
                     }
                 }
-                for chunk in narrow_boxes.chunks(DML_NARROW_BATCH) {
-                    let t_rec_pre = std::time::Instant::now();
-                    let Some(rec_in) = preprocess_rec_batch_fixed(
-                        rgba,
-                        width,
-                        height,
-                        chunk,
-                        DML_NARROW_BATCH,
-                        DML_NARROW_WIDTH,
-                    ) else {
-                        continue;
-                    };
-                    timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
-                    run_rec_batch(narrow, chunk, rec_in, &mut timings, &mut raw_lines)?;
-                }
-                for chunk in wide_boxes.chunks(DML_WIDE_BATCH) {
-                    let t_rec_pre = std::time::Instant::now();
-                    let Some(rec_in) = preprocess_rec_batch_fixed(
-                        rgba,
-                        width,
-                        height,
-                        chunk,
-                        DML_WIDE_BATCH,
-                        DML_WIDE_WIDTH,
-                    ) else {
-                        continue;
-                    };
-                    timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
-                    run_rec_batch(wide, chunk, rec_in, &mut timings, &mut raw_lines)?;
-                }
-            }
-            RecSessions::CpuDynamic(session) => {
-                // Group crops of similar aspect ratios together to minimize right-side batch padding.
-                boxes.sort_by(|a, b| {
-                    let ar_a = f64::from(a.width) / f64::from(a.height.max(1));
-                    let ar_b = f64::from(b.width) / f64::from(b.height.max(1));
-                    ar_a.total_cmp(&ar_b)
-                });
-                for chunk in boxes.chunks(CPU_REC_BATCH_SIZE) {
-                    let t_rec_pre = std::time::Instant::now();
-                    let Some(rec_in) =
-                        preprocess_rec_batch(rgba, width, height, chunk, DEFAULT_REC_MAX_WIDTH)
-                    else {
-                        continue;
-                    };
-                    timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
-                    run_rec_batch(session, chunk, rec_in, &mut timings, &mut raw_lines)?;
+                RecSessions::CpuDynamic(session) => {
+                    // Group crops of similar aspect ratios together to minimize right-side batch padding.
+                    pending_boxes.sort_by(|(a, _), (b, _)| {
+                        let ar_a = f64::from(a.width) / f64::from(a.height.max(1));
+                        let ar_b = f64::from(b.width) / f64::from(b.height.max(1));
+                        ar_a.total_cmp(&ar_b)
+                    });
+                    for chunk in pending_boxes.chunks(CPU_REC_BATCH_SIZE) {
+                        let t_rec_pre = std::time::Instant::now();
+                        let det_chunk: Vec<DetBox> = chunk.iter().map(|(b, _)| *b).collect();
+                        let Some(rec_in) = preprocess_rec_batch(
+                            rgba,
+                            width,
+                            height,
+                            &det_chunk,
+                            DEFAULT_REC_MAX_WIDTH,
+                        ) else {
+                            continue;
+                        };
+                        timings.rec_pre_ms += t_rec_pre.elapsed().as_millis();
+                        run_rec_batch(session, chunk, rec_in, &mut timings, &mut raw_lines, box_cache)?;
+                    }
                 }
             }
         }
@@ -437,7 +480,7 @@ pub fn try_recognize_with_ppocr(
     }
     let rt = guard.as_mut()?;
     let kind = rt.engine_kind;
-    match rt.recognize_rgba(rgba, width, height, window_bounds) {
+    match rt.recognize_rgba(rgba, width, height, window_bounds, true) {
         Ok(nodes) => {
             record_active_engine(kind);
             Some(Ok((nodes, kind)))
@@ -489,7 +532,7 @@ pub fn benchmark_ppocr_mode(
         for _ in 0..iters {
             let t0 = std::time::Instant::now();
             let (nodes, timings) =
-                rt.recognize_rgba_with_timings(rgba, width, height, window_bounds)?;
+                rt.recognize_rgba_with_timings(rgba, width, height, window_bounds, false)?;
             results.push((t0.elapsed().as_millis(), timings));
             last_nodes = nodes;
         }

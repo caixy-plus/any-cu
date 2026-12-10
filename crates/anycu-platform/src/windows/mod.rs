@@ -409,13 +409,13 @@ pub fn execute_sync(
                 }
                 return Err(PlatformError::ScreenLocked);
             }
-            let before = wgc::capture_burst_or_fallback_rgba(window_id, Some(640), true)
+            let before = wgc::capture_burst_or_fallback_rgba(window_id, None, true)
                 .ok()
                 .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
             let note = win32::post_scroll(window_id, pt, sx, sy)?;
             if let Some(prev_sig) = before {
                 std::thread::sleep(std::time::Duration::from_millis(45));
-                let after = wgc::capture_burst_or_fallback_rgba(window_id, Some(640), true)
+                let after = wgc::capture_burst_or_fallback_rgba(window_id, None, true)
                     .ok()
                     .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
                 let changed = after

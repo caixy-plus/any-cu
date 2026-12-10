@@ -152,6 +152,7 @@ unsafe extern "system" fn enum_child_match_proc(hwnd: HWND, lparam: LPARAM) -> B
         }
     }
     if contains
+        && cls != "Intermediate D3D Window"
         && state
             .best_child_at_pt
             .is_none_or(|(best_area, _)| area < best_area)
@@ -1053,28 +1054,6 @@ pub fn observe_window_with_options_sync(
 ) -> Result<DesktopObserveData, PlatformError> {
     ensure_per_monitor_v2_dpi_awareness();
     let locked = is_workstation_locked();
-    let mut ax_ms: Option<u64> = None;
-    let mut tree = if matches!(
-        mode,
-        anycu_core::ObservationMode::Tree | anycu_core::ObservationMode::Full
-    ) {
-        let t_ax = Instant::now();
-        let res = super::uia::observe_uia_tree(hwnd_u64)?;
-        ax_ms = Some(t_ax.elapsed().as_millis() as u64);
-        Some(res)
-    } else {
-        None
-    };
-
-    let want_auto_ocr = !locked
-        && tree.is_some()
-        && match (mode, options.include_ocr) {
-            (anycu_core::ObservationMode::Tree, Some(true)) => true,
-            (anycu_core::ObservationMode::Full, Some(false)) => false,
-            (anycu_core::ObservationMode::Full, _) => true,
-            _ => false,
-        };
-    let need_rgba = include_raw_rgba || want_auto_ocr;
     let max_width = if crop.is_none() && options.fast_jpeg {
         Some(1280)
     } else if crop.is_none() {
@@ -1082,25 +1061,31 @@ pub fn observe_window_with_options_sync(
     } else {
         None
     };
+    let want_auto_ocr = !locked
+        && match (mode, options.include_ocr) {
+            (anycu_core::ObservationMode::Tree, Some(true)) => true,
+            (anycu_core::ObservationMode::Full, Some(false)) => false,
+            (anycu_core::ObservationMode::Full, _) => true,
+            _ => false,
+        };
+    let need_rgba = include_raw_rgba || want_auto_ocr;
 
-    let t_cap = Instant::now();
+    let mut ax_ms: Option<u64> = None;
+    let mut capture_ms: Option<u64> = None;
+    let mut tree: Option<UiTree> = None;
     let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
-        anycu_core::ObservationMode::Tree => {
-            if want_auto_ocr
-                && let Ok((rgba_arc, w, h)) =
-                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1600), allow_wgc)
-            {
-                let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
-                (None, None, Some(buf), w, h)
-            } else {
-                (None, None, None, 0, 0)
-            }
-        }
-        anycu_core::ObservationMode::Full => {
-            if locked {
-                (None, None, None, 0, 0)
-            } else {
-                match super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)
+        anycu_core::ObservationMode::Full if !locked => {
+            let (tree_res, cap_res, t_ax_done, t_cap_done) = std::thread::scope(|s| {
+                let ax_h = s.spawn(|| {
+                    let t0 = Instant::now();
+                    let r = super::uia::observe_uia_tree(hwnd_u64);
+                    (r, t0.elapsed().as_millis() as u64)
+                });
+                let cap_h = s.spawn(|| {
+                    let t0 = Instant::now();
+                    let r = super::wgc::capture_burst_or_fallback_rgba(
+                        hwnd_u64, max_width, allow_wgc,
+                    )
                     .and_then(|(rgba_arc, w, h)| {
                         super::wgc::encode_rgba_with_options(
                             rgba_arc,
@@ -1110,23 +1095,62 @@ pub fn observe_window_with_options_sync(
                             need_rgba,
                             options.fast_jpeg,
                         )
-                    }) {
-                    Ok(cap) => (
+                    });
+                    (r, t0.elapsed().as_millis() as u64)
+                });
+                let (tr, ax_d) = ax_h.join().map_err(|_| {
+                    PlatformError::Internal("UIA observe thread panicked".into())
+                })?;
+                let (cr, cap_d) = cap_h.join().map_err(|_| {
+                    PlatformError::Internal("capture thread panicked".into())
+                })?;
+                Ok::<_, PlatformError>((tr, cr, ax_d, cap_d))
+            })?;
+            ax_ms = Some(t_ax_done);
+            tree = Some(tree_res?);
+            match cap_res {
+                Ok(cap) => {
+                    if cap.width > 0 && cap.height > 0 {
+                        capture_ms = Some(t_cap_done);
+                    }
+                    (
                         Some(cap.bytes),
                         Some(cap.mime.to_string()),
                         cap.raw_rgba,
                         cap.width,
                         cap.height,
-                    ),
-                    Err(e) if tree.is_some() => {
-                        tracing::debug!("WGC/PrintWindow fallback during full observe: {e}");
-                        (None, None, None, 0, 0)
-                    }
-                    Err(e) => return Err(e),
+                    )
+                }
+                Err(e) => {
+                    tracing::debug!("WGC/PrintWindow fallback during full observe: {e}");
+                    (None, None, None, 0, 0)
                 }
             }
         }
+        anycu_core::ObservationMode::Full => {
+            let t_ax = Instant::now();
+            tree = Some(super::uia::observe_uia_tree(hwnd_u64)?);
+            ax_ms = Some(t_ax.elapsed().as_millis() as u64);
+            (None, None, None, 0, 0)
+        }
+        anycu_core::ObservationMode::Tree => {
+            let t_ax = Instant::now();
+            tree = Some(super::uia::observe_uia_tree(hwnd_u64)?);
+            ax_ms = Some(t_ax.elapsed().as_millis() as u64);
+            let t_cap = Instant::now();
+            if want_auto_ocr
+                && let Ok((rgba_arc, w, h)) =
+                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1600), allow_wgc)
+            {
+                capture_ms = Some(t_cap.elapsed().as_millis() as u64);
+                let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
+                (None, None, Some(buf), w, h)
+            } else {
+                (None, None, None, 0, 0)
+            }
+        }
         anycu_core::ObservationMode::Image => {
+            let t_cap = Instant::now();
             let (rgba_arc, w, h) =
                 super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
             let cap = super::wgc::encode_rgba_with_options(
@@ -1137,6 +1161,7 @@ pub fn observe_window_with_options_sync(
                 include_raw_rgba,
                 options.fast_jpeg,
             )?;
+            capture_ms = Some(t_cap.elapsed().as_millis() as u64);
             (
                 Some(cap.bytes),
                 Some(cap.mime.to_string()),
@@ -1146,14 +1171,10 @@ pub fn observe_window_with_options_sync(
             )
         }
     };
-    let capture_ms = if width > 0 && height > 0 {
-        Some(t_cap.elapsed().as_millis() as u64)
-    } else {
-        None
-    };
 
     let mut ocr_ms: Option<u64> = None;
     let mut ocr_nodes_count = 0usize;
+    let mut ocr_cached = false;
 
     if want_auto_ocr
         && let (Some(t), Some(rgba)) = (tree.as_mut(), rgba_bytes.as_deref())
@@ -1180,11 +1201,14 @@ pub fn observe_window_with_options_sync(
                 None => base,
             };
             let t_ocr = Instant::now();
-            if let Ok((ocr_nodes, engine_kind)) =
-                super::ocr::recognize_window_text_nodes_with_engine(rgba, width, height, ocr_bounds)
+            if let Ok((ocr_nodes, engine_kind, was_cached)) =
+                super::ocr::recognize_window_text_nodes_cached(
+                    hwnd_u64, rgba, width, height, ocr_bounds,
+                )
             {
                 ocr_ms = Some(t_ocr.elapsed().as_millis() as u64);
                 ocr_nodes_count = ocr_nodes.len();
+                ocr_cached = was_cached;
                 if !ocr_nodes.is_empty() {
                     append_ocr_group(t, ocr_nodes, engine_kind.as_str());
                 }
@@ -1214,7 +1238,7 @@ pub fn observe_window_with_options_sync(
             capture_ms,
             ocr_ms,
             ocr_nodes: ocr_nodes_count,
-            ocr_cached: false,
+            ocr_cached,
         }),
     })
 }
