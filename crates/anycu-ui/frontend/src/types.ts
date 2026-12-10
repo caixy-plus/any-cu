@@ -90,6 +90,7 @@ export interface HudSnapshot {
 
 export interface BootstrapState {
   is_macos: boolean;
+  current_version: string;
   exe_path: string;
   ipc_socket: string;
   paused: boolean;
@@ -126,6 +127,29 @@ export interface PreviewFramePayload {
   height: number;
   png_base64: string;
   highlight_norm: Rect | null;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string | null;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+  checksums_url: string | null;
+  expected_sha256: string | null;
+}
+
+export interface UpdateApplyResult {
+  updated: boolean;
+  from_version: string;
+  to_version: string;
+  installed_path: string | null;
+  restart_required: boolean;
+  message: string;
 }
 
 export function channelBadge(channel: ChannelKind | null | undefined): string {

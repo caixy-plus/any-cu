@@ -2,6 +2,7 @@ pub mod audit;
 pub mod engine;
 pub mod ipc;
 pub mod preview;
+pub mod updater;
 
 pub use audit::{
     AuditEntry, ObserveStageTimings, ObserveStats, default_audit_log_path,

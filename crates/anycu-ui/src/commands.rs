@@ -64,6 +64,7 @@ impl From<DetectedBrowserSummary> for BrowserSummaryDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapState {
     pub is_macos: bool,
+    pub current_version: String,
     pub exe_path: String,
     pub ipc_socket: String,
     pub paused: bool,
@@ -483,6 +484,7 @@ pub fn get_bootstrap_state(state: State<'_, AppUiState>) -> BootstrapState {
         .snapshot();
     BootstrapState {
         is_macos: cfg!(target_os = "macos"),
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
         exe_path,
         ipc_socket,
         paused: hud_snap.paused,
@@ -769,4 +771,25 @@ pub fn trigger_curtain_relock(app: AppHandle<Wry>, state: State<'_, AppUiState>)
         .engine
         .spawn_dispatch(DaemonRequest::SetPrivacyCurtain { enabled: false });
     let _ = anycu_platform::wake::lock_screen_immediate();
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<anycu_daemon::updater::UpdateCheckResult, String> {
+    anycu_daemon::updater::check_for_updates().await
+}
+
+#[tauri::command]
+pub async fn install_update() -> Result<anycu_daemon::updater::UpdateApplyResult, String> {
+    let check = anycu_daemon::updater::check_for_updates().await?;
+    anycu_daemon::updater::download_and_install_update(&check, false).await
+}
+
+#[tauri::command]
+pub fn restart_app(app: AppHandle<Wry>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?;
+    std::process::Command::new(&exe)
+        .spawn()
+        .map_err(|e| format!("failed to relaunch {}: {e}", exe.display()))?;
+    app.exit(0);
+    Ok(())
 }

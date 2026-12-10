@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  checkForUpdates,
   connectNativeBrowser,
   copyText,
   emergencyStop,
   getBootstrapState,
   hideDashboard,
+  installUpdate,
   launchStealthBrowser,
   listenEvent,
   openPermissionGuide,
@@ -14,9 +16,12 @@ import {
   probePermission,
   recheckPermissions,
   refreshTargets,
+  restartApp,
   setPrivacyCurtain,
   togglePause,
   type HudSnapshot,
+  type UpdateApplyResult,
+  type UpdateCheckResult,
 } from "../api";
 import type {
   BrowserActionResult,
@@ -50,7 +55,13 @@ export function DashboardApp({
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [tabSlideClass, setTabSlideClass] = useState("");
   const [isMacOs, setIsMacOs] = useState(true);
+  const [currentVersion, setCurrentVersion] = useState("0.1.5");
   const [exePath, setExePath] = useState("anycu");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateApplyResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [ipcSocket, setIpcSocket] = useState("~/.anycu/anycu.sock");
   const [paused, setPaused] = useState(false);
   const [privacyCurtainActive, setPrivacyCurtainActive] = useState(false);
@@ -118,12 +129,63 @@ export function DashboardApp({
       .finally(() => setLoadingTargets(false));
   }, []);
 
+  const handleCheckUpdates = useCallback(
+    (manual = true) => {
+      setCheckingUpdate(true);
+      setUpdateError(null);
+      checkForUpdates()
+        .then((res) => {
+          setUpdateInfo(res);
+          if (manual) {
+            showNotice(
+              res.update_available
+                ? `发现新版本 v${res.latest_version}`
+                : `当前已是最新版本 v${res.current_version}`
+            );
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (manual) {
+            setUpdateError(msg);
+            showNotice(`检查更新失败: ${msg}`);
+          }
+        })
+        .finally(() => setCheckingUpdate(false));
+    },
+    [showNotice]
+  );
+
+  const handleInstallUpdate = useCallback(() => {
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    installUpdate()
+      .then((res) => {
+        setUpdateResult(res);
+        showNotice(res.updated ? `已更新至 v${res.to_version}，点击重启生效` : res.message);
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdateError(msg);
+        showNotice(`更新失败: ${msg}`);
+      })
+      .finally(() => setInstallingUpdate(false));
+  }, [showNotice]);
+
+  const handleRestartApp = useCallback(() => {
+    restartApp().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showNotice(`重启失败: ${msg}`);
+    });
+  }, [showNotice]);
+
   useEffect(() => {
     let mounted = true;
     getBootstrapState()
       .then((boot) => {
         if (!mounted) return;
         setIsMacOs(boot.is_macos);
+        setCurrentVersion(boot.current_version);
         setExePath(boot.exe_path);
         setIpcSocket(boot.ipc_socket);
         setPaused(boot.paused);
@@ -137,6 +199,7 @@ export function DashboardApp({
       .catch(() => {});
 
     handleRefreshTargets();
+    handleCheckUpdates(false);
 
     const unlisteners: (() => void)[] = [];
     listenEvent<HudSnapshot>("anycu://hud-status", (payload) => {
@@ -159,12 +222,16 @@ export function DashboardApp({
       }
     }).then((fn) => unlisteners.push(fn));
 
+    listenEvent<unknown>("anycu://trigger-update-check", () => {
+      handleCheckUpdates(true);
+    }).then((fn) => unlisteners.push(fn));
+
     return () => {
       mounted = false;
       unlisteners.forEach((fn) => fn());
       noticeTimerRef.current.forEach((t) => window.clearTimeout(t));
     };
-  }, [handleRefreshTargets, switchTab]);
+  }, [handleCheckUpdates, handleRefreshTargets, switchTab]);
 
   const filteredTargets = useMemo(() => {
     return targets.filter((t) => {
@@ -436,14 +503,23 @@ export function DashboardApp({
           {activeTab === "overview" && (
             <OverviewTab
               isMacos={isMacOs}
+              currentVersion={currentVersion}
               paused={paused}
               privacyCurtain={privacyCurtainActive}
               permissions={permissions}
               browsers={browsers}
               targetsCount={targets.length}
               recentRows={recentRows}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
+              updateResult={updateResult}
+              updateError={updateError}
               onTogglePrivacyCurtain={handleTogglePrivacyCurtain}
               onSwitchTab={switchTab}
+              onCheckUpdates={() => handleCheckUpdates(true)}
+              onInstallUpdate={handleInstallUpdate}
+              onRestartApp={handleRestartApp}
             />
           )}
           {activeTab === "permissions" && (

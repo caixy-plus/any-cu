@@ -1,22 +1,33 @@
-import { ChevronRight, Shield, ShieldCheck } from "lucide-react";
+import { ArrowUpCircle, ChevronRight, RefreshCw, RotateCw, Shield, ShieldCheck } from "lucide-react";
 import type {
   DashboardTab,
   DetectedBrowserSummary,
   RecentActionRow,
   SystemPermissionsReport,
+  UpdateApplyResult,
+  UpdateCheckResult,
 } from "../types";
 import { channelBadge } from "../types";
 
 interface OverviewTabProps {
   isMacos?: boolean;
+  currentVersion: string;
   paused: boolean;
   privacyCurtain: boolean;
   permissions: SystemPermissionsReport;
   browsers: DetectedBrowserSummary[];
   targetsCount: number;
   recentRows: RecentActionRow[];
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  updateResult: UpdateApplyResult | null;
+  updateError: string | null;
   onTogglePrivacyCurtain: (enabled: boolean) => void;
   onSwitchTab: (tab: DashboardTab) => void;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
+  onRestartApp: () => void;
 }
 
 const INVARIANTS = [
@@ -29,14 +40,23 @@ const INVARIANTS = [
 
 export function OverviewTab({
   isMacos = false,
+  currentVersion,
   paused,
   privacyCurtain,
   permissions,
   browsers,
   targetsCount,
   recentRows,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
+  updateResult,
+  updateError,
   onTogglePrivacyCurtain,
   onSwitchTab,
+  onCheckUpdates,
+  onInstallUpdate,
+  onRestartApp,
 }: OverviewTabProps) {
   const missingCount = permissions.items.filter(
     (i) =>
@@ -181,6 +201,88 @@ export function OverviewTab({
               }`}
             />
           </button>
+        </section>
+
+        {/* Software Version & Self-Update Card */}
+        <section className="flex items-center justify-between gap-[12px] rounded-[12px] border border-black/[0.07] bg-white px-[14px] py-[11px] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <div className="flex min-w-0 items-center gap-[10px]">
+            <div
+              className={`flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] ${
+                updateResult?.updated
+                  ? "bg-[#dcfce7] text-[#15803d]"
+                  : updateInfo?.update_available
+                    ? "bg-[#eff6ff] text-[#0a66ff]"
+                    : "bg-[#f1f5f9] text-[#475569]"
+              }`}
+            >
+              <ArrowUpCircle className="h-[15px] w-[15px]" />
+            </div>
+            <div className="flex min-w-0 flex-col gap-[1px]">
+              <div className="flex items-center gap-[6px]">
+                <span className="text-[13px] font-medium text-[#0f172a]">
+                  软件版本与更新 · v{currentVersion}
+                </span>
+                {updateResult?.updated ? (
+                  <span className="rounded-full bg-[#dcfce7] px-[6px] py-[1px] text-[10px] font-medium text-[#15803d]">
+                    v{updateResult.to_version} 已就绪
+                  </span>
+                ) : updateInfo?.update_available ? (
+                  <span className="rounded-full bg-[#eff6ff] px-[6px] py-[1px] text-[10px] font-medium text-[#0a66ff]">
+                    新版本 v{updateInfo.latest_version}
+                  </span>
+                ) : updateInfo ? (
+                  <span className="rounded-full bg-[#f0fdf4] px-[6px] py-[1px] text-[10px] font-medium text-[#15803d]">
+                    已是最新
+                  </span>
+                ) : null}
+              </div>
+              <span className="truncate text-[11px] text-[#64748b]">
+                {updateError
+                  ? `检查失败：${updateError}`
+                  : updateResult?.updated
+                    ? `${updateResult.message}，重启后生效`
+                    : updateInfo?.update_available
+                      ? `GitHub Release v${updateInfo.latest_version}（SHA-256 校验更新）`
+                      : "自动检查 GitHub Releases · 支持 SHA-256 校验替换"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-[6px]">
+            {updateResult?.updated ? (
+              <button
+                type="button"
+                onClick={onRestartApp}
+                className="inline-flex cursor-pointer items-center gap-[4px] rounded-[7px] bg-[#16a34a] px-[10px] py-[5px] text-[11.5px] font-medium text-white transition hover:bg-[#15803d]"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span>重启生效</span>
+              </button>
+            ) : (
+              <>
+                {updateInfo?.update_available && (
+                  <button
+                    type="button"
+                    disabled={installingUpdate}
+                    onClick={onInstallUpdate}
+                    className="inline-flex cursor-pointer items-center gap-[4px] rounded-[7px] bg-[#0a66ff] px-[10px] py-[5px] text-[11.5px] font-medium text-white transition hover:bg-[#0052d9] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                    <span>{installingUpdate ? "更新中..." : "立即更新"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={onCheckUpdates}
+                  className="inline-flex cursor-pointer items-center gap-[4px] rounded-[7px] border border-black/[0.08] bg-[#f8fafc] px-[10px] py-[5px] text-[11.5px] font-medium text-[#1e293b] transition hover:bg-[#eef2f7] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-[#64748b] ${checkingUpdate ? "animate-spin" : ""}`} />
+                  <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+                </button>
+              </>
+            )}
+          </div>
         </section>
 
         {/* Recent Action Receipts */}

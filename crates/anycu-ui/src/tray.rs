@@ -2,7 +2,7 @@ use anycu_core::{DaemonRequest, HudStateKind, SystemPermissionsReport};
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use crate::commands;
 
@@ -144,6 +144,14 @@ pub fn init_tray(
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let item_check_updates = MenuItem::with_id(
+        app,
+        "check_updates",
+        "检查更新...",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_quit = MenuItem::with_id(app, "quit", "退出 anyCu", true, None::<&str>)
         .map_err(|e| e.to_string())?;
 
@@ -164,6 +172,7 @@ pub fn init_tray(
         .item(&sep1)
         .item(&item_perm_summary)
         .item(&item_mcp_config)
+        .item(&item_check_updates)
         .item(&sep2)
         .item(&item_quit)
         .build()
@@ -207,6 +216,12 @@ pub fn init_tray(
                 }
                 "perm_summary" => commands::open_or_focus_dashboard(app, Some("permissions")),
                 "mcp_config" => commands::open_or_focus_dashboard(app, Some("mcp")),
+                "check_updates" => {
+                    commands::open_or_focus_dashboard(app, Some("overview"));
+                    if let Some(win) = app.get_webview_window("dashboard") {
+                        let _ = win.emit("anycu://trigger-update-check", ());
+                    }
+                }
                 "quit" => app.exit(0),
                 _ => {}
             }

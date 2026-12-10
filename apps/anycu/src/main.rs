@@ -53,6 +53,15 @@ enum Commands {
         #[arg(long, default_value_t = 3)]
         runs: usize,
     },
+    /// Check for new GitHub Releases and self-update the anycu binary (SHA-256 verified)
+    Update {
+        /// Only check for updates without downloading or installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already on the same version
+        #[arg(long)]
+        force: bool,
+    },
     /// Optional macOS L3 LockScreenGuardian (`AuthorizationPlugin`) helper
     LockHelper {
         #[command(subcommand)]
@@ -78,6 +87,7 @@ enum LockHelperAction {
 fn main() {
     #[cfg(target_os = "windows")]
     anycu_platform::windows::win32::ensure_per_monitor_v2_dpi_awareness();
+    anycu_daemon::updater::cleanup_stale_old_binary();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -130,6 +140,7 @@ fn main() {
         Some(Commands::InstallMcp { client }) => run_install_mcp(&client),
         Some(Commands::InitOcr) => run_init_ocr(),
         Some(Commands::BenchOcr { image, runs }) => run_bench_ocr(&image, runs),
+        Some(Commands::Update { check, force }) => run_update(check, force),
         Some(Commands::LockHelper { action }) => run_lock_helper(action),
     }
 }
@@ -194,6 +205,30 @@ fn run_doctor() {
     println!("  OS / Arch       : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
     println!("  Zero-Hijack     : ENFORCED (NO_GLOBAL_HID_INJECTION, NO_VIRTUAL_CURSOR_OVERLAY)");
     println!("  IPC Socket      : {} ({})", default_ipc_socket_path().display(), if ipc_live { "running" } else { "idle" });
+    let upd_status = rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            anycu_daemon::updater::check_for_updates(),
+        )
+        .await
+    });
+    match upd_status {
+        Ok(Ok(info)) if info.update_available => {
+            println!(
+                "  Version Check   : v{} -> v{} available (run `anycu update` | {})",
+                info.current_version, info.latest_version, info.release_url
+            );
+        }
+        Ok(Ok(info)) => {
+            println!("  Version Check   : v{} (up to date)", info.current_version);
+        }
+        Ok(Err(e)) => {
+            println!("  Version Check   : v{} (check skipped: {e})", env!("CARGO_PKG_VERSION"));
+        }
+        Err(_) => {
+            println!("  Version Check   : v{} (check skipped: timed out)", env!("CARGO_PKG_VERSION"));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -591,6 +626,59 @@ fn run_init_ocr() {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         println!("init-ocr is only required on Windows.");
+    }
+}
+
+fn run_update(check_only: bool, force: bool) {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    println!("Checking for anyCu updates (current: v{})...", env!("CARGO_PKG_VERSION"));
+    let check = match rt.block_on(anycu_daemon::updater::check_for_updates()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("anycu update check failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("  Current Version : v{}", check.current_version);
+    println!("  Latest Release  : v{}", check.latest_version);
+    println!("  Release URL     : {}", check.release_url);
+    if let Some(ref asset) = check.asset_name {
+        let size_kb = check.asset_size.unwrap_or(0) / 1024;
+        println!("  Platform Asset  : {asset} ({size_kb} KB)");
+    } else {
+        println!(
+            "  Platform Asset  : (none for {}/{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+
+    if check.update_available {
+        println!("  Status          : update available (v{} -> v{})", check.current_version, check.latest_version);
+    } else {
+        println!("  Status          : up to date");
+    }
+
+    if check_only || (!check.update_available && !force) {
+        return;
+    }
+
+    println!("Downloading and verifying SHA-256 checksum...");
+    match rt.block_on(anycu_daemon::updater::download_and_install_update(&check, force)) {
+        Ok(res) => {
+            println!("Update complete: {}", res.message);
+            if let Some(ref p) = res.installed_path {
+                println!("  Installed Path  : {p}");
+            }
+            if res.restart_required {
+                println!("Please restart any running `anycu` daemon/GUI process to use the new version.");
+            }
+        }
+        Err(e) => {
+            eprintln!("anycu update failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

@@ -73,6 +73,9 @@ pub fn run_gui_app(engine: Arc<AnyCuEngine>, open_dashboard_on_start: bool) {
             commands::hide_dashboard,
             commands::set_privacy_curtain,
             commands::trigger_curtain_relock,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::restart_app,
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]

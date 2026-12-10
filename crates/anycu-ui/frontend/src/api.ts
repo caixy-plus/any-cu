@@ -11,6 +11,8 @@ import type {
   SystemPermissionsReport,
   TargetId,
   TargetsPayload,
+  UpdateApplyResult,
+  UpdateCheckResult,
 } from "./types";
 
 function isTauriRuntime(): boolean {
@@ -21,6 +23,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       is_macos: true,
+      current_version: "0.1.5",
       exe_path: "/usr/local/bin/anycu",
       ipc_socket: "~/.anycu/anycu.sock",
       paused: false,
@@ -137,6 +140,33 @@ export async function triggerCurtainRelock(): Promise<void> {
   await invoke("trigger_curtain_relock");
 }
 
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: "0.1.5",
+      latest_version: "0.1.5",
+      update_available: false,
+      release_url: "https://github.com/caixy-plus/any-cu/releases",
+      release_notes: "",
+      published_at: null,
+      asset_name: null,
+      asset_url: null,
+      asset_size: null,
+      checksums_url: null,
+      expected_sha256: null,
+    };
+  }
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function installUpdate(): Promise<UpdateApplyResult> {
+  return invoke<UpdateApplyResult>("install_update");
+}
+
+export async function restartApp(): Promise<void> {
+  await invoke("restart_app");
+}
+
 export async function listenEvent<T>(
   name: string,
   handler: (payload: T) => void
@@ -147,4 +177,4 @@ export async function listenEvent<T>(
   return listen<T>(name, (ev) => handler(ev.payload));
 }
 
-export type { HudSnapshot, PreviewFramePayload };
+export type { HudSnapshot, PreviewFramePayload, UpdateApplyResult, UpdateCheckResult };
