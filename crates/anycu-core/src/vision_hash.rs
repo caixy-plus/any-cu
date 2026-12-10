@@ -51,7 +51,7 @@ pub fn compute_grid_signature(rgba: &[u8], width: u32, height: u32) -> Option<Gr
                 }
                 y += y_step;
             }
-            luma[gy * 16 + gx] = if cnt > 0 { (acc / cnt) as u8 } else { 0 };
+            luma[gy * 16 + gx] = acc.checked_div(cnt).unwrap_or(0) as u8;
         }
     }
 

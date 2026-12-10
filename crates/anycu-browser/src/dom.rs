@@ -128,10 +128,8 @@ fn convert_node(
 
     for prop in &raw.properties {
         match prop.name.as_str() {
-            "disabled" => {
-                if prop.value.as_bool_opt() == Some(true) {
-                    enabled = false;
-                }
+            "disabled" if prop.value.as_bool_opt() == Some(true) => {
+                enabled = false;
             }
             "focused" => {
                 focused = prop.value.as_bool_opt() == Some(true);

@@ -4,11 +4,10 @@
 //! Zero runtime/FFI dependencies so every stage is unit-tested on all operating systems.
 
 use anycu_core::Rect;
-use image::{ImageBuffer, Rgba, imageops};
 
-pub const DEFAULT_DET_MAX_SIDE: u32 = 1280;
+pub const DEFAULT_DET_MAX_SIDE: u32 = 960;
 pub const REC_TARGET_HEIGHT: u32 = 48;
-pub const DEFAULT_REC_MAX_WIDTH: u32 = 640;
+pub const DEFAULT_REC_MAX_WIDTH: u32 = 960;
 pub const DEFAULT_DET_THRESH: f32 = 0.30;
 pub const DEFAULT_DET_BOX_THRESH: f32 = 0.55;
 pub const DEFAULT_DET_UNCLIP_RATIO: f32 = 1.5;
@@ -74,17 +73,6 @@ pub fn preprocess_det_rgba(
     let pad_w = resized_w.div_ceil(32).max(1) * 32;
     let pad_h = resized_h.div_ceil(32).max(1) * 32;
 
-    let src_img: ImageBuffer<Rgba<u8>, &[u8]> =
-        ImageBuffer::from_raw(width, height, &rgba[..expected])?;
-    let resized_owned;
-    let src_slice: &[u8] = if resized_w == width && resized_h == height {
-        &rgba[..expected]
-    } else {
-        resized_owned =
-            imageops::resize(&src_img, resized_w, resized_h, imageops::FilterType::Triangle);
-        resized_owned.as_raw()
-    };
-
     let plane = (pad_w as usize) * (pad_h as usize);
     let mut tensor = vec![0.0f32; 3 * plane];
     let (ch_b, rest) = tensor.split_at_mut(plane);
@@ -93,18 +81,83 @@ pub fn preprocess_det_rgba(
     let rw = resized_w as usize;
     let rh = resized_h as usize;
     let pw = pad_w as usize;
+    let scale_b = 1.0 / (255.0 * DET_STD_BGR[0]);
+    let bias_b = -DET_MEAN_BGR[0] / DET_STD_BGR[0];
+    let scale_g = 1.0 / (255.0 * DET_STD_BGR[1]);
+    let bias_g = -DET_MEAN_BGR[1] / DET_STD_BGR[1];
+    let scale_r = 1.0 / (255.0 * DET_STD_BGR[2]);
+    let bias_r = -DET_MEAN_BGR[2] / DET_STD_BGR[2];
 
-    for y in 0..rh {
-        let row_src = &src_slice[y * rw * 4..(y + 1) * rw * 4];
-        let dst_row = y * pw;
-        for (x, px) in row_src.chunks_exact(4).enumerate() {
-            let b = f32::from(px[2]) / 255.0;
-            let g = f32::from(px[1]) / 255.0;
-            let r = f32::from(px[0]) / 255.0;
-            let idx = dst_row + x;
-            ch_b[idx] = (b - DET_MEAN_BGR[0]) / DET_STD_BGR[0];
-            ch_g[idx] = (g - DET_MEAN_BGR[1]) / DET_STD_BGR[1];
-            ch_r[idx] = (r - DET_MEAN_BGR[2]) / DET_STD_BGR[2];
+    if resized_w == width && resized_h == height {
+        let src_slice = &rgba[..expected];
+        for y in 0..rh {
+            let row_src = &src_slice[y * rw * 4..(y + 1) * rw * 4];
+            let dst_row = y * pw;
+            for (x, px) in row_src.chunks_exact(4).enumerate() {
+                let idx = dst_row + x;
+                ch_b[idx] = f32::from(px[2]) * scale_b + bias_b;
+                ch_g[idx] = f32::from(px[1]) * scale_g + bias_g;
+                ch_r[idx] = f32::from(px[0]) * scale_r + bias_r;
+            }
+        }
+    } else {
+        let src_w = width as usize;
+        let src_h = height as usize;
+        let sx_ratio = (src_w as f32) / (rw as f32);
+        let sy_ratio = (src_h as f32) / (rh as f32);
+
+        // Precompute horizontal sampling indices and weights once for all rows.
+        let mut x0s = Vec::with_capacity(rw);
+        let mut x1s = Vec::with_capacity(rw);
+        let mut xws = Vec::with_capacity(rw);
+        for x in 0..rw {
+            let gx = ((x as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = gx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            x0s.push(x0 * 4);
+            x1s.push(x1 * 4);
+            xws.push(gx - (x0 as f32));
+        }
+
+        let src_stride = src_w * 4;
+        for y in 0..rh {
+            let gy = ((y as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, (src_h - 1) as f32);
+            let y0 = gy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = gy - (y0 as f32);
+            let row0 = &rgba[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &rgba[y1 * src_stride..(y1 + 1) * src_stride];
+            let dst_row = y * pw;
+            let wy0 = 1.0 - wy;
+
+            for x in 0..rw {
+                let o0 = x0s[x];
+                let o1 = x1s[x];
+                let wx = xws[x];
+                let wx0 = 1.0 - wx;
+                let w00 = wy0 * wx0;
+                let w01 = wy0 * wx;
+                let w10 = wy * wx0;
+                let w11 = wy * wx;
+
+                let r = f32::from(row0[o0]) * w00
+                    + f32::from(row0[o1]) * w01
+                    + f32::from(row1[o0]) * w10
+                    + f32::from(row1[o1]) * w11;
+                let g = f32::from(row0[o0 + 1]) * w00
+                    + f32::from(row0[o1 + 1]) * w01
+                    + f32::from(row1[o0 + 1]) * w10
+                    + f32::from(row1[o1 + 1]) * w11;
+                let b = f32::from(row0[o0 + 2]) * w00
+                    + f32::from(row0[o1 + 2]) * w01
+                    + f32::from(row1[o0 + 2]) * w10
+                    + f32::from(row1[o1 + 2]) * w11;
+
+                let idx = dst_row + x;
+                ch_b[idx] = b * scale_b + bias_b;
+                ch_g[idx] = g * scale_g + bias_g;
+                ch_r[idx] = r * scale_r + bias_r;
+            }
         }
     }
 
@@ -264,6 +317,108 @@ pub fn postprocess_det_prob_map(
     boxes
 }
 
+/// Computes the aspect-preserved recognition width at `REC_TARGET_HEIGHT` (48px), clamped to `[8, max_rec_w]`.
+pub fn rec_target_width(b: &DetBox, max_rec_w: u32) -> u32 {
+    ((f64::from(b.width.max(1)) / f64::from(b.height.max(1))) * f64::from(REC_TARGET_HEIGHT))
+        .round()
+        .clamp(8.0, f64::from(max_rec_w)) as u32
+}
+
+/// Samples a single text box directly from an RGBA8 frame using bilinear interpolation into a
+/// `[3, 48, stride_w]` NCHW BGR slice normalized to `[-1.0, 1.0]`.
+fn fill_rec_sample_bilinear(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    b: &DetBox,
+    draw_w: u32,
+    stride_w: usize,
+    sample: &mut [f32],
+) {
+    let cx = b.x.min(img_w.saturating_sub(1)) as usize;
+    let cy = b.y.min(img_h.saturating_sub(1)) as usize;
+    let cw = b.width.clamp(1, img_w - cx as u32) as usize;
+    let ch = b.height.clamp(1, img_h - cy as u32) as usize;
+
+    let dw = (draw_w as usize).clamp(1, stride_w);
+    let rh_us = REC_TARGET_HEIGHT as usize;
+    let plane = rh_us * stride_w;
+    let (ch_b, rest) = sample.split_at_mut(plane);
+    let (ch_g, ch_r) = rest.split_at_mut(plane);
+
+    let img_stride = (img_w as usize) * 4;
+    let sx_ratio = (cw as f32) / (dw as f32);
+    let sy_ratio = (ch as f32) / (rh_us as f32);
+    let max_cx = cx + cw - 1;
+    let max_cy = cy + ch - 1;
+
+    let mut x0s = [0usize; 1024];
+    let mut x1s = [0usize; 1024];
+    let mut xws = [0.0f32; 1024];
+    let mut x0_dyn = Vec::new();
+    let mut x1_dyn = Vec::new();
+    let mut xw_dyn = Vec::new();
+
+    let (rx0, rx1, rxw) = if dw <= x0s.len() {
+        (&mut x0s[..dw], &mut x1s[..dw], &mut xws[..dw])
+    } else {
+        x0_dyn.resize(dw, 0);
+        x1_dyn.resize(dw, 0);
+        xw_dyn.resize(dw, 0.0);
+        (&mut x0_dyn[..], &mut x1_dyn[..], &mut xw_dyn[..])
+    };
+
+    for x in 0..dw {
+        let gx = (cx as f32 + (x as f32 + 0.5) * sx_ratio - 0.5).clamp(cx as f32, max_cx as f32);
+        let x0 = gx.floor() as usize;
+        let x1 = (x0 + 1).min(max_cx);
+        rx0[x] = x0 * 4;
+        rx1[x] = x1 * 4;
+        rxw[x] = gx - (x0 as f32);
+    }
+
+    let inv_norm = 1.0f32 / 127.5f32;
+    for y in 0..rh_us {
+        let gy = (cy as f32 + (y as f32 + 0.5) * sy_ratio - 0.5).clamp(cy as f32, max_cy as f32);
+        let y0 = gy.floor() as usize;
+        let y1 = (y0 + 1).min(max_cy);
+        let wy = gy - (y0 as f32);
+        let wy0 = 1.0 - wy;
+        let row0 = &rgba[y0 * img_stride..(y0 + 1) * img_stride];
+        let row1 = &rgba[y1 * img_stride..(y1 + 1) * img_stride];
+        let dst_row = y * stride_w;
+
+        for x in 0..dw {
+            let o0 = rx0[x];
+            let o1 = rx1[x];
+            let wx = rxw[x];
+            let wx0 = 1.0 - wx;
+            let w00 = wy0 * wx0;
+            let w01 = wy0 * wx;
+            let w10 = wy * wx0;
+            let w11 = wy * wx;
+
+            let r = f32::from(row0[o0]) * w00
+                + f32::from(row0[o1]) * w01
+                + f32::from(row1[o0]) * w10
+                + f32::from(row1[o1]) * w11;
+            let g = f32::from(row0[o0 + 1]) * w00
+                + f32::from(row0[o1 + 1]) * w01
+                + f32::from(row1[o0 + 1]) * w10
+                + f32::from(row1[o1 + 1]) * w11;
+            let b = f32::from(row0[o0 + 2]) * w00
+                + f32::from(row0[o1 + 2]) * w01
+                + f32::from(row1[o0 + 2]) * w10
+                + f32::from(row1[o1 + 2]) * w11;
+
+            let idx = dst_row + x;
+            ch_b[idx] = b * inv_norm - 1.0;
+            ch_g[idx] = g * inv_norm - 1.0;
+            ch_r[idx] = r * inv_norm - 1.0;
+        }
+    }
+}
+
 /// Prepares a batched NCHW BGR tensor for `PP-OCRv5_mobile_rec` (height fixed at 48px,
 /// aspect-preserved dynamic width right-padded to the batch max, normalized `(px/127.5)-1.0`).
 pub fn preprocess_rec_batch(
@@ -284,10 +439,7 @@ pub fn preprocess_rec_batch(
     let mut target_widths = Vec::with_capacity(boxes.len());
     let mut max_w = 16u32;
     for b in boxes {
-        let rw = ((f64::from(b.width.max(1)) / f64::from(b.height.max(1)))
-            * f64::from(REC_TARGET_HEIGHT))
-        .round()
-        .clamp(8.0, f64::from(max_rec_w)) as u32;
+        let rw = rec_target_width(b, max_rec_w);
         max_w = max_w.max(rw);
         target_widths.push(rw);
     }
@@ -297,42 +449,12 @@ pub fn preprocess_rec_batch(
     let rh_us = REC_TARGET_HEIGHT as usize;
     let batch = boxes.len();
     let sample_stride = 3 * rh_us * bw_us;
-    let plane = rh_us * bw_us;
 
     let mut tensor = vec![0.0f32; batch * sample_stride];
-    let img_stride = (img_w as usize) * 4;
-
     for (bi, (b, &rw)) in boxes.iter().zip(target_widths.iter()).enumerate() {
-        let cx = b.x.min(img_w.saturating_sub(1));
-        let cy = b.y.min(img_h.saturating_sub(1));
-        let cw = b.width.clamp(1, img_w - cx);
-        let ch = b.height.clamp(1, img_h - cy);
-        let mut crop_buf = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
-        let row_bytes = (cw as usize) * 4;
-        for row in cy..(cy + ch) {
-            let start = (row as usize) * img_stride + (cx as usize) * 4;
-            crop_buf.extend_from_slice(&rgba[start..start + row_bytes]);
-        }
-        let crop: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(cw, ch, crop_buf)?;
         let draw_w = rw.min(bw_us as u32).max(1);
-        let resized = imageops::resize(&crop, draw_w, REC_TARGET_HEIGHT, imageops::FilterType::Triangle);
-        let raw = resized.as_raw();
-
         let sample = &mut tensor[bi * sample_stride..(bi + 1) * sample_stride];
-        let (ch_b, rest) = sample.split_at_mut(plane);
-        let (ch_g, ch_r) = rest.split_at_mut(plane);
-
-        let dw = draw_w as usize;
-        for y in 0..rh_us {
-            let src_row = &raw[y * dw * 4..(y + 1) * dw * 4];
-            let dst_row = y * bw_us;
-            for (x, px) in src_row.chunks_exact(4).enumerate() {
-                let idx = dst_row + x;
-                ch_b[idx] = f32::from(px[2]) / 127.5 - 1.0;
-                ch_g[idx] = f32::from(px[1]) / 127.5 - 1.0;
-                ch_r[idx] = f32::from(px[0]) / 127.5 - 1.0;
-            }
-        }
+        fill_rec_sample_bilinear(rgba, img_w, img_h, b, draw_w, bw_us, sample);
     }
 
     Some(RecBatchInput {
@@ -340,6 +462,43 @@ pub fn preprocess_rec_batch(
         batch,
         height: rh_us,
         width: bw_us,
+    })
+}
+
+/// Prepares a fixed-shape NCHW BGR tensor `[fixed_batch, 3, 48, fixed_width]` for DirectML
+/// so every session invocation uses an invariant tensor shape without GPU shader recompilation.
+pub fn preprocess_rec_batch_fixed(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    boxes: &[DetBox],
+    fixed_batch: usize,
+    fixed_width: usize,
+) -> Option<RecBatchInput> {
+    if boxes.is_empty() || fixed_batch == 0 || fixed_width < 16 || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let expected = (img_w as usize).checked_mul(img_h as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+
+    let rh_us = REC_TARGET_HEIGHT as usize;
+    let sample_stride = 3 * rh_us * fixed_width;
+    let mut tensor = vec![0.0f32; fixed_batch * sample_stride];
+    let max_w_u32 = u32::try_from(fixed_width).unwrap_or(u32::MAX);
+
+    for (bi, b) in boxes.iter().take(fixed_batch).enumerate() {
+        let draw_w = rec_target_width(b, max_w_u32).min(max_w_u32).max(1);
+        let sample = &mut tensor[bi * sample_stride..(bi + 1) * sample_stride];
+        fill_rec_sample_bilinear(rgba, img_w, img_h, b, draw_w, fixed_width, sample);
+    }
+
+    Some(RecBatchInput {
+        tensor,
+        batch: fixed_batch,
+        height: rh_us,
+        width: fixed_width,
     })
 }
 
@@ -351,15 +510,13 @@ pub fn parse_ppocrv5_dict(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Performs greedy CTC decoding on `[batch, seq_len, num_classes]` probability/logit slices.
-/// Index `0` is blank; indices `1..=dict.len()` map to dictionary characters; index `dict.len() + 1`
-/// (if present in model head) maps to space `" "`.
-pub fn decode_ctc_batch(
+fn decode_ctc_batch_impl(
     preds: &[f32],
     batch: usize,
     seq_len: usize,
     num_classes: usize,
     dict: &[String],
+    assume_probs: bool,
 ) -> Vec<(String, f32)> {
     if batch == 0 || seq_len == 0 || num_classes == 0 || preds.len() < batch * seq_len * num_classes
     {
@@ -376,14 +533,22 @@ pub fn decode_ctc_batch(
         for t in 0..seq_len {
             let off = (b * seq_len + t) * num_classes;
             let step = &preds[off..off + num_classes];
-            let mut best_idx = 0usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for (c, &val) in step.iter().enumerate() {
-                if val > best_val {
-                    best_val = val;
-                    best_idx = c;
+            let (best_idx, best_val) = if assume_probs && step[0] > 0.5 {
+                (0usize, step[0])
+            } else {
+                let mut idx = 0usize;
+                let mut best = f32::NEG_INFINITY;
+                for (c, &val) in step.iter().enumerate() {
+                    if val > best {
+                        best = val;
+                        idx = c;
+                        if assume_probs && val > 0.5 {
+                            break;
+                        }
+                    }
                 }
-            }
+                (idx, best)
+            };
 
             if best_idx > 0 && prev_idx != Some(best_idx) {
                 if let Some(ch) = dict.get(best_idx - 1) {
@@ -405,6 +570,31 @@ pub fn decode_ctc_batch(
         out.push((text.trim().to_string(), avg));
     }
     out
+}
+
+/// Performs greedy CTC decoding on `[batch, seq_len, num_classes]` probability/logit slices.
+/// Index `0` is blank; indices `1..=dict.len()` map to dictionary characters; index `dict.len() + 1`
+/// (if present in model head) maps to space `" "`.
+pub fn decode_ctc_batch(
+    preds: &[f32],
+    batch: usize,
+    seq_len: usize,
+    num_classes: usize,
+    dict: &[String],
+) -> Vec<(String, f32)> {
+    decode_ctc_batch_impl(preds, batch, seq_len, num_classes, dict, false)
+}
+
+/// Fast greedy CTC decoding for post-Softmax probability outputs (`sum == 1.0`), short-circuiting
+/// blank timesteps (`step[0] > 0.5`) and high-confidence tokens (`val > 0.5`) in O(1)/early-exit.
+pub fn decode_ctc_batch_probs(
+    preds: &[f32],
+    batch: usize,
+    seq_len: usize,
+    num_classes: usize,
+    dict: &[String],
+) -> Vec<(String, f32)> {
+    decode_ctc_batch_impl(preds, batch, seq_len, num_classes, dict, true)
 }
 
 /// Maps a detection box in original image pixel space `[0..img_w, 0..img_h]`
@@ -550,5 +740,36 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, "测试_anyCu");
         assert!(decoded[0].1 > 0.9);
+
+        // Probability fast-path must yield identical output for valid probability distributions.
+        let mut prob_preds = vec![0.004f32; seq.len() * num_classes];
+        for (t, &cls) in seq.iter().enumerate() {
+            prob_preds[t * num_classes + cls] = 0.96;
+        }
+        let decoded_fast = decode_ctc_batch_probs(&prob_preds, 1, seq.len(), num_classes, &dict);
+        assert_eq!(decoded_fast, decoded);
+    }
+
+    #[test]
+    fn rec_preprocess_fixed_pads_batch_slots_and_width() {
+        let rgba = vec![255u8; 400 * 120 * 4];
+        let boxes = vec![DetBox {
+            x: 10,
+            y: 10,
+            width: 80,
+            height: 20,
+            score: 0.9,
+        }];
+        let rec = preprocess_rec_batch_fixed(&rgba, 400, 120, &boxes, 4, 320).unwrap();
+        assert_eq!(rec.batch, 4);
+        assert_eq!(rec.height, 48);
+        assert_eq!(rec.width, 320);
+        assert_eq!(rec.tensor.len(), 4 * 3 * 48 * 320);
+        // Sample 0 active pixel normalized to +1.0; right-padded pixel stays 0.0.
+        assert!((rec.tensor[0] - 1.0).abs() < 1e-4);
+        assert_eq!(rec.tensor[210], 0.0);
+        // Unused batch slot 1 remains zeroed.
+        let sample1_offset = 3 * 48 * 320;
+        assert_eq!(rec.tensor[sample1_offset], 0.0);
     }
 }

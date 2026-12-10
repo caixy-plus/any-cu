@@ -438,11 +438,8 @@ fn format_bottleneck_digest(entries: &[AuditEntry]) -> String {
 
     if ax_n > 0 || cap_n > 0 || ocr_n > 0 || enc_n > 0 || lock_n > 0 {
         let avg = |sum: u64, n: u64| -> String {
-            if n == 0 {
-                "-".into()
-            } else {
-                format!("{}ms", sum / n)
-            }
+            sum.checked_div(n)
+                .map_or_else(|| "-".into(), |v| format!("{v}ms"))
         };
         let _ = writeln!(
             out,
@@ -619,34 +616,53 @@ fn run_bench_ocr(image: &std::path::Path, runs: usize) {
 
     #[cfg(target_os = "windows")]
     {
-        match anycu_platform::windows::ppocr::warm_up_ppocr_sync() {
-            Ok((kind, _)) => {
-                let mut total_ms = 0u128;
-                let mut last_nodes = Vec::new();
-                for idx in 0..iters {
-                    let t0 = std::time::Instant::now();
-                    let (nodes, _) = anycu_platform::windows::ocr::recognize_window_text_nodes_with_engine(
-                        &rgba, width, height, bounds,
-                    )
-                    .expect("ppocr run");
-                    let ms = t0.elapsed().as_millis();
-                    if idx > 0 || iters == 1 {
-                        total_ms += ms;
+        for use_dml in [true, false] {
+            let label = if use_dml { "pp-ocrv5-dml" } else { "pp-ocrv5-cpu" };
+            match anycu_platform::windows::ppocr::benchmark_ppocr_mode(
+                &rgba, width, height, bounds, use_dml, iters,
+            ) {
+                Ok(report) => {
+                    let kind = report.engine_kind;
+                    let runs_out = report.runs;
+                    let last_nodes = report.nodes;
+                    let mut warm_sum = 0u128;
+                    let mut warm_cnt = 0u128;
+                    for (idx, (ms, st)) in runs_out.iter().enumerate() {
+                        if idx > 0 || iters == 1 {
+                            warm_sum += *ms;
+                            warm_cnt += 1;
+                        }
+                        println!(
+                            "  [{}] run {}: {}ms ({} lines) [det_pre={}ms det_ort={}ms det_post={}ms rec_pre={}ms rec_ort={}ms rec_ctc={}ms | boxes={} batches={} max_rec_w={} seq={} cls={}]",
+                            kind.as_str(),
+                            idx + 1,
+                            ms,
+                            last_nodes.len(),
+                            st.det_pre_ms,
+                            st.det_ort_ms,
+                            st.det_post_ms,
+                            st.rec_pre_ms,
+                            st.rec_ort_ms,
+                            st.rec_ctc_ms,
+                            st.box_count,
+                            st.rec_batches,
+                            st.max_rec_w,
+                            st.max_seq_len,
+                            st.num_classes,
+                        );
                     }
-                    println!("  [{}] run {}: {}ms ({} lines)", kind.as_str(), idx + 1, ms, nodes.len());
-                    last_nodes = nodes;
+                    let avg = warm_sum.checked_div(warm_cnt).unwrap_or(0);
+                    println!(
+                        "  {} avg (excl. cold warmup if runs>1): {}ms",
+                        kind.as_str(),
+                        avg
+                    );
+                    for n in last_nodes.iter().take(12) {
+                        println!("    - {}", n.name.as_deref().unwrap_or(""));
+                    }
                 }
-                let avg_div = if iters > 1 { (iters - 1) as u128 } else { 1 };
-                println!(
-                    "  {} avg (excl. cold warmup if runs>1): {}ms",
-                    kind.as_str(),
-                    total_ms / avg_div
-                );
-                for n in last_nodes.iter().take(12) {
-                    println!("    - {}", n.name.as_deref().unwrap_or(""));
-                }
+                Err(e) => eprintln!("  [{label}] unavailable ({e}); skipping."),
             }
-            Err(e) => eprintln!("PP-OCRv5 unavailable ({e}); skipping PP-OCRv5 benchmark."),
         }
 
         let t_winrt = std::time::Instant::now();
