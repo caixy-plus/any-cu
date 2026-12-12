@@ -156,10 +156,21 @@ pub enum BrowserTabAction {
         #[serde(default)]
         profile: Option<String>,
     },
-    Goto { target: TargetId, url: String },
+    Goto {
+        target: TargetId,
+        url: String,
+        #[serde(default)]
+        wait_for_settle: bool,
+        timeout_ms: Option<u64>,
+    },
     Back { target: TargetId },
     Forward { target: TargetId },
-    Reload { target: TargetId },
+    Reload {
+        target: TargetId,
+        #[serde(default)]
+        wait_for_settle: bool,
+        timeout_ms: Option<u64>,
+    },
     Close { target: TargetId },
     WaitFor {
         target: TargetId,
@@ -223,6 +234,9 @@ pub enum ActionErrorCode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionReceipt {
     pub ok: bool,
+    /// A newly opened or attached target, directly reusable by the next tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetId>,
     pub channel: ChannelKind,
     pub elapsed_ms: u64,
     pub verified: bool,
@@ -246,6 +260,7 @@ impl ActionReceipt {
     pub fn success(channel: ChannelKind, elapsed_ms: u64, verified: bool) -> Self {
         Self {
             ok: true,
+            target: None,
             channel,
             elapsed_ms,
             verified,
@@ -267,6 +282,7 @@ impl ActionReceipt {
     ) -> Self {
         Self {
             ok: false,
+            target: None,
             channel,
             elapsed_ms,
             verified: false,

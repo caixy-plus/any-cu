@@ -384,6 +384,7 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.drag({ target, from, to, screenshot_id, steps? }) // (x, y, screenshot_id) uses direct image pixels; anyCu auto-maps scaling & crop offsets",
       "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... }) // open/attach accept profile: 'isolated' (default, no prompt) | 'native' (main Chrome)",
       "- await anycu.browserEval({ target, code })",
+      "- browserTab open/attach: use res.target. goto/reload: wait_for_settle:true, timeout_ms:10000; inspect res.data.settled and res.data.timed_out.",
       "- await anycu.waitSettled(target, { min_quiet_ms?: 28, timeout_ms?: 450 })",
       "- await anycu.batch(target, steps, { settle?: true })",
       "- await anycu.savePlaybook(name, { target, steps, settle?, description? }) / await anycu.runPlaybook(name, params?, opts?)",

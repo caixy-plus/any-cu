@@ -255,8 +255,25 @@ pub async fn eval_in_existing_context(
     context_id: i64,
     expression: &str,
 ) -> Result<Value, BrowserError> {
+    eval_with_timeout(
+        client,
+        session_id,
+        context_id,
+        expression,
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+pub(crate) async fn eval_with_timeout(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    context_id: i64,
+    expression: &str,
+    timeout: Duration,
+) -> Result<Value, BrowserError> {
     let res = client
-        .send(
+        .send_with_timeout(
             "Runtime.evaluate",
             Some(json!({
                 "expression": expression,
@@ -265,6 +282,7 @@ pub async fn eval_in_existing_context(
                 "returnByValue": true,
             })),
             session_id,
+            timeout,
         )
         .await?;
 

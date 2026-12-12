@@ -2,6 +2,7 @@ pub mod actions;
 pub mod discovery;
 pub mod dom;
 pub mod manager;
+mod navigation;
 pub mod transport;
 
 pub use discovery::{

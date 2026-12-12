@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 /// CDP methods forbidden by `STEALTH_FIRST_NO_EXTENSION_DEFAULT`.
@@ -80,6 +80,19 @@ struct CdpIncomingError {
 }
 
 type PendingCdpMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, BrowserError>>>>>;
+
+// No await inside the map lock: a cancelled future must remove its waiter
+// synchronously, even if the remote renderer never responds.
+struct PendingCommand<'a>(&'a PendingCdpMap, u64);
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
 
 pub struct CdpClient {
     next_id: AtomicU64,
@@ -158,11 +171,11 @@ impl CdpClient {
                     break;
                 };
                 if let Message::Text(text) = msg {
-                    Self::handle_incoming_json(&text, &pending, &events_tx).await;
+                    Self::handle_incoming_json(&text, &pending, &events_tx);
                 }
             }
             alive_r.store(false, Ordering::Relaxed);
-            let mut map = pending.lock().await;
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
             for (_, sender) in map.drain() {
                 let _ = sender.send(Err(BrowserError::Transport("WebSocket closed".into())));
             }
@@ -221,13 +234,13 @@ impl CdpClient {
                         if let Ok(text) = std::str::from_utf8(&buf)
                             && !text.is_empty()
                         {
-                            Self::handle_incoming_json(text, &pending, &events_tx).await;
+                            Self::handle_incoming_json(text, &pending, &events_tx);
                         }
                     }
                 }
             }
             alive_r.store(false, Ordering::Relaxed);
-            let mut map = pending.lock().await;
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
             for (_, sender) in map.drain() {
                 let _ = sender.send(Err(BrowserError::Transport("CDP pipe closed".into())));
             }
@@ -236,7 +249,7 @@ impl CdpClient {
         client
     }
 
-    async fn handle_incoming_json(
+    fn handle_incoming_json(
         text: &str,
         pending: &PendingCdpMap,
         events_tx: &broadcast::Sender<CdpEvent>,
@@ -245,7 +258,11 @@ impl CdpClient {
             return;
         };
         if let Some(id) = parsed.id {
-            if let Some(tx) = pending.lock().await.remove(&id) {
+            let tx = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if let Some(tx) = tx {
                 let res = if let Some(err) = parsed.error {
                     Err(BrowserError::Protocol {
                         code: err.code,
@@ -269,12 +286,12 @@ impl CdpClient {
         self.events.subscribe()
     }
 
-    pub async fn send(
+    fn encode_command(
         &self,
         method: &str,
-        params: Option<Value>,
+        params: Option<&Value>,
         session_id: Option<&str>,
-    ) -> Result<Value, BrowserError> {
+    ) -> Result<(u64, String), BrowserError> {
         Self::check_stealth_policy(method)?;
         if !self.is_alive() {
             return Err(BrowserError::Transport("CDP connection closed".into()));
@@ -284,21 +301,78 @@ impl CdpClient {
         let payload = serde_json::to_string(&CdpOutgoing {
             id,
             method,
-            params: params.as_ref(),
+            params,
             session_id,
         })
         .map_err(|e| BrowserError::Transport(e.to_string()))?;
+        Ok((id, payload))
+    }
 
+    // Queue teardown in command order, even on cancellation. No reply waiter
+    // or additional 20s command timeout after the caller's settle deadline.
+    pub(crate) fn stop_lifecycle_events(&self, session: &str) {
+        if let Ok((_, payload)) = self.encode_command(
+            "Page.setLifecycleEventsEnabled",
+            Some(&serde_json::json!({"enabled": false})),
+            Some(session),
+        ) {
+            let _ = self.tx.send(payload);
+        }
+    }
+
+    pub async fn send(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+    ) -> Result<Value, BrowserError> {
+        self.send_with_timeout(method, params, session_id, Duration::from_secs(20))
+            .await
+    }
+
+    pub(crate) async fn send_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        let (id, payload) = self.encode_command(method, params.as_ref(), session_id)?;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let _pending = PendingCommand(&self.pending, id);
         if self.tx.send(payload).is_err() {
-            self.pending.lock().await.remove(&id);
             return Err(BrowserError::Transport("CDP writer task closed".into()));
         }
 
-        tokio::time::timeout(std::time::Duration::from_secs(20), rx)
+        tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| BrowserError::Timeout)?
             .map_err(|_| BrowserError::Transport("CDP response channel dropped".into()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_command_releases_its_waiter_without_a_reply() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = CdpClient {
+            next_id: AtomicU64::new(1),
+            tx,
+            pending: Default::default(),
+            events: broadcast::channel(1).0,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        tokio::select! {
+            _ = client.send("Page.getFrameTree", None, Some("s")) => panic!("unexpected reply"),
+            message = rx.recv() => assert!(message.is_some()),
+        }
+        assert!(client.pending.try_lock().unwrap().is_empty());
     }
 }

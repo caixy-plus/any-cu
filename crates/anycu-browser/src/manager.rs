@@ -724,6 +724,7 @@ impl BrowserManager {
         resolved_rect: Option<Rect>,
     ) -> ActionReceipt {
         let start = Instant::now();
+        let mut new_target = None;
         let res: Result<Option<Value>, BrowserError> = async {
             match req {
                 ActionRequest::Click {
@@ -893,6 +894,25 @@ impl BrowserManager {
                     let val = self.eval_in_tab_world(browser_id, tab_id, code).await?;
                     Ok(Some(val))
                 }
+                ActionRequest::BrowserTab {
+                    tab_action: BrowserTabAction::Open { url, profile },
+                } => {
+                    let target = self.open_tab_in(url, profile.as_deref()).await?;
+                    let data = json!(target);
+                    new_target = Some(target);
+                    Ok(Some(data))
+                }
+                ActionRequest::BrowserTab {
+                    tab_action: BrowserTabAction::Attach { tab_id, profile },
+                } => {
+                    let info = self.ensure_connected_profile(profile.as_deref()).await?;
+                    self.session_for_tab(&info.browser_id, tab_id).await?;
+                    new_target = Some(TargetId::BrowserTab {
+                        browser_id: info.browser_id,
+                        tab_id: tab_id.clone(),
+                    });
+                    Ok(Some(json!({ "attached": true, "tab_id": tab_id })))
+                }
                 ActionRequest::BrowserTab { tab_action } => {
                     self.handle_tab_action(tab_action, resolved_backend_node_id).await
                 }
@@ -907,6 +927,21 @@ impl BrowserManager {
         match res {
             Ok(data) => {
                 let mut receipt = ActionReceipt::success(ChannelKind::Dom, elapsed, true);
+                receipt.target = new_target;
+                if matches!(
+                    req,
+                    ActionRequest::BrowserTab {
+                        tab_action: BrowserTabAction::Goto {
+                            wait_for_settle: true,
+                            ..
+                        } | BrowserTabAction::Reload {
+                            wait_for_settle: true,
+                            ..
+                        }
+                    }
+                ) {
+                    receipt.verified = data.as_ref().is_some_and(|v| v["settled"] == true);
+                }
                 receipt.data = data;
                 receipt
             }
@@ -1029,21 +1064,19 @@ impl BrowserManager {
         resolved_backend_node_id: Option<i64>,
     ) -> Result<Option<Value>, BrowserError> {
         match tab_action {
-            BrowserTabAction::Open { url, profile } => {
-                let target = self.open_tab_in(url, profile.as_deref()).await?;
-                Ok(Some(serde_json::to_value(target).unwrap_or(Value::Null)))
-            }
-            BrowserTabAction::Attach { tab_id, profile } => {
-                let info = self.ensure_connected_profile(profile.as_deref()).await?;
-                let _ = self.session_for_tab(&info.browser_id, tab_id).await?;
-                Ok(Some(json!({ "attached": true, "tab_id": tab_id })))
-            }
             BrowserTabAction::Goto {
                 target: TargetId::BrowserTab { browser_id, tab_id },
                 url,
+                wait_for_settle,
+                timeout_ms,
             } => {
                 self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+                if *wait_for_settle {
+                    return crate::navigation::navigate(&client, &session, Some(url), *timeout_ms)
+                        .await
+                        .map(Some);
+                }
                 let res = client
                     .send("Page.navigate", Some(json!({ "url": url })), Some(&session))
                     .await?;
@@ -1067,9 +1100,16 @@ impl BrowserManager {
             }
             BrowserTabAction::Reload {
                 target: TargetId::BrowserTab { browser_id, tab_id },
+                wait_for_settle,
+                timeout_ms,
             } => {
                 self.invalidate_tab_world(browser_id, tab_id).await;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
+                if *wait_for_settle {
+                    return crate::navigation::navigate(&client, &session, None, *timeout_ms)
+                        .await
+                        .map(Some);
+                }
                 client.send("Page.reload", None, Some(&session)).await?;
                 Ok(None)
             }
@@ -1319,6 +1359,124 @@ mod tests {
         }
         assert!(!client.is_alive());
         assert_eq!(mgr.connected_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn tab_receipts_return_reusable_targets_and_never_settle_the_old_loader() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut lifecycle) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut loader = "old";
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["method"] == "Page.setLifecycleEventsEnabled" {
+                    tx.send(v["params"]["enabled"].as_bool().unwrap()).unwrap();
+                }
+                if matches!(v["method"].as_str(), Some("Page.navigate" | "Page.reload")) {
+                    // Late idle from the prior document, another tab and a subframe
+                    // must not satisfy a wait. A fast matching event may precede ACK.
+                    let mut events = vec![
+                        ("s", "main", "old"),
+                        ("other", "main", "new"),
+                        ("s", "sub", "new"),
+                    ];
+                    if v["params"]["url"] == "https://example.test/ready" {
+                        loader = "new";
+                        events.push(("s", "main", loader));
+                    }
+                    for (session, frame, id) in events {
+                        let event = json!({"method":"Page.lifecycleEvent","sessionId":session,
+                            "params":{"name":"networkIdle","frameId":frame,"loaderId":id}});
+                        ws.send(Message::Text(event.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                let result = match v["method"].as_str().unwrap() {
+                    "Target.createTarget" => json!({"targetId":"new-tab"}),
+                    "Page.getFrameTree" => {
+                        json!({"frameTree":{"frame":{"id":"main","loaderId":loader}}})
+                    }
+                    "Page.navigate" => json!({"frameId":"main","loaderId":"new"}),
+                    "Page.createIsolatedWorld" => json!({"executionContextId":1}),
+                    "Runtime.evaluate" => json!({"result":{"value":true}}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id":v["id"], "result":result});
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let mgr = BrowserManager::new();
+        mgr.browsers.lock().await.push(ConnectedBrowser {
+            browser_id: "test".into(),
+            mode: LaunchMode::NativeRealProfile,
+            client: CdpClient::connect_ws(&format!("ws://{addr}"))
+                .await
+                .unwrap(),
+            _child: None,
+            tab_sessions: HashMap::from([("new-tab".into(), "s".into())]),
+            isolated_worlds: HashMap::new(),
+        });
+        let run = async |params| {
+            let req = ActionRequest::BrowserTab {
+                tab_action: serde_json::from_value(params).unwrap(),
+            };
+            serde_json::to_value(mgr.execute_action(&req, None, None).await).unwrap()
+        };
+        let open = run(json!({"sub_action":"open","url":"about:blank","profile":"native"})).await;
+        let target = json!({"kind":"browser_tab","browser_id":"test","tab_id":"new-tab"});
+        assert_eq!(open["data"], target);
+        assert_eq!(open["target"], target);
+        let attach =
+            run(json!({"sub_action":"attach","tab_id":"new-tab","profile":"native"})).await;
+        assert_eq!(attach["target"], target);
+        assert_eq!(attach["data"]["attached"], true);
+        let goto = run(json!({"sub_action":"goto","target":target,"url":"about:blank"})).await;
+        assert_eq!(goto["data"], json!({"frameId":"main","loaderId":"new"}));
+        // Cancel after subscribing. The following navigations use the same session.
+        tokio::select! {
+            _ = run(json!({"sub_action":"reload","target":target,"wait_for_settle":true})) =>
+                panic!("reload completed before subscribing"),
+            enabled = lifecycle.recv() => assert_eq!(enabled, Some(true)),
+        }
+        let mut next_signal = async || {
+            tokio::time::timeout(Duration::from_secs(1), lifecycle.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(!next_signal().await);
+        for action in ["goto", "reload"] {
+            let r = run(
+                json!({"sub_action":action,"target":target,"url":"about:blank",
+                "wait_for_settle":true,"timeout_ms":60}),
+            )
+            .await;
+            assert_eq!(r["ok"], true);
+            assert_eq!(r["verified"], false);
+            assert_eq!(r["data"]["settled"], false);
+            assert_eq!(r["data"]["timed_out"], true);
+            assert!(next_signal().await);
+            assert!(!next_signal().await);
+        }
+        let r = run(
+            json!({"sub_action":"goto","target":target,"url":"https://example.test/ready",
+            "wait_for_settle":true,"timeout_ms":1000}),
+        )
+        .await;
+        assert_eq!(r["data"]["settled"], true);
+        assert_eq!(r["data"]["timed_out"], false);
+        assert_eq!(r["verified"], true);
+        assert!(next_signal().await);
+        assert!(!next_signal().await);
     }
 
     #[tokio::test]

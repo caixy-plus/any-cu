@@ -879,7 +879,9 @@ impl AnyCuMcpServer {
         json_result(&resp)
     }
 
-    #[tool(description = "Manage background stealth browser tabs (open, attach, goto, back, forward, reload, close, wait_for, handle_dialog, upload_file, set_download_behavior, cdp).")]
+    #[tool(
+        description = "Manage background tabs. open/attach return target. goto/reload: wait_for_settle:true waits for network and DOM quiet; check data.settled, data.timed_out."
+    )]
     async fn browser_tab(
         &self,
         Parameters(p): Parameters<BrowserTabParams>,

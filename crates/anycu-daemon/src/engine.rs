@@ -1716,7 +1716,33 @@ impl AnyCuEngine {
     }
 
     async fn handle_action(&self, req: ActionRequest, checked: Option<bool>) -> DaemonResponse {
-        if self.is_paused() {
+        // Serialize navigation before evaluating pause and policy: a queued
+        // command may have waited for the previous document to settle.
+        let paused = self.is_paused();
+        let _navigation = if !paused && let ActionRequest::BrowserTab { tab_action } = &req {
+            let target = match tab_action {
+                BrowserTabAction::Goto { target, .. }
+                | BrowserTabAction::Reload { target, .. }
+                | BrowserTabAction::Back { target }
+                | BrowserTabAction::Forward { target } => Some(target),
+                BrowserTabAction::Cdp { target, method, .. }
+                    if matches!(
+                        method.as_str(),
+                        "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry"
+                    ) =>
+                {
+                    Some(target)
+                }
+                _ => None,
+            };
+            match target {
+                Some(t) => Some(self.lock_for_target(t).await.lock_owned().await),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if paused || self.is_paused() {
             let msg = "anyCu 已被用户暂停，请在浮窗或托盘点击恢复";
             self.record_error_audit(
                 action_op_name(&req),
@@ -3303,6 +3329,50 @@ fn sanitize_note(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_navigation_observes_pause_before_dispatch() {
+        let engine = AnyCuEngine::new(
+            Arc::from(anycu_platform::create_desktop_backend()),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::BrowserTab {
+            browser_id: "test".into(),
+            tab_id: "paused".into(),
+        };
+        for tab_action in [
+            BrowserTabAction::Reload {
+                target: target.clone(),
+                wait_for_settle: true,
+                timeout_ms: None,
+            },
+            BrowserTabAction::Cdp {
+                target: target.clone(),
+                method: "Page.navigate".into(),
+                params: Some(serde_json::json!({"url":"about:blank"})),
+            },
+        ] {
+            engine.paused.store(false, Ordering::Relaxed);
+            let held = engine.lock_for_target(&target).await.lock_owned().await;
+            let queued = engine.handle_action(ActionRequest::BrowserTab { tab_action }, None);
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                _ = &mut queued => panic!("navigation bypassed an in-flight tab action"),
+                _ = std::future::ready(()) => {}
+            }
+            engine.paused.store(true, Ordering::Relaxed);
+            drop(held);
+            assert!(matches!(
+                queued.await,
+                DaemonResponse::Error {
+                    code: ActionErrorCode::PausedByUser,
+                    ..
+                }
+            ));
+        }
+    }
 
     #[test]
     fn ax_press_affinity_cache_promotes_after_two_noops_and_resets_on_ax_success() {
