@@ -252,9 +252,470 @@ pub fn main_canvas_lacks_uia_coverage(roots: &[anycu_core::UiNode], window_bound
     count_in_canvas(roots, left, top, right, bottom) < 4
 }
 
+pub const WS_POPUP_STYLE: u32 = 0x8000_0000;
+const WS_CAPTION_STYLE: u32 = 0x00c0_0000;
+const WS_THICKFRAME_STYLE: u32 = 0x0004_0000;
+pub const WS_EX_TRANSPARENT_STYLE: u32 = 0x0000_0020;
+pub const WS_EX_TOOLWINDOW_STYLE: u32 = 0x0000_0080;
+/// Maximum number of same-process popups captured per frame. Input checks all candidates.
+pub const MAX_POPUP_OVERLAYS: usize = 6;
+pub const POPUP_KEY_PREFIX: &str = "win32:popup:";
+
+pub fn validate_popup_recipient(main: u64, key: Option<&str>, live: Option<u64>) -> Option<u64> {
+    let expected = match key.and_then(|k| k.strip_prefix(POPUP_KEY_PREFIX)) {
+        Some(handle) => Some(handle.parse::<u64>().ok()?),
+        None => None,
+    };
+    (expected == live).then_some(expected.unwrap_or(main))
+}
+
+/// Plain snapshot of a Win32 top-level window used for popup overlay decisions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Win32WindowRecord {
+    pub hwnd: u64,
+    pub pid: u32,
+    /// `GW_OWNER` handle (0 when unowned).
+    pub owner: u64,
+    pub title: String,
+    pub bounds: Rect,
+    pub style: u32,
+    pub ex_style: u32,
+    pub visible: bool,
+    pub iconic: bool,
+    pub cloaked: bool,
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/// Returns true when `title` is a generic framework default rather than a real dialog caption:
+/// empty, identical to the main window title, or the process image stem (WeChat 4.x titles its
+/// `+` menu popup `Weixin` for `Weixin.exe`).
+fn is_generic_popup_title(title: &str, main_title: &str, app_stem: &str) -> bool {
+    let stem = app_stem
+        .strip_suffix(".exe")
+        .or_else(|| app_stem.strip_suffix(".EXE"))
+        .unwrap_or(app_stem);
+    title.is_empty()
+        || title == main_title
+        || (!stem.is_empty() && title.eq_ignore_ascii_case(stem))
+}
+
+/// Returns true when `cand` is a visible same-process popup / menu / dropdown drawn over `main`
+/// (e.g. WeChat 4.x `+` menu, Qt `Qt::Popup`, Chromium autofill), as opposed to an independent
+/// titled sibling window, an oversized drop-shadow helper, or a click-through overlay.
+/// `app_stem` is the owning process image name (e.g. `Weixin.exe`).
+pub fn is_same_app_popup_candidate(
+    main: &Win32WindowRecord,
+    cand: &Win32WindowRecord,
+    app_stem: &str,
+) -> bool {
+    (cand.owner == 0 || cand.owner == main.hwnd)
+        && rects_intersect(main.bounds, cand.bounds)
+        && popup_metadata_matches(main, cand, app_stem)
+}
+
+fn popup_metadata_matches(
+    main: &Win32WindowRecord,
+    cand: &Win32WindowRecord,
+    app_stem: &str,
+) -> bool {
+    if cand.hwnd == main.hwnd
+        || cand.pid != main.pid
+        || !cand.visible
+        || cand.iconic
+        || cand.cloaked
+        || cand.bounds.width < 20.0
+        || cand.bounds.height < 20.0
+        || cand.ex_style & WS_EX_TRANSPARENT_STYLE != 0
+    {
+        return false;
+    }
+    if !is_generic_popup_title(&cand.title, &main.title, app_stem) {
+        return false;
+    }
+    // Qt also sets WS_POPUP on independent, resizable WeChat windows titled "微信".
+    if cand.owner == 0
+        && (cand.style & WS_CAPTION_STYLE == WS_CAPTION_STYLE || cand.style & WS_THICKFRAME_STYLE != 0)
+    {
+        return false;
+    }
+    let popup_like = cand.owner != 0
+        || cand.style & WS_POPUP_STYLE != 0
+        || cand.ex_style & WS_EX_TOOLWINDOW_STYLE != 0;
+    if !popup_like {
+        return false;
+    }
+    let main_area = (main.bounds.width * main.bounds.height).max(1.0);
+    cand.bounds.width * cand.bounds.height < main_area * 0.65
+}
+
+/// A separately targetable owned menu may lie entirely outside its owner's screenshot.
+pub fn is_listable_owned_popup(owner: &Win32WindowRecord, cand: &Win32WindowRecord) -> bool {
+    cand.owner == owner.hwnd
+        && !owner.title.is_empty()
+        && owner.visible
+        && !owner.iconic
+        && !owner.cloaked
+        && cand.title.is_empty()
+        && popup_metadata_matches(owner, cand, "")
+}
+
+/// Filters `above_front_to_back` (top-level windows strictly above `main` in Z-order, topmost
+/// first) down to same-process popups, preserving Z-order.
+pub fn select_popup_overlays(
+    main: &Win32WindowRecord,
+    above_front_to_back: &[Win32WindowRecord],
+    app_stem: &str,
+) -> Vec<Win32WindowRecord> {
+    above_front_to_back
+        .iter()
+        .filter(|c| {
+            if c.owner == 0 || c.owner == main.hwnd {
+                return is_same_app_popup_candidate(main, c, app_stem);
+            }
+            if !rects_intersect(main.bounds, c.bounds) || !popup_metadata_matches(main, c, app_stem)
+            {
+                return false;
+            }
+            let mut owner = c.owner;
+            for _ in 0..above_front_to_back.len() {
+                let Some(parent) = above_front_to_back
+                    .iter()
+                    .find(|r| r.hwnd == owner && r.pid == main.pid)
+                else {
+                    return false;
+                };
+                if !popup_metadata_matches(main, parent, app_stem) {
+                    return false;
+                }
+                if parent.owner == main.hwnd {
+                    return true;
+                }
+                owner = parent.owner;
+            }
+            false
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns the topmost popup (front-to-back order) whose bounds contain `pt`.
+pub fn topmost_popup_containing(
+    overlays_front_to_back: &[Win32WindowRecord],
+    pt: anycu_core::Point,
+) -> Option<&Win32WindowRecord> {
+    overlays_front_to_back.iter().find(|o| {
+        let b = o.bounds;
+        pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height
+    })
+}
+
+/// Convert a BGRA row into RGBA. A plain BI_RGB DIB reserves the fourth byte; WGC supplies alpha.
+pub fn copy_bgra_as_rgba(src: &[u8], dst: &mut [u8], preserve_alpha: bool) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&[
+            src[2],
+            src[1],
+            src[0],
+            if preserve_alpha { src[3] } else { 255 },
+        ]);
+    }
+}
+
+/// Alpha-composites an overlay RGBA frame (captured at `ov_bounds` in screen space) onto a base
+/// RGBA frame that maps 1:1 to `main_bounds`, clipping to the base and nearest-sampling the overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_overlay_rgba(
+    base: &mut [u8],
+    base_w: u32,
+    base_h: u32,
+    main_bounds: Rect,
+    ov: &[u8],
+    ov_w: u32,
+    ov_h: u32,
+    ov_bounds: Rect,
+) {
+    if base_w == 0
+        || base_h == 0
+        || ov_w == 0
+        || ov_h == 0
+        || main_bounds.width <= 0.0
+        || main_bounds.height <= 0.0
+        || ov_bounds.width <= 0.0
+        || ov_bounds.height <= 0.0
+    {
+        return;
+    }
+    if base.len() < base_w as usize * base_h as usize * 4
+        || ov.len() < ov_w as usize * ov_h as usize * 4
+    {
+        return;
+    }
+
+    let scale_x = f64::from(base_w) / main_bounds.width;
+    let scale_y = f64::from(base_h) / main_bounds.height;
+    let dst_x0 = (ov_bounds.x - main_bounds.x) * scale_x;
+    let dst_y0 = (ov_bounds.y - main_bounds.y) * scale_y;
+    let dst_w = (ov_bounds.width * scale_x).max(1.0);
+    let dst_h = (ov_bounds.height * scale_y).max(1.0);
+
+    let x_start = (dst_x0.floor() as i64).clamp(0, i64::from(base_w)) as u32;
+    let y_start = (dst_y0.floor() as i64).clamp(0, i64::from(base_h)) as u32;
+    let x_end = ((dst_x0 + dst_w).ceil() as i64).clamp(0, i64::from(base_w)) as u32;
+    let y_end = ((dst_y0 + dst_h).ceil() as i64).clamp(0, i64::from(base_h)) as u32;
+
+    for by in y_start..y_end {
+        let sy = (((f64::from(by) + 0.5) - dst_y0) / dst_h * f64::from(ov_h)).floor() as i64;
+        let sy = sy.clamp(0, i64::from(ov_h) - 1) as usize;
+        for bx in x_start..x_end {
+            let sx = (((f64::from(bx) + 0.5) - dst_x0) / dst_w * f64::from(ov_w)).floor() as i64;
+            let sx = sx.clamp(0, i64::from(ov_w) - 1) as usize;
+            let src = (sy * ov_w as usize + sx) * 4;
+            let sa = ov[src + 3];
+            if sa == 0 {
+                continue;
+            }
+            let dst = (by as usize * base_w as usize + bx as usize) * 4;
+            if sa == 255 {
+                base[dst..dst + 4].copy_from_slice(&ov[src..src + 4]);
+            } else {
+                let a = u32::from(sa);
+                let inv = 255 - a;
+                for c in 0..3 {
+                    base[dst + c] =
+                        ((u32::from(ov[src + c]) * a + u32::from(base[dst + c]) * inv + 127) / 255)
+                            as u8;
+                }
+                base[dst + 3] = 255u32.min(a + (u32::from(base[dst + 3]) * inv + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rec(hwnd: u64, title: &str, bounds: (f64, f64, f64, f64)) -> Win32WindowRecord {
+        Win32WindowRecord {
+            hwnd,
+            pid: 8152,
+            owner: 0,
+            title: title.into(),
+            bounds: Rect {
+                x: bounds.0,
+                y: bounds.1,
+                width: bounds.2,
+                height: bounds.3,
+            },
+            style: WS_POPUP_STYLE,
+            ex_style: 0,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+        }
+    }
+
+    #[test]
+    fn popup_owner_chain_and_independent_listing() {
+        let main = rec(1, "微信", (0.0, 0.0, 800.0, 600.0));
+        let menu = Win32WindowRecord {
+            owner: 1,
+            ..rec(2, "", (10.0, 10.0, 120.0, 100.0))
+        };
+        let submenu = Win32WindowRecord {
+            hwnd: 3,
+            owner: 2,
+            ..menu.clone()
+        };
+        let sibling_menu = Win32WindowRecord {
+            hwnd: 4,
+            owner: 99,
+            ..menu.clone()
+        };
+        let outside = Win32WindowRecord {
+            bounds: Rect {
+                x: 800.0,
+                ..menu.bounds
+            },
+            ..menu.clone()
+        };
+        assert!(is_listable_owned_popup(&main, &outside));
+        assert!(!is_same_app_popup_candidate(&main, &outside, "Weixin"));
+        let above = [sibling_menu, submenu, menu];
+        let ids: Vec<_> = select_popup_overlays(&main, &above, "Weixin")
+            .iter()
+            .map(|w| w.hwnd)
+            .collect();
+        assert_eq!(ids, [3, 2]);
+    }
+
+    #[test]
+    fn input_requires_the_same_recipient_as_the_observation() {
+        assert_eq!(validate_popup_recipient(1, None, None), Some(1));
+        assert_eq!(validate_popup_recipient(1, None, Some(2)), None);
+        assert_eq!(
+            validate_popup_recipient(1, Some("win32:popup:2"), None),
+            None
+        );
+        assert_eq!(
+            validate_popup_recipient(1, Some("win32:popup:2"), Some(3)),
+            None
+        );
+        assert_eq!(
+            validate_popup_recipient(1, Some("win32:popup:2"), Some(2)),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn capture_alpha_survives_readback_and_composition() {
+        let bgra = [13, 17, 29, 0, 13, 17, 29, 255];
+        let mut overlay = [0; 8];
+        copy_bgra_as_rgba(&bgra, &mut overlay, true);
+        let mut base = [100; 8];
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 1.0,
+        };
+        composite_overlay_rgba(&mut base, 2, 1, bounds, &overlay, 2, 1, bounds);
+        assert_eq!(base, [100, 100, 100, 100, 29, 17, 13, 255]);
+        copy_bgra_as_rgba(&bgra, &mut overlay, false);
+        assert_eq!(overlay[3], 255);
+    }
+
+    #[test]
+    fn popup_filter_accepts_untitled_menus_and_rejects_siblings_shadows_and_foreign() {
+        let main = rec(1, "微信", (0.0, 0.0, 600.0, 1200.0));
+        let is_popup = |c: &Win32WindowRecord| is_same_app_popup_candidate(&main, c, "Weixin.exe");
+        let plus_menu = rec(2, "", (240.0, 60.0, 160.0, 140.0));
+        assert!(is_popup(&plus_menu));
+        let sibling = Win32WindowRecord {
+            style: WS_POPUP_STYLE | WS_CAPTION_STYLE | WS_THICKFRAME_STYLE,
+            ..rec(10, "微信", (100.0, 150.0, 400.0, 400.0))
+        };
+        assert!(!is_popup(&sibling));
+
+        // Real WeChat 4.x `+` menu: titled with the process stem `Weixin`.
+        let stem_titled_menu = rec(9, "Weixin", (128.0, 50.0, 164.0, 164.0));
+        assert!(is_popup(&stem_titled_menu));
+        assert!(!is_same_app_popup_candidate(
+            &main,
+            &stem_titled_menu,
+            "QQ.exe"
+        ));
+
+        let owned_no_popup_style = Win32WindowRecord {
+            style: 0,
+            owner: 1,
+            ..plus_menu.clone()
+        };
+        assert!(is_popup(&owned_no_popup_style));
+
+        let plain_unowned = Win32WindowRecord {
+            style: 0,
+            ..plus_menu.clone()
+        };
+        assert!(!is_popup(&plain_unowned));
+
+        let titled_dialog = rec(3, "通讯录管理", (0.0, 300.0, 400.0, 500.0));
+        assert!(!is_popup(&titled_dialog));
+
+        let shadow = rec(4, "", (-10.0, -10.0, 620.0, 1220.0));
+        assert!(!is_popup(&shadow));
+
+        let click_through = Win32WindowRecord {
+            ex_style: WS_EX_TRANSPARENT_STYLE,
+            ..plus_menu.clone()
+        };
+        assert!(!is_popup(&click_through));
+
+        let foreign = Win32WindowRecord {
+            pid: 999,
+            ..plus_menu.clone()
+        };
+        assert!(!is_popup(&foreign));
+
+        let offscreen = rec(5, "", (900.0, 60.0, 160.0, 140.0));
+        assert!(!is_popup(&offscreen));
+
+        let cloaked = Win32WindowRecord {
+            cloaked: true,
+            ..plus_menu.clone()
+        };
+        assert!(!is_popup(&cloaked));
+    }
+
+    #[test]
+    fn popup_selection_keeps_z_order_and_hit_tests_topmost() {
+        let main = rec(1, "微信", (0.0, 0.0, 600.0, 1200.0));
+        let submenu = rec(7, "", (380.0, 100.0, 160.0, 120.0));
+        let menu = rec(6, "", (240.0, 60.0, 200.0, 200.0));
+        let shadow = rec(8, "", (-10.0, -10.0, 620.0, 1220.0));
+        let picked = select_popup_overlays(
+            &main,
+            &[submenu.clone(), shadow, menu.clone()],
+            "Weixin.exe",
+        );
+        assert_eq!(
+            picked.iter().map(|r| r.hwnd).collect::<Vec<_>>(),
+            vec![7, 6]
+        );
+
+        let hit =
+            |x, y| topmost_popup_containing(&picked, anycu_core::Point { x, y }).map(|r| r.hwnd);
+        assert_eq!(hit(400.0, 150.0), Some(7));
+        assert_eq!(hit(260.0, 80.0), Some(6));
+        assert_eq!(hit(50.0, 600.0), None);
+    }
+
+    #[test]
+    fn composite_overlay_scales_clips_and_blends() {
+        // Base 4x4 frame maps to a 400x400 window at (100,100): scale 0.01.
+        let mut base = vec![0u8; 4 * 4 * 4];
+        let main = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 400.0,
+            height: 400.0,
+        };
+        // Opaque red 2x2 overlay at screen (300,300) sized 200x200 -> bottom-right quadrant,
+        // extending past the base edge is clipped.
+        let red = [255u8, 0, 0, 255].repeat(4);
+        let ov_bounds = Rect {
+            x: 300.0,
+            y: 300.0,
+            width: 300.0,
+            height: 300.0,
+        };
+        composite_overlay_rgba(&mut base, 4, 4, main, &red, 2, 2, ov_bounds);
+        let px = |b: &[u8], x: usize, y: usize| b[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].to_vec();
+        assert_eq!(px(&base, 0, 0), vec![0, 0, 0, 0]);
+        assert_eq!(px(&base, 1, 1), vec![0, 0, 0, 0]);
+        assert_eq!(px(&base, 2, 2), vec![255, 0, 0, 255]);
+        assert_eq!(px(&base, 3, 3), vec![255, 0, 0, 255]);
+
+        // Half-transparent white over black blends to mid gray.
+        let mut base2 = [0u8, 0, 0, 255].repeat(4);
+        let white_half = [255u8, 255, 255, 128];
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        composite_overlay_rgba(&mut base2, 2, 2, full, &white_half, 1, 1, full);
+        assert_eq!(&base2[0..4], &[128, 128, 128, 255]);
+
+        // Mismatched buffer lengths are ignored safely.
+        let mut tiny = vec![0u8; 4];
+        composite_overlay_rgba(&mut tiny, 4, 4, main, &red, 2, 2, ov_bounds);
+        assert_eq!(tiny, vec![0u8; 4]);
+    }
 
     #[test]
     fn uia_path_parser_validates_and_extracts_indices() {

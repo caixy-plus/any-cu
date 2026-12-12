@@ -26,7 +26,8 @@ pub use protocol::{
     normalize_scroll_axes, sanitize_inline_image_base64,
 };
 pub use snapshot::{
-    SnapshotError, SnapshotStore, rebase_point_for_window_move, rebase_rect_for_window_move,
+    CapturedRegion, SnapshotError, SnapshotStore, rebase_point_for_window_move,
+    rebase_rect_for_window_move,
 };
 pub use som::render_som_annotated_jpeg;
 pub use tree::{

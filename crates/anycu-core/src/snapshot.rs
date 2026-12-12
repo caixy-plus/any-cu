@@ -28,6 +28,63 @@ pub struct SnapshotRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct CapturedRegion {
+    pub bounds: Rect,
+    pub backend_key: String,
+    // Only nonrectangular layers need a mask. One bit per captured pixel.
+    coverage: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl CapturedRegion {
+    pub fn from_rgba(
+        bounds: Rect,
+        backend_key: String,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<Self> {
+        let pixels = (width as usize).checked_mul(height as usize)?;
+        if pixels == 0 || rgba.len() != pixels.checked_mul(4)? {
+            return None;
+        }
+        let coverage = rgba.chunks_exact(4).any(|p| p[3] == 0).then(|| {
+            let mut bits = vec![0; pixels.div_ceil(8)];
+            for (i, p) in rgba.chunks_exact(4).enumerate() {
+                if p[3] != 0 {
+                    bits[i / 8] |= 1 << (i % 8);
+                }
+            }
+            (width, height, bits)
+        });
+        Some(Self {
+            bounds,
+            backend_key,
+            coverage,
+        })
+    }
+
+    /// Regions are stored front-to-back in the screen coordinates of this observation.
+    pub fn key_at(regions: &[Self], pt: Point) -> Option<&str> {
+        regions
+            .iter()
+            .find(|r| {
+                let b = r.bounds;
+                if !(pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height) {
+                    return false;
+                }
+                r.coverage.as_ref().is_none_or(|(width, height, bits)| {
+                    let x = ((pt.x - b.x) / b.width * f64::from(*width)) as usize;
+                    let y = ((pt.y - b.y) / b.height * f64::from(*height)) as usize;
+                    let i =
+                        y.min(*height as usize - 1) * *width as usize + x.min(*width as usize - 1);
+                    bits[i / 8] & (1 << (i % 8)) != 0
+                })
+            })
+            .map(|r| r.backend_key.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ScreenshotRecord {
     pub id: ScreenshotId,
     pub target: TargetId,
@@ -36,6 +93,7 @@ pub struct ScreenshotRecord {
     pub scale_factor: f64,
     pub crop: Option<Rect>,
     pub view_bounds: Option<Rect>,
+    pub regions: Vec<CapturedRegion>,
     pub created_at: Instant,
 }
 
@@ -177,6 +235,28 @@ impl SnapshotStore {
         crop: Option<Rect>,
         view_bounds: Option<Rect>,
     ) -> ScreenshotId {
+        self.insert_screenshot_with_regions(
+            target,
+            width,
+            height,
+            scale_factor,
+            crop,
+            view_bounds,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_screenshot_with_regions(
+        &mut self,
+        target: TargetId,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        crop: Option<Rect>,
+        view_bounds: Option<Rect>,
+        regions: Vec<CapturedRegion>,
+    ) -> ScreenshotId {
         let now = Instant::now();
         self.prune_expired(now);
         let id = ScreenshotId(format!("img_{}", self.next_seq));
@@ -192,6 +272,7 @@ impl SnapshotStore {
                 scale_factor,
                 crop,
                 view_bounds,
+                regions,
                 created_at: now,
             },
         );
@@ -302,6 +383,50 @@ mod tests {
             pid: 200,
             window_id: 2,
         }
+    }
+
+    #[test]
+    fn cropped_screenshot_keeps_its_own_visible_popup_pixels() {
+        let mut store = SnapshotStore::default();
+        let rect = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let region =
+            CapturedRegion::from_rgba(rect, "popup".into(), 2, 1, &[0, 0, 0, 0, 5, 5, 5, 255])
+                .unwrap();
+        let id = store.insert_screenshot_with_regions(
+            target_a(),
+            40,
+            20,
+            0.5,
+            Some(rect),
+            Some(rect),
+            vec![region],
+        );
+        let next = store.insert_screenshot(target_a(), 40, 20, 0.5, None);
+        let rec = store.verify_screenshot(&id, &target_a()).unwrap();
+        assert_eq!(
+            CapturedRegion::key_at(&rec.regions, rec.map_point(0.0, 1.0)),
+            None
+        );
+        assert_eq!(
+            CapturedRegion::key_at(&rec.regions, rec.map_point(21.0, 1.0)),
+            Some("popup")
+        );
+        assert_eq!(
+            CapturedRegion::key_at(&rec.regions, rec.map_point(40.0, 1.0)),
+            None
+        );
+        assert!(
+            store
+                .verify_screenshot(&next, &target_a())
+                .unwrap()
+                .regions
+                .is_empty()
+        );
     }
 
     #[test]

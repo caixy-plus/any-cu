@@ -10,6 +10,7 @@ use anycu_core::{
     AppInfo, MouseButton, Point, Rect, TargetId, UiNode, UiTree, WindowInfo,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW, HGDIOBJ,
@@ -27,7 +28,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_ACCESS_FLAGS, EnumDesktopWindows,
-    GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, UOI_NAME,
+    GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -42,9 +43,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EDD_GET_DEVICE_INTERFACE_NAME, EnumChildWindows, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    EDD_GET_DEVICE_INTERFACE_NAME, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW,
     SW_SHOWNOACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -52,8 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::windows_logic::{
-    SECURITY_MANDATORY_MEDIUM_RID, evaluate_uipi_access, integrity_label, is_iddcx_virtual_adapter,
-    main_canvas_lacks_uia_coverage, split_wheel_pulses,
+    SECURITY_MANDATORY_MEDIUM_RID, Win32WindowRecord, evaluate_uipi_access, integrity_label,
+    is_iddcx_virtual_adapter, is_listable_owned_popup, main_canvas_lacks_uia_coverage,
+    select_popup_overlays, split_wheel_pulses, topmost_popup_containing,
 };
 use crate::{DesktopObserveData, DesktopObserveOptions, DesktopObserveTimings, PlatformError};
 
@@ -401,9 +404,14 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if w < 20.0 || h < 20.0 {
         return BOOL(1);
     }
-    let title = window_title(hwnd);
+    let mut title = window_title(hwnd);
     if title.is_empty() {
-        return BOOL(1);
+        // Untitled owned popups (menus / dropdowns such as the WeChat 4.x `+` menu) are listed
+        // as `<owner title> · popup` so agents can observe/click them directly.
+        match popup_listing_title(hwnd) {
+            Some(t) => title = t,
+            None => return BOOL(1),
+        }
     }
     let (app_id, app_name) = process_image_name(pid);
     if let Some(ref f) = state.filter_lc
@@ -456,6 +464,131 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
     unsafe { EnumWindows(Some(enum_window_proc), LPARAM(ptr)) }
         .map_err(|e| PlatformError::Internal(format!("EnumWindows failed: {e}")))?;
     Ok(state.out)
+}
+
+fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: Read-only DWM attribute query into a stack `u32`.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+fn window_record(hwnd: HWND) -> Option<Win32WindowRecord> {
+    let mut pid: u32 = 0;
+    let mut rc = RECT::default();
+    // SAFETY: Read-only Win32 window metadata queries on a caller-supplied HWND.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetWindowRect(hwnd, &mut rc).ok()?;
+    }
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+        .map(|h| h.0 as usize as u64)
+        .unwrap_or(0);
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    Some(Win32WindowRecord {
+        hwnd: hwnd.0 as usize as u64,
+        pid,
+        owner,
+        title: window_title(hwnd),
+        bounds: Rect {
+            x: f64::from(rc.left),
+            y: f64::from(rc.top),
+            width: f64::from((rc.right - rc.left).max(0)),
+            height: f64::from((rc.bottom - rc.top).max(0)),
+        },
+        style,
+        ex_style,
+        visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        iconic: unsafe { IsIconic(hwnd) }.as_bool(),
+        cloaked: is_dwm_cloaked(hwnd),
+    })
+}
+
+fn popup_listing_title(hwnd: HWND) -> Option<String> {
+    let cand = window_record(hwnd)?;
+    if cand.owner == 0 {
+        return None;
+    }
+    let owner = window_record(hwnd_from_u64(cand.owner).ok()?)?;
+    is_listable_owned_popup(&owner, &cand).then(|| format!("{} · popup", owner.title))
+}
+
+struct PopupsAboveState {
+    found_main: bool,
+    main: usize,
+    pid: u32,
+    above: Vec<Win32WindowRecord>,
+}
+
+unsafe extern "system" fn enum_popups_above_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut PopupsAboveState) };
+    if hwnd.0 as usize == state.main {
+        state.found_main = true;
+        // `EnumWindows` walks top-level windows front-to-back: everything after `main` is below it.
+        return BOOL(0);
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == state.pid
+        && let Some(rec) = window_record(hwnd)
+    {
+        state.above.push(rec);
+    }
+    BOOL(1)
+}
+
+/// Returns `(main_bounds, popups_front_to_back)` for visible same-process popups / menus /
+/// dropdowns stacked above `main_hwnd_u64` (e.g. the WeChat 4.x `+` menu), which per-window
+/// WGC/`PrintWindow` capture and `PostMessageW` routing would otherwise miss.
+pub fn same_app_popups_above(main_hwnd_u64: u64) -> Option<(Rect, Vec<Win32WindowRecord>)> {
+    let main_hwnd = hwnd_from_u64(main_hwnd_u64).ok()?;
+    let main = window_record(main_hwnd)?;
+    if main.pid == 0 {
+        return None;
+    }
+    let mut state = PopupsAboveState {
+        found_main: false,
+        main: main_hwnd.0 as usize,
+        pid: main.pid,
+        above: Vec::new(),
+    };
+    let ptr = &mut state as *mut PopupsAboveState as isize;
+    // SAFETY: Synchronous enumeration on the calling stack; early stop returns FALSE (ignored).
+    let tid = unsafe { GetWindowThreadProcessId(main_hwnd, None) };
+    let desktop = unsafe { GetThreadDesktop(tid) }.ok()?;
+    let _ = unsafe { EnumDesktopWindows(Some(desktop), Some(enum_popups_above_proc), LPARAM(ptr)) };
+    if !state.found_main {
+        return None;
+    }
+    let (app_stem, _) = process_image_name(main.pid);
+    let overlays = select_popup_overlays(&main, &state.above, &app_stem);
+    Some((main.bounds, overlays))
+}
+
+/// Only deliver to the window visible at this point in the grounded observation.
+pub fn observed_input_window(
+    main: u64,
+    pt: Point,
+    key: Option<&str>,
+) -> Result<u64, PlatformError> {
+    let (_, overlays) = same_app_popups_above(main)
+        .ok_or_else(|| PlatformError::NotFound("target window unavailable; re-observe".into()))?;
+    let live = topmost_popup_containing(&overlays, pt).map(|r| r.hwnd);
+    crate::windows_logic::validate_popup_recipient(main, key, live).ok_or_else(|| {
+        PlatformError::ObservationChanged("popup at the observed point changed; re-observe".into())
+    })
 }
 
 pub fn list_windows_on_desktop(
@@ -712,13 +845,11 @@ pub fn capture_window_print_window_rgba(hwnd_u64: u64) -> Result<(Vec<u8>, u32, 
         let mut rgba = Vec::new();
         if printed.as_bool() && !bits.is_null() {
             let src = std::slice::from_raw_parts(bits as *const u8, len);
+            let layered = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32)
+                & windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0
+                != 0;
             rgba.resize(len, 0);
-            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = if src_px[3] == 0 { 255 } else { src_px[3] };
-            }
+            crate::windows_logic::copy_bgra_as_rgba(src, &mut rgba, layered);
         }
         SelectObject(mem_dc, prev);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
@@ -872,8 +1003,21 @@ pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError>
         unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk), LPARAM(1)) }
             .map_err(|e| PlatformError::Internal(e.to_string()))?;
         thread::sleep(Duration::from_millis(10));
-        unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk), LPARAM(0)) }
-            .map_err(|e| PlatformError::Internal(e.to_string()))?;
+        if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk), LPARAM(0)) } {
+            // A transient menu can destroy its HWND while processing a standalone Escape.
+            // The key-down succeeded; Windows has no receiver left for the matching key-up.
+            if vk == usize::from(VK_ESCAPE.0)
+                && keys.trim().eq_ignore_ascii_case(main_key)
+                && e.code()
+                    == windows::core::HRESULT::from_win32(
+                        windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+                    )
+                && !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            {
+                return Ok(());
+            }
+            return Err(PlatformError::Internal(e.to_string()));
+        }
         for &m in mods.iter().rev() {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(m), LPARAM(0)) };
         }
@@ -1012,11 +1156,22 @@ fn max_ref_num(nodes: &[UiNode]) -> u32 {
     max_n
 }
 
-fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>, engine_label: &str) {
+fn append_ocr_group(
+    tree: &mut UiTree,
+    mut ocr_nodes: Vec<UiNode>,
+    engine_label: &str,
+    regions: &[anycu_core::CapturedRegion],
+) {
     let mut next_id = max_ref_num(&tree.roots) + 1;
     let group_ref = format!("e{next_id}");
     next_id += 1;
     for node in &mut ocr_nodes {
+        if let Some(key) = node
+            .bounds
+            .and_then(|r| anycu_core::CapturedRegion::key_at(regions, r.center()))
+        {
+            node.backend_key = Some(key.to_owned());
+        }
         node.ref_id = format!("e{next_id}");
         next_id += 1;
     }
@@ -1073,6 +1228,7 @@ pub fn observe_window_with_options_sync(
     let mut ax_ms: Option<u64> = None;
     let mut capture_ms: Option<u64> = None;
     let mut tree: Option<UiTree> = None;
+    let mut captured_regions = Vec::new();
     let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
         anycu_core::ObservationMode::Full if !locked => {
             let (tree_res, cap_res, t_ax_done, t_cap_done) = std::thread::scope(|s| {
@@ -1083,10 +1239,11 @@ pub fn observe_window_with_options_sync(
                 });
                 let cap_h = s.spawn(|| {
                     let t0 = Instant::now();
-                    let r = super::wgc::capture_burst_or_fallback_rgba(
+                    let r = super::wgc::capture_with_popups_or_fallback_rgba(
                         hwnd_u64, max_width, allow_wgc,
                     )
-                    .and_then(|(rgba_arc, w, h)| {
+                    .and_then(|capture| {
+                        let (rgba_arc, w, h) = capture.frame;
                         super::wgc::encode_rgba_with_options(
                             rgba_arc,
                             w,
@@ -1095,6 +1252,7 @@ pub fn observe_window_with_options_sync(
                             need_rgba,
                             options.fast_jpeg,
                         )
+                        .map(|encoded| (encoded, capture.regions))
                     });
                     (r, t0.elapsed().as_millis() as u64)
                 });
@@ -1109,7 +1267,8 @@ pub fn observe_window_with_options_sync(
             ax_ms = Some(t_ax_done);
             tree = Some(tree_res?);
             match cap_res {
-                Ok(cap) => {
+                Ok((cap, regions)) => {
+                    captured_regions = regions;
                     if cap.width > 0 && cap.height > 0 {
                         capture_ms = Some(t_cap_done);
                     }
@@ -1139,10 +1298,15 @@ pub fn observe_window_with_options_sync(
             ax_ms = Some(t_ax.elapsed().as_millis() as u64);
             let t_cap = Instant::now();
             if want_auto_ocr
-                && let Ok((rgba_arc, w, h)) =
-                    super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, Some(1600), allow_wgc)
+                && let Ok(capture) = super::wgc::capture_with_popups_or_fallback_rgba(
+                    hwnd_u64,
+                    Some(1600),
+                    allow_wgc,
+                )
             {
                 capture_ms = Some(t_cap.elapsed().as_millis() as u64);
+                let (rgba_arc, w, h) = capture.frame;
+                captured_regions = capture.regions;
                 let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
                 (None, None, Some(buf), w, h)
             } else {
@@ -1151,8 +1315,10 @@ pub fn observe_window_with_options_sync(
         }
         anycu_core::ObservationMode::Image => {
             let t_cap = Instant::now();
-            let (rgba_arc, w, h) =
-                super::wgc::capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
+            let capture =
+                super::wgc::capture_with_popups_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
+            let (rgba_arc, w, h) = capture.frame;
+            captured_regions = capture.regions;
             let cap = super::wgc::encode_rgba_with_options(
                 rgba_arc,
                 w,
@@ -1210,7 +1376,7 @@ pub fn observe_window_with_options_sync(
                 ocr_nodes_count = ocr_nodes.len();
                 ocr_cached = was_cached;
                 if !ocr_nodes.is_empty() {
-                    append_ocr_group(t, ocr_nodes, engine_kind.as_str());
+                    append_ocr_group(t, ocr_nodes, engine_kind.as_str(), &captured_regions);
                 }
             }
         }
@@ -1225,6 +1391,7 @@ pub fn observe_window_with_options_sync(
     }
 
     Ok(DesktopObserveData {
+        captured_regions,
         tree,
         png_bytes,
         image_mime,

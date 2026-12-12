@@ -284,6 +284,7 @@ impl DesktopBackend for MacOsBackend {
             }
 
             Ok(DesktopObserveData {
+                captured_regions: Vec::new(),
                 tree,
                 png_bytes: image_bytes,
                 image_mime,

@@ -478,12 +478,7 @@ fn readback_surface_rgba<P: Interface>(
         for y in 0..(h as usize) {
             let row_src = unsafe { std::slice::from_raw_parts(src_ptr.add(y * pitch), (w as usize) * 4) };
             let row_dst = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            for (dst_px, src_px) in row_dst.chunks_exact_mut(4).zip(row_src.chunks_exact(4)) {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = if src_px[3] == 0 { 255 } else { src_px[3] };
-            }
+            crate::windows_logic::copy_bgra_as_rgba(row_src, row_dst, true);
         }
     }
     unsafe { d3d.immediate.Unmap(&dst_res, 0) };
@@ -523,6 +518,74 @@ pub fn capture_burst_or_fallback_rgba(
         return Err(PlatformError::Internal("invalid PrintWindow RGBA buffer".into()));
     }
     Ok((Arc::new(rgba), w, h))
+}
+
+/// Captures `hwnd_u64` like [`capture_burst_or_fallback_rgba`], then alpha-composites visible
+/// same-process popups stacked above it (menus / dropdowns such as the WeChat 4.x `+` menu live in
+/// separate untitled top-level windows that per-window capture would otherwise omit). The output
+/// keeps the main window's pixel space, so screenshot coordinates and OCR mapping stay unchanged.
+pub fn capture_with_popups_or_fallback_rgba(
+    hwnd_u64: u64,
+    max_width: Option<u32>,
+    allow_wgc: bool,
+) -> Result<WindowCapture, PlatformError> {
+    let base = capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
+    let Some((main_bounds, overlays)) = crate::windows::win32::same_app_popups_above(hwnd_u64)
+    else {
+        return Ok(WindowCapture {
+            frame: base,
+            regions: Vec::new(),
+        });
+    };
+    if overlays.is_empty() || main_bounds.width <= 1.0 || main_bounds.height <= 1.0 {
+        return Ok(WindowCapture {
+            frame: base,
+            regions: Vec::new(),
+        });
+    }
+    let (arc, w, h) = base;
+    // Never mutate a frame shared with the WGC hot pool cache.
+    let mut buf = Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone());
+    let scale_x = f64::from(w) / main_bounds.width;
+    let mut regions = Vec::new();
+    for ov in overlays
+        .iter()
+        .take(crate::windows_logic::MAX_POPUP_OVERLAYS)
+        .rev()
+    {
+        let target_w = ((ov.bounds.width * scale_x).round() as u32).clamp(2, 4096);
+        match capture_burst_or_fallback_rgba(ov.hwnd, Some(target_w), allow_wgc) {
+            Ok((ov_rgba, ov_w, ov_h)) => {
+                crate::windows_logic::composite_overlay_rgba(
+                    &mut buf,
+                    w,
+                    h,
+                    main_bounds,
+                    &ov_rgba,
+                    ov_w,
+                    ov_h,
+                    ov.bounds,
+                );
+                let key = format!("{}{}", crate::windows_logic::POPUP_KEY_PREFIX, ov.hwnd);
+                if let Some(region) =
+                    anycu_core::CapturedRegion::from_rgba(ov.bounds, key, ov_w, ov_h, &ov_rgba)
+                {
+                    regions.push(region);
+                }
+            }
+            Err(e) => tracing::debug!("popup overlay {} capture skipped: {e}", ov.hwnd),
+        }
+    }
+    regions.reverse();
+    Ok(WindowCapture {
+        frame: (Arc::new(buf), w, h),
+        regions,
+    })
+}
+
+pub struct WindowCapture {
+    pub frame: (Arc<Vec<u8>>, u32, u32),
+    pub regions: Vec<anycu_core::CapturedRegion>,
 }
 
 pub struct EncodedCapture {

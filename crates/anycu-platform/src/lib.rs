@@ -36,6 +36,8 @@ pub enum PlatformError {
     NotFound(String),
     #[error("background delivery unsupported for this target: {0}")]
     BackgroundDeliveryUnsupported(String),
+    #[error("observation changed: {0}")]
+    ObservationChanged(String),
     #[error("platform error: {0}")]
     Internal(String),
 }
@@ -57,6 +59,7 @@ pub struct DesktopObserveTimings {
 
 #[derive(Debug, Clone)]
 pub struct DesktopObserveData {
+    pub captured_regions: Vec<anycu_core::CapturedRegion>,
     pub tree: Option<UiTree>,
     pub png_bytes: Option<Vec<u8>>,
     pub image_mime: Option<String>,

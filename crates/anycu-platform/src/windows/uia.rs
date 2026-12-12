@@ -410,9 +410,45 @@ pub fn perform_uia_action(
     }
 }
 
+/// Resolve membership before trying any pattern. A desktop-wide hit may belong to an
+/// occluding application or a different top-level window of the same process.
+fn ancestors_in_window(
+    uia: &IUIAutomation,
+    hwnd_u64: u64,
+    mut element: IUIAutomationElement,
+    limit: usize,
+) -> Result<Vec<IUIAutomationElement>, PlatformError> {
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let root = unsafe { uia.ElementFromHandle(hwnd) }
+        .map_err(|e| PlatformError::NotFound(e.to_string()))?;
+    let walker =
+        unsafe { uia.RawViewWalker() }.map_err(|e| PlatformError::Internal(e.to_string()))?;
+    let mut candidates = Vec::new();
+    for _ in 0..64 {
+        if let Ok(native) = unsafe { element.CurrentNativeWindowHandle() }
+            && !native.0.is_null()
+            && native != hwnd
+            && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(hwnd, native) }.as_bool()
+        {
+            break;
+        }
+        if candidates.len() < limit {
+            candidates.push(element.clone());
+        }
+        if unsafe { uia.CompareElements(&element, &root) }.is_ok_and(|same| same.as_bool()) {
+            return Ok(candidates);
+        }
+        let Ok(parent) = (unsafe { walker.GetParentElement(&element) }) else {
+            break;
+        };
+        element = parent;
+    }
+    Ok(Vec::new())
+}
+
 /// Zero-focus coordinate semantic click: resolves element under screen coordinates `(pt.x, pt.y)`
 /// via `ElementFromPointBuildCache` and walks up to 4 parent levels looking for `Invoke`/`Toggle`.
-pub fn perform_uia_hit_test_invoke(_hwnd_u64: u64, pt: Point) -> Result<(), PlatformError> {
+pub fn perform_uia_hit_test_invoke(hwnd_u64: u64, pt: Point) -> Result<(), PlatformError> {
     let _com = ComGuard::init();
     let uia = create_uia()?;
     let cache_req = unsafe { uia.CreateCacheRequest() }
@@ -426,11 +462,9 @@ pub fn perform_uia_hit_test_invoke(_hwnd_u64: u64, pt: Point) -> Result<(), Plat
         x: pt.x.round() as i32,
         y: pt.y.round() as i32,
     };
-    let mut current = unsafe { uia.ElementFromPointBuildCache(screen_pt, &cache_req) }
+    let hit = unsafe { uia.ElementFromPointBuildCache(screen_pt, &cache_req) }
         .map_err(|e| PlatformError::NotFound(format!("UIA ElementFromPointBuildCache failed: {e}")))?;
-    let walker = unsafe { uia.ControlViewWalker() }.ok();
-
-    for _ in 0..4 {
+    for current in ancestors_in_window(&uia, hwnd_u64, hit, 4)? {
         if let Ok(inv) =
             unsafe { current.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
             && unsafe { inv.Invoke() }.is_ok()
@@ -446,13 +480,6 @@ pub fn perform_uia_hit_test_invoke(_hwnd_u64: u64, pt: Point) -> Result<(), Plat
         if try_invoke_or_toggle(&current).is_ok() {
             return Ok(());
         }
-        let Some(ref w) = walker else {
-            break;
-        };
-        let Ok(parent) = (unsafe { w.GetParentElement(&current) }) else {
-            break;
-        };
-        current = parent;
     }
 
     Err(PlatformError::BackgroundDeliveryUnsupported(
@@ -471,22 +498,14 @@ pub fn perform_uia_scroll_at(
 ) -> Result<bool, PlatformError> {
     let _com = ComGuard::init();
     let hwnd = hwnd_from_u64(hwnd_u64)?;
-    let mut target_pid: u32 = 0;
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-            hwnd,
-            Some(&mut target_pid),
-        );
-    }
     let uia = create_uia()?;
     let screen_pt = POINT {
         x: pt.x.round() as i32,
         y: pt.y.round() as i32,
     };
-    let mut current = unsafe { uia.ElementFromPoint(screen_pt) }
+    let hit = unsafe { uia.ElementFromPoint(screen_pt) }
         .or_else(|_| unsafe { uia.ElementFromHandle(hwnd) })
         .map_err(|e| PlatformError::NotFound(format!("UIA ElementFromPoint failed: {e}")))?;
-    let walker = unsafe { uia.ControlViewWalker() }.ok();
 
     let h_amt = if dx > 180 {
         ScrollAmount_LargeDecrement
@@ -514,14 +533,7 @@ pub fn perform_uia_scroll_at(
         return Ok(false);
     }
 
-    for _ in 0..12 {
-        if target_pid != 0
-            && let Ok(elem_pid) = unsafe { current.CurrentProcessId() }
-            && elem_pid > 0
-            && elem_pid as u32 != target_pid
-        {
-            break;
-        }
+    for current in ancestors_in_window(&uia, hwnd_u64, hit, 12)? {
         if let Ok(sp) =
             unsafe { current.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
         {
@@ -537,14 +549,79 @@ pub fn perform_uia_scroll_at(
                 return Ok(true);
             }
         }
-        let Some(ref w) = walker else {
-            break;
-        };
-        let Ok(parent) = (unsafe { w.GetParentElement(&current) }) else {
-            break;
-        };
-        current = parent;
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, WINDOW_STYLE,
+        WM_QUIT, WS_CHILD, WS_POPUP,
+    };
+    use windows::core::w;
+
+    #[test]
+    fn uia_hit_from_a_sibling_window_has_no_invokable_ancestors() {
+        // UIA providers need a pumping window thread even when the fixture is invisible.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || unsafe {
+            let make_window = |style: WINDOW_STYLE, parent: Option<HWND>| {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("anyCu test"),
+                    style,
+                    0,
+                    0,
+                    32,
+                    32,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let root = make_window(WS_POPUP, None);
+            let sibling = make_window(WS_POPUP, None);
+            let child = make_window(WS_CHILD, Some(root));
+            tx.send((
+                GetCurrentThreadId(),
+                root.0 as usize,
+                sibling.0 as usize,
+                child.0 as usize,
+            ))
+            .unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
+        let (tid, root, sibling, child) = rx.recv().unwrap();
+        let check = std::panic::catch_unwind(|| {
+            let _com = ComGuard::init();
+            let uia = create_uia().unwrap();
+            let hit = unsafe { uia.ElementFromHandle(HWND(child as *mut _)) }.unwrap();
+            assert!(
+                !ancestors_in_window(&uia, root as u64, hit.clone(), 4)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                ancestors_in_window(&uia, sibling as u64, hit, 4)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        worker.join().unwrap();
+        if let Err(panic) = check {
+            std::panic::resume_unwind(panic)
+        }
+    }
 }

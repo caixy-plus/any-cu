@@ -127,6 +127,12 @@ impl DesktopBackend for WindowsBackend {
                 ActionErrorCode::ScreenLocked,
                 "Windows workstation locked; use UIA patterns, Stealth CDP, or CreateDesktopW isolated workspace",
             ),
+            Ok(Err(PlatformError::ObservationChanged(msg))) => ActionReceipt::failure(
+                ChannelKind::BgMsg,
+                elapsed,
+                ActionErrorCode::StaleScreenshot,
+                msg,
+            ),
             Ok(Err(PlatformError::NotFound(msg))) => {
                 ActionReceipt::failure(ChannelKind::Uia, elapsed, ActionErrorCode::TargetNotFound, msg)
             }
@@ -204,7 +210,10 @@ impl DesktopBackend for WindowsBackend {
 
     async fn sample_window_luma_signature(&self, window_id: u64) -> Option<GridSignature> {
         tokio::task::spawn_blocking(move || {
-            let (rgba, w, h) = wgc::capture_burst_or_fallback_rgba(window_id, Some(1280), true).ok()?;
+            let (rgba, w, h) =
+                wgc::capture_with_popups_or_fallback_rgba(window_id, Some(1280), true)
+                    .ok()?
+                    .frame;
             compute_grid_signature(rgba.as_slice(), w, h)
         })
         .await
@@ -218,7 +227,10 @@ impl DesktopBackend for WindowsBackend {
         center_norm: (f64, f64),
     ) -> Option<u64> {
         tokio::task::spawn_blocking(move || {
-            let (rgba, w, h) = wgc::capture_burst_or_fallback_rgba(window_id, Some(1280), true).ok()?;
+            let (rgba, w, h) =
+                wgc::capture_with_popups_or_fallback_rgba(window_id, Some(1280), true)
+                    .ok()?
+                    .frame;
             Some(patch_signature_8x8(rgba.as_slice(), w, h, center_norm))
         })
         .await
@@ -289,8 +301,12 @@ pub fn execute_sync(
             hold_ms,
             ..
         } => {
-            let is_ocr_node = backend_key == Some("ocr");
+            let popup_key =
+                backend_key.is_some_and(|k| k.starts_with(crate::windows_logic::POPUP_KEY_PREFIX));
+            let is_ocr_node = backend_key == Some("ocr")
+                || (popup_key && !matches!(locator, TargetLocator::Coords { .. }));
             if !is_ocr_node
+                && !popup_key
                 && *button == anycu_core::MouseButton::Left
                 && *count == 1
                 && let Some(path) = backend_key
@@ -307,23 +323,24 @@ pub fn execute_sync(
                     ));
                 }
             };
+            let recipient = win32::observed_input_window(window_id, pt, backend_key)?;
             if !is_ocr_node
                 && *button == anycu_core::MouseButton::Left
                 && *count == 1
-                && uia::perform_uia_hit_test_invoke(window_id, pt).is_ok()
+                && uia::perform_uia_hit_test_invoke(recipient, pt).is_ok()
             {
                 return Ok((
                     ChannelKind::Uia,
                     Some("delivered via UIA hit-test InvokePattern".into()),
                 ));
             }
-            win32::post_click(window_id, pt, *button, *count, *hold_ms)?;
+            win32::post_click(recipient, pt, *button, *count, *hold_ms)?;
             Ok((
                 ChannelKind::BgMsg,
-                Some(if locked {
-                    "delivered via PostMessageW (lock-safe)"
-                } else {
-                    "delivered via PostMessageW (cursor-safe)"
+                Some(match (recipient != window_id, locked) {
+                    (true, _) => "delivered via PostMessageW to same-app popup window",
+                    (false, true) => "delivered via PostMessageW (lock-safe)",
+                    (false, false) => "delivered via PostMessageW (cursor-safe)",
                 }
                 .into()),
             ))
@@ -401,7 +418,8 @@ pub fn execute_sync(
                     .unwrap_or(Point { x: 0.0, y: 0.0 }),
             };
             if locked {
-                if uia::perform_uia_scroll_at(window_id, pt, sx, sy).unwrap_or(false) {
+                let recipient = win32::observed_input_window(window_id, pt, backend_key)?;
+                if uia::perform_uia_scroll_at(recipient, pt, sx, sy).unwrap_or(false) {
                     return Ok((
                         ChannelKind::Uia,
                         Some("scroll delivered via UIA ScrollPattern (lock-safe)".into()),
@@ -409,19 +427,23 @@ pub fn execute_sync(
                 }
                 return Err(PlatformError::ScreenLocked);
             }
-            let before = wgc::capture_burst_or_fallback_rgba(window_id, None, true)
+            let before = wgc::capture_with_popups_or_fallback_rgba(window_id, None, true)
                 .ok()
-                .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
-            let note = win32::post_scroll(window_id, pt, sx, sy)?;
+                .and_then(|cap| compute_grid_signature(&cap.frame.0, cap.frame.1, cap.frame.2));
+            let recipient = win32::observed_input_window(window_id, pt, backend_key)?;
+            let note = win32::post_scroll(recipient, pt, sx, sy)?;
             if let Some(prev_sig) = before {
                 std::thread::sleep(std::time::Duration::from_millis(45));
-                let after = wgc::capture_burst_or_fallback_rgba(window_id, None, true)
+                let after = wgc::capture_with_popups_or_fallback_rgba(window_id, None, true)
                     .ok()
-                    .and_then(|(rgba, w, h)| compute_grid_signature(rgba.as_slice(), w, h));
+                    .and_then(|cap| compute_grid_signature(&cap.frame.0, cap.frame.1, cap.frame.2));
                 let changed = after
                     .as_ref()
                     .is_some_and(|a| anycu_core::diff_dirty_roi(&prev_sig, a, 4).is_some());
-                if !changed && uia::perform_uia_scroll_at(window_id, pt, sx, sy).unwrap_or(false) {
+                if !changed
+                    && win32::observed_input_window(window_id, pt, backend_key)? == recipient
+                    && uia::perform_uia_scroll_at(recipient, pt, sx, sy).unwrap_or(false)
+                {
                     return Ok((
                         ChannelKind::Uia,
                         Some("PostMessageW scroll had no visual diff; scrolled via UIA ScrollPattern".into()),
@@ -433,7 +455,12 @@ pub fn execute_sync(
         ActionRequest::Drag {
             from, to, steps, ..
         } => {
-            win32::post_drag(window_id, *from, *to, *steps)?;
+            win32::post_drag(
+                win32::observed_input_window(window_id, *from, backend_key)?,
+                *from,
+                *to,
+                *steps,
+            )?;
             Ok((ChannelKind::BgMsg, Some("drag delivered via PostMessageW".into())))
         }
         _ => Err(PlatformError::BackgroundDeliveryUnsupported(

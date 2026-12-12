@@ -1151,6 +1151,7 @@ impl AnyCuEngine {
             .await;
         }
 
+        let mut captured_regions = Vec::new();
         let target_label = target.app_identifier().to_string();
         let (
             channel,
@@ -1221,6 +1222,7 @@ impl AnyCuEngine {
                     .await
                 {
                     Ok(data) => {
+                        captured_regions = data.captured_regions;
                         let mime = data
                             .image_mime
                             .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
@@ -1340,6 +1342,7 @@ impl AnyCuEngine {
                     .await
                 {
                     Ok(data) => {
+                        captured_regions = data.captured_regions;
                         let mime = data
                             .image_mime
                             .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
@@ -1538,13 +1541,14 @@ impl AnyCuEngine {
             .map(|vb| f64::from(width) / vb.width)
             .unwrap_or(1.0);
         let screenshot_id = png_bytes.as_ref().map(|_| {
-            snapshots.insert_screenshot_with_bounds(
+            snapshots.insert_screenshot_with_regions(
                 target.clone(),
                 width,
                 height,
                 scale_factor,
                 rect,
                 screenshot_view_bounds,
+                captured_regions,
             )
         });
 
@@ -2247,12 +2251,18 @@ impl AnyCuEngine {
             ActionRequest::TypeText { locator, .. }
             | ActionRequest::Paste { locator, .. }
             | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
-            ActionRequest::Drag { screenshot_id, .. } => {
+            ActionRequest::Drag {
+                screenshot_id,
+                from,
+                ..
+            } => {
                 let snapshots = self.snapshots.lock().await;
-                snapshots
+                let rec = snapshots
                     .verify_screenshot(screenshot_id, target)
                     .map_err(map_snap_err)?;
-                return Ok((None, None, None));
+                let key =
+                    anycu_core::CapturedRegion::key_at(&rec.regions, rec.map_point(from.x, from.y));
+                return Ok((key.map(str::to_owned), None, None));
             }
             _ => None,
         };
@@ -2297,7 +2307,7 @@ impl AnyCuEngine {
                 };
                 let pt = rebase_point_for_window_move(raw_pt, rec.view_bounds, live_wb);
                 Ok((
-                    None,
+                    anycu_core::CapturedRegion::key_at(&rec.regions, raw_pt).map(str::to_owned),
                     Some(Rect {
                         x: pt.x,
                         y: pt.y,

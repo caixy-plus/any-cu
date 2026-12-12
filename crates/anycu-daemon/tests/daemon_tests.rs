@@ -46,6 +46,7 @@ impl DesktopBackend for MockDesktopBackend {
             return Err(PlatformError::PermissionRequired(PermissionKind::Accessibility));
         }
         Ok(DesktopObserveData {
+            captured_regions: Vec::new(),
             tree: None,
             png_bytes: Some(vec![1, 2, 3]),
             image_mime: Some("image/png".into()),
@@ -390,6 +391,7 @@ impl DesktopBackend for LockedAxMockBackend {
             }],
         };
         Ok(DesktopObserveData {
+            captured_regions: Vec::new(),
             tree: Some(tree),
             png_bytes: None,
             image_mime: None,
@@ -756,6 +758,7 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
             }],
         };
         Ok(DesktopObserveData {
+            captured_regions: Vec::new(),
             tree: Some(tree),
             png_bytes: Some(vec![137, 80, 78, 71]),
             image_mime: Some("image/png".into()),
@@ -909,6 +912,7 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
             _: bool,
         ) -> Result<DesktopObserveData, PlatformError> {
             Ok(DesktopObserveData {
+                captured_regions: Vec::new(),
                 tree: Some(UiTree {
                     title: "WPS".into(),
                     url: None,
@@ -1087,6 +1091,7 @@ async fn click_routes_directly_to_bg_msg_after_two_ax_noops() {
             _: bool,
         ) -> Result<DesktopObserveData, PlatformError> {
             Ok(DesktopObserveData {
+                captured_regions: Vec::new(),
                 tree: Some(UiTree {
                     title: "WPS".into(),
                     url: None,
@@ -1283,6 +1288,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
                 (1280, 754)
             };
             Ok(DesktopObserveData {
+                captured_regions: Vec::new(),
                 tree: None,
                 png_bytes: Some(vec![0x89, b'P', b'N', b'G']),
                 image_mime: Some("image/png".into()),
@@ -1606,6 +1612,7 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
         ) -> Result<DesktopObserveData, PlatformError> {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             Ok(DesktopObserveData {
+                captured_regions: Vec::new(),
                 tree: Some(UiTree {
                     title: "App".into(),
                     url: None,
