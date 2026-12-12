@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "anycu"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-browser",
  "anycu-core",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-browser"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-core",
  "async-trait",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "dirs 6.0.0",
  "image",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-daemon"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-browser",
  "anycu-core",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-macos-lock-helper"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-platform",
  "libc",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-browser",
  "anycu-core",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-platform"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "accessibility-sys",
  "anycu-core",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-script"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-core",
  "async-trait",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "anycu-ui"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anycu-core",
  "anycu-daemon",
