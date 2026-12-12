@@ -530,16 +530,16 @@ pub fn capture_with_popups_or_fallback_rgba(
     allow_wgc: bool,
 ) -> Result<WindowCapture, PlatformError> {
     let base = capture_burst_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
-    let Some((main_bounds, overlays)) = crate::windows::win32::same_app_popups_above(hwnd_u64)
-    else {
-        return Ok(WindowCapture {
-            frame: base,
-            regions: Vec::new(),
-        });
-    };
+    let (main_bounds, overlays) = crate::windows::win32::same_app_popups_above(hwnd_u64)
+        .or_else(|| crate::windows::win32::window_bounds_by_hwnd(hwnd_u64).map(|b| (b, Vec::new())))
+        .ok_or_else(|| PlatformError::NotFound("capture window bounds unavailable".into()))?;
+    if main_bounds.width <= 0.0 || main_bounds.height <= 0.0 || base.1 == 0 || base.2 == 0 {
+        return Err(PlatformError::NotFound("empty capture window".into()));
+    }
     if overlays.is_empty() || main_bounds.width <= 1.0 || main_bounds.height <= 1.0 {
         return Ok(WindowCapture {
             frame: base,
+            window: main_bounds,
             regions: Vec::new(),
         });
     }
@@ -579,16 +579,39 @@ pub fn capture_with_popups_or_fallback_rgba(
     regions.reverse();
     Ok(WindowCapture {
         frame: (Arc::new(buf), w, h),
+        window: main_bounds,
         regions,
     })
 }
 
 pub struct WindowCapture {
     pub frame: (Arc<Vec<u8>>, u32, u32),
+    pub window: Rect,
     pub regions: Vec<anycu_core::CapturedRegion>,
 }
 
+impl WindowCapture {
+    pub fn encode(
+        self,
+        crop: Option<Rect>,
+        raw: bool,
+        jpeg: bool,
+    ) -> Result<(EncodedCapture, crate::CapturedFrame), PlatformError> {
+        let (rgba, w, h) = self.frame;
+        let encoded = encode_rgba_with_options(rgba, w, h, crop, raw, jpeg)?;
+        let geometry = crate::CapturedFrame::from_pixels(
+            self.window,
+            (w, h),
+            encoded.origin,
+            (encoded.width, encoded.height),
+            self.regions,
+        );
+        Ok((encoded, geometry))
+    }
+}
+
 pub struct EncodedCapture {
+    origin: (u32, u32),
     pub bytes: Vec<u8>,
     pub mime: &'static str,
     pub raw_rgba: Option<Vec<u8>>,
@@ -604,9 +627,14 @@ pub fn encode_rgba_with_options(
     include_raw_rgba: bool,
     fast_jpeg: bool,
 ) -> Result<EncodedCapture, PlatformError> {
-    let (final_w, final_h, cropped_opt) = if let Some(c) = crop {
+    let (origin, final_w, final_h, cropped_opt) = if let Some(c) = crop {
         let sx = (c.x.round() as i64).clamp(0, full_w as i64) as u32;
         let sy = (c.y.round() as i64).clamp(0, full_h as i64) as u32;
+        if sx >= full_w || sy >= full_h {
+            return Err(PlatformError::NotFound(
+                "crop outside captured window".into(),
+            ));
+        }
         let sw = (c.width.round() as u32).clamp(1, full_w.saturating_sub(sx).max(1));
         let sh = (c.height.round() as u32).clamp(1, full_h.saturating_sub(sy).max(1));
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -616,9 +644,9 @@ pub fn encode_rgba_with_options(
         let cropped = imageops::crop_imm(&img, sx, sy, sw, sh)
             .to_image()
             .into_raw();
-        (sw, sh, Some(cropped))
+        ((sx, sy), sw, sh, Some(cropped))
     } else {
-        (full_w, full_h, None)
+        ((0, 0), full_w, full_h, None)
     };
 
     let rgba_slice: &[u8] = cropped_opt.as_deref().unwrap_or(rgba_arc.as_slice());
@@ -657,10 +685,48 @@ pub fn encode_rgba_with_options(
     };
 
     Ok(EncodedCapture {
+        origin,
         bytes,
         mime,
         raw_rgba: raw_out,
         width: final_w,
         height: final_h,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_view_uses_clipped_pixels_and_capture_origin() {
+        let capture = WindowCapture {
+            frame: (Arc::new(vec![255; 8 * 6 * 4]), 8, 6),
+            window: Rect {
+                x: -100.,
+                y: 30.,
+                width: 16.,
+                height: 12.,
+            },
+            regions: Vec::new(),
+        };
+        let crop = Rect {
+            x: 2.7,
+            y: 1.,
+            width: 8.,
+            height: 3.,
+        };
+        let (png, frame) = capture.encode(Some(crop), false, false).unwrap();
+        let image = image::load_from_memory(&png.bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (5, 3));
+        assert_eq!(
+            frame.view,
+            Rect {
+                x: -94.,
+                y: 32.,
+                width: 10.,
+                height: 6.,
+            }
+        );
+    }
 }

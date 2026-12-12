@@ -1182,7 +1182,7 @@ impl AnyCuEngine {
             .await;
         }
 
-        let mut captured_regions = Vec::new();
+        let mut capture = None;
         let target_label = target.app_identifier().to_string();
         let (
             channel,
@@ -1253,7 +1253,7 @@ impl AnyCuEngine {
                     .await
                 {
                     Ok(data) => {
-                        captured_regions = data.captured_regions;
+                        capture = data.capture;
                         let mime = data
                             .image_mime
                             .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
@@ -1373,7 +1373,7 @@ impl AnyCuEngine {
                     .await
                 {
                     Ok(data) => {
-                        captured_regions = data.captured_regions;
+                        capture = data.capture;
                         let mime = data
                             .image_mime
                             .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
@@ -1460,12 +1460,20 @@ impl AnyCuEngine {
             None
         };
 
-        let base_bounds = match &target {
-            TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
-            TargetId::BrowserTab { .. } => browser_view_bounds,
-            TargetId::WorkspaceWindow { .. } => None,
+        let (base_bounds, screenshot_view_bounds, captured_regions) = if let Some(frame) = capture {
+            (Some(frame.window), Some(frame.view), frame.regions)
+        } else {
+            let base = match &target {
+                TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
+                TargetId::BrowserTab { .. } => browser_view_bounds,
+                TargetId::WorkspaceWindow { .. } => None,
+            };
+            (
+                base,
+                base.map(|wb| compute_view_bounds(wb, rect)),
+                Vec::new(),
+            )
         };
-        let screenshot_view_bounds = base_bounds.map(|wb| compute_view_bounds(wb, rect));
 
         if som
             && let (Some(rgba), Some(t)) = (rgba_bytes.as_deref(), tree.as_ref())
@@ -1522,7 +1530,7 @@ impl AnyCuEngine {
             }
         }
 
-        let screen_bounds = if matches!(target, TargetId::DesktopWindow { .. }) {
+        let screen_bounds = if !matches!(target, TargetId::BrowserTab { .. }) {
             if png_bytes.is_some() {
                 screenshot_view_bounds
             } else {
@@ -1875,6 +1883,7 @@ impl AnyCuEngine {
         };
 
         let action_started = Instant::now();
+        let mut req = req;
         let locator_kind = action_locator_kind(&req);
         let grounded = async {
             if let Some(toggle) = self.ground_toggle(&req, checked).await? {
@@ -1888,7 +1897,7 @@ impl AnyCuEngine {
                     Some(toggle),
                 ));
             }
-            self.ground_action(&target, &req)
+            self.ground_action(&target, &mut req)
                 .await
                 .map(|ground| (ground, None))
         }
@@ -1911,46 +1920,7 @@ impl AnyCuEngine {
             }
         };
 
-        let live_win_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
-            self.desktop.window_bounds(*window_id)
-        } else {
-            None
-        };
-
-        let req = if let ActionRequest::Drag {
-            target: drag_target,
-            from,
-            to,
-            screenshot_id,
-            steps,
-        } = req
-        {
-            let (mapped_from, mapped_to) = {
-                let snapshots = self.snapshots.lock().await;
-                if let Ok(rec) = snapshots.verify_screenshot(&screenshot_id, &target) {
-                    let f = rebase_point_for_window_move(
-                        rec.map_point(from.x, from.y),
-                        rec.view_bounds,
-                        live_win_bounds,
-                    );
-                    let t = rebase_point_for_window_move(
-                        rec.map_point(to.x, to.y),
-                        rec.view_bounds,
-                        live_win_bounds,
-                    );
-                    (f, t)
-                } else {
-                    (from, to)
-                }
-            };
-            ActionRequest::Drag {
-                target: drag_target,
-                from: mapped_from,
-                to: mapped_to,
-                screenshot_id,
-                steps,
-            }
-        } else if let ActionRequest::Click {
+        let req = if let ActionRequest::Click {
             target: click_target,
             locator,
             button,
@@ -2383,41 +2353,56 @@ impl AnyCuEngine {
     async fn ground_action(
         &self,
         target: &TargetId,
-        req: &ActionRequest,
+        req: &mut ActionRequest,
     ) -> Result<(Option<String>, Option<Rect>, Option<String>), DaemonResponse> {
         let map_snap_err = |e: SnapshotError| -> DaemonResponse {
             let code = match e {
                 SnapshotError::StaleScreenshot(_) => ActionErrorCode::StaleScreenshot,
+                SnapshotError::OutsideFrame(..) => ActionErrorCode::TargetNotFound,
+                SnapshotError::TransparentEdge => ActionErrorCode::BackgroundDeliveryUnsupported,
                 _ => ActionErrorCode::StaleSnapshot,
             };
             DaemonResponse::Error {
                 code,
                 message: e.to_string(),
                 missing_permission: None,
-                suggested_action: Some("re_observe".into()),
+                suggested_action: matches!(
+                    code,
+                    ActionErrorCode::StaleSnapshot | ActionErrorCode::StaleScreenshot
+                )
+                .then(|| "re_observe".into()),
             }
         };
 
-        let locator = match req {
+        if let ActionRequest::Drag {
+            screenshot_id,
+            from,
+            to,
+            ..
+        } = req
+        {
+            let snapshots = self.snapshots.lock().await;
+            let rec = snapshots
+                .verify_screenshot(screenshot_id, target)
+                .map_err(map_snap_err)?;
+            let (start, key) = rec.ground_pixel(from.x, from.y).map_err(map_snap_err)?;
+            let end = rec.checked_point(to.x, to.y).map_err(map_snap_err)?;
+            let live = match target {
+                TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
+                _ => None,
+            };
+            *from = rebase_point_for_window_move(start, rec.view_bounds, live);
+            *to = rebase_point_for_window_move(end, rec.view_bounds, live);
+            return Ok((key, None, None));
+        }
+
+        let locator = match &*req {
             ActionRequest::Click { locator, .. }
             | ActionRequest::SetValue { locator, .. }
             | ActionRequest::Select { locator, .. } => Some(locator),
             ActionRequest::TypeText { locator, .. }
             | ActionRequest::Paste { locator, .. }
             | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
-            ActionRequest::Drag {
-                screenshot_id,
-                from,
-                ..
-            } => {
-                let snapshots = self.snapshots.lock().await;
-                let rec = snapshots
-                    .verify_screenshot(screenshot_id, target)
-                    .map_err(map_snap_err)?;
-                let key =
-                    anycu_core::CapturedRegion::key_at(&rec.regions, rec.map_point(from.x, from.y));
-                return Ok((key.map(str::to_owned), None, None));
-            }
             _ => None,
         };
 
@@ -2453,7 +2438,7 @@ impl AnyCuEngine {
                 let rec = snapshots
                     .verify_screenshot(screenshot_id, target)
                     .map_err(map_snap_err)?;
-                let raw_pt = rec.map_point(*x, *y);
+                let (raw_pt, key) = rec.ground_pixel(*x, *y).map_err(map_snap_err)?;
                 let live_wb = if let TargetId::DesktopWindow { window_id, .. } = target {
                     self.desktop.window_bounds(*window_id)
                 } else {
@@ -2461,7 +2446,7 @@ impl AnyCuEngine {
                 };
                 let pt = rebase_point_for_window_move(raw_pt, rec.view_bounds, live_wb);
                 Ok((
-                    anycu_core::CapturedRegion::key_at(&rec.regions, raw_pt).map(str::to_owned),
+                    key,
                     Some(Rect {
                         x: pt.x,
                         y: pt.y,

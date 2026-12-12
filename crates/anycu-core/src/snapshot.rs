@@ -16,6 +16,10 @@ pub enum SnapshotError {
     TargetMismatch { expected: String, actual: String },
     #[error("element ref '{0}' not found in snapshot")]
     RefNotFound(String),
+    #[error("point outside the {0}x{1} screenshot")]
+    OutsideFrame(u32, u32),
+    #[error("transparent popup edge; choose an opaque point")]
+    TransparentEdge,
 }
 
 #[derive(Debug, Clone)]
@@ -71,13 +75,18 @@ impl CapturedRegion {
         })
     }
 
+    fn contains_point(&self, pt: Point) -> bool {
+        let b = self.bounds;
+        pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height
+    }
+
     /// Regions are stored front-to-back in the screen coordinates of this observation.
     pub fn key_at(regions: &[Self], pt: Point) -> Option<&str> {
         regions
             .iter()
             .find(|r| {
                 let b = r.bounds;
-                if !(pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height) {
+                if !r.contains_point(pt) {
                     return false;
                 }
                 r.coverage.as_ref().is_none_or(|(width, height, bits)| {
@@ -106,6 +115,25 @@ pub struct ScreenshotRecord {
 }
 
 impl ScreenshotRecord {
+    pub fn checked_point(&self, x: f64, y: f64) -> Result<Point, SnapshotError> {
+        if !(0.0..f64::from(self.width)).contains(&x) || !(0.0..f64::from(self.height)).contains(&y)
+        {
+            return Err(SnapshotError::OutsideFrame(self.width, self.height));
+        }
+        Ok(self.map_point(x, y))
+    }
+
+    /// Input must agree with both the visible pixel and the frontmost window rectangle.
+    pub fn ground_pixel(&self, x: f64, y: f64) -> Result<(Point, Option<String>), SnapshotError> {
+        let pt = self.checked_point(x, y)?;
+        let Some(front) = self.regions.iter().find(|r| r.contains_point(pt)) else {
+            return Ok((pt, None));
+        };
+        let key = CapturedRegion::key_at(std::slice::from_ref(front), pt)
+            .ok_or(SnapshotError::TransparentEdge)?;
+        Ok((pt, Some(key.to_owned())))
+    }
+
     /// Maps `(x, y)` in this screenshot's pixel space (`0..width`, `0..height`) back to desktop
     /// screen coordinates using `view_bounds`, or passes `(x, y)` through when unbounded.
     pub fn map_point(&self, x: f64, y: f64) -> Point {

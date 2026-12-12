@@ -1238,7 +1238,7 @@ mod tests {
                     None
                 };
                 Ok(DesktopObserveData {
-                    captured_regions: Vec::new(),
+                    capture: None,
                     tree,
                     png_bytes: None,
                     image_mime: None,

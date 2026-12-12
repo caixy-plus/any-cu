@@ -117,7 +117,7 @@ impl DesktopBackend for LinuxBackend {
         };
 
         Ok(DesktopObserveData {
-            captured_regions: Vec::new(),
+            capture: None,
             tree,
             png_bytes,
             image_mime: None,

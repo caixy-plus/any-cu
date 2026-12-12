@@ -84,7 +84,7 @@ impl DesktopBackend for Electron {
             });
         }
         Ok(DesktopObserveData {
-            captured_regions: Vec::new(),
+            capture: None,
             tree: Some(UiTree {
                 title: "Models".into(),
                 url: None,

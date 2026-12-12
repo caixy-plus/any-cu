@@ -492,7 +492,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                         base64::engine::general_purpose::STANDARD.decode(b64).ok()
                     });
                     return Ok(DesktopObserveData {
-                        captured_regions: Vec::new(),
+                        capture: None,
                         tree: obs.tree,
                         png_bytes,
                         image_mime: obs.image_mime,
@@ -545,7 +545,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                 .await
                 .map_err(|e| PlatformError::Internal(e.to_string()))??;
                 return Ok(DesktopObserveData {
-                    captured_regions: Vec::new(),
+                    capture: None,
                     tree: None,
                     png_bytes: Some(png),
                     image_mime: Some("image/png".into()),

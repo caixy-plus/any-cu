@@ -57,9 +57,40 @@ pub struct DesktopObserveTimings {
     pub ocr_cached: bool,
 }
 
+/// Screen geometry and hit masks from the same composited frame, before any window moves.
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub window: Rect,
+    pub view: Rect,
+    pub regions: Vec<anycu_core::CapturedRegion>,
+}
+
+impl CapturedFrame {
+    pub fn from_pixels(
+        window: Rect,
+        full_size: (u32, u32),
+        origin: (u32, u32),
+        size: (u32, u32),
+        regions: Vec<anycu_core::CapturedRegion>,
+    ) -> Self {
+        let sx = window.width / f64::from(full_size.0);
+        let sy = window.height / f64::from(full_size.1);
+        Self {
+            window,
+            view: Rect {
+                x: window.x + f64::from(origin.0) * sx,
+                y: window.y + f64::from(origin.1) * sy,
+                width: f64::from(size.0) * sx,
+                height: f64::from(size.1) * sy,
+            },
+            regions,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopObserveData {
-    pub captured_regions: Vec<anycu_core::CapturedRegion>,
+    pub capture: Option<CapturedFrame>,
     pub tree: Option<UiTree>,
     pub png_bytes: Option<Vec<u8>>,
     pub image_mime: Option<String>,

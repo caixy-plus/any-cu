@@ -1228,7 +1228,7 @@ pub fn observe_window_with_options_sync(
     let mut ax_ms: Option<u64> = None;
     let mut capture_ms: Option<u64> = None;
     let mut tree: Option<UiTree> = None;
-    let mut captured_regions = Vec::new();
+    let mut geometry = None;
     let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
         anycu_core::ObservationMode::Full if !locked => {
             let (tree_res, cap_res, t_ax_done, t_cap_done) = std::thread::scope(|s| {
@@ -1242,18 +1242,7 @@ pub fn observe_window_with_options_sync(
                     let r = super::wgc::capture_with_popups_or_fallback_rgba(
                         hwnd_u64, max_width, allow_wgc,
                     )
-                    .and_then(|capture| {
-                        let (rgba_arc, w, h) = capture.frame;
-                        super::wgc::encode_rgba_with_options(
-                            rgba_arc,
-                            w,
-                            h,
-                            crop,
-                            need_rgba,
-                            options.fast_jpeg,
-                        )
-                        .map(|encoded| (encoded, capture.regions))
-                    });
+                    .and_then(|capture| capture.encode(crop, need_rgba, options.fast_jpeg));
                     (r, t0.elapsed().as_millis() as u64)
                 });
                 let (tr, ax_d) = ax_h.join().map_err(|_| {
@@ -1267,8 +1256,8 @@ pub fn observe_window_with_options_sync(
             ax_ms = Some(t_ax_done);
             tree = Some(tree_res?);
             match cap_res {
-                Ok((cap, regions)) => {
-                    captured_regions = regions;
+                Ok((cap, frame)) => {
+                    geometry = Some(frame);
                     if cap.width > 0 && cap.height > 0 {
                         capture_ms = Some(t_cap_done);
                     }
@@ -1306,7 +1295,11 @@ pub fn observe_window_with_options_sync(
             {
                 capture_ms = Some(t_cap.elapsed().as_millis() as u64);
                 let (rgba_arc, w, h) = capture.frame;
-                captured_regions = capture.regions;
+                geometry = Some(crate::CapturedFrame {
+                    window: capture.window,
+                    view: capture.window,
+                    regions: capture.regions,
+                });
                 let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
                 (None, None, Some(buf), w, h)
             } else {
@@ -1317,16 +1310,8 @@ pub fn observe_window_with_options_sync(
             let t_cap = Instant::now();
             let capture =
                 super::wgc::capture_with_popups_or_fallback_rgba(hwnd_u64, max_width, allow_wgc)?;
-            let (rgba_arc, w, h) = capture.frame;
-            captured_regions = capture.regions;
-            let cap = super::wgc::encode_rgba_with_options(
-                rgba_arc,
-                w,
-                h,
-                crop,
-                include_raw_rgba,
-                options.fast_jpeg,
-            )?;
+            let (cap, frame) = capture.encode(crop, include_raw_rgba, options.fast_jpeg)?;
+            geometry = Some(frame);
             capture_ms = Some(t_cap.elapsed().as_millis() as u64);
             (
                 Some(cap.bytes),
@@ -1344,39 +1329,25 @@ pub fn observe_window_with_options_sync(
 
     if want_auto_ocr
         && let (Some(t), Some(rgba)) = (tree.as_mut(), rgba_bytes.as_deref())
+        && let Some(frame) = &geometry
         && width > 0
         && height > 0
     {
-        let base = window_bounds_by_hwnd(hwnd_u64).unwrap_or(Rect {
-            x: 0.0,
-            y: 0.0,
-            width: f64::from(width),
-            height: f64::from(height),
-        });
         let force_ocr = options.include_ocr == Some(true);
         let interactive_count = count_interactive_uia_nodes(&t.roots, 0);
-        let sparse_canvas = main_canvas_lacks_uia_coverage(&t.roots, base);
+        let sparse_canvas = main_canvas_lacks_uia_coverage(&t.roots, frame.window);
         if force_ocr || interactive_count < 6 || sparse_canvas {
-            let ocr_bounds = match crop {
-                Some(c) => Rect {
-                    x: base.x + c.x,
-                    y: base.y + c.y,
-                    width: c.width.max(4.0),
-                    height: c.height.max(4.0),
-                },
-                None => base,
-            };
             let t_ocr = Instant::now();
             if let Ok((ocr_nodes, engine_kind, was_cached)) =
                 super::ocr::recognize_window_text_nodes_cached(
-                    hwnd_u64, rgba, width, height, ocr_bounds,
+                    hwnd_u64, rgba, width, height, frame.view,
                 )
             {
                 ocr_ms = Some(t_ocr.elapsed().as_millis() as u64);
                 ocr_nodes_count = ocr_nodes.len();
                 ocr_cached = was_cached;
                 if !ocr_nodes.is_empty() {
-                    append_ocr_group(t, ocr_nodes, engine_kind.as_str(), &captured_regions);
+                    append_ocr_group(t, ocr_nodes, engine_kind.as_str(), &frame.regions);
                 }
             }
         }
@@ -1391,7 +1362,7 @@ pub fn observe_window_with_options_sync(
     }
 
     Ok(DesktopObserveData {
-        captured_regions,
+        capture: geometry,
         tree,
         png_bytes,
         image_mime,

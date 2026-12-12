@@ -46,7 +46,7 @@ impl DesktopBackend for MockDesktopBackend {
             return Err(PlatformError::PermissionRequired(PermissionKind::Accessibility));
         }
         Ok(DesktopObserveData {
-            captured_regions: Vec::new(),
+            capture: None,
             tree: None,
             png_bytes: Some(vec![1, 2, 3]),
             image_mime: Some("image/png".into()),
@@ -394,7 +394,7 @@ impl DesktopBackend for LockedAxMockBackend {
             }],
         };
         Ok(DesktopObserveData {
-            captured_regions: Vec::new(),
+            capture: None,
             tree: Some(tree),
             png_bytes: None,
             image_mime: None,
@@ -732,7 +732,7 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
         _workspace_id: &str,
         _window_id: u64,
         _mode: ObservationMode,
-        _crop: Option<Rect>,
+        crop: Option<Rect>,
     ) -> Result<DesktopObserveData, PlatformError> {
         let tree = UiTree {
             title: "Worker Window".into(),
@@ -760,8 +760,39 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
                 children: vec![],
             }],
         };
+        let mut captured_regions = Vec::new();
+        if crop.is_some() {
+            captured_regions.push(
+                anycu_core::CapturedRegion::from_rgba(
+                    Rect {
+                        x: 340.,
+                        y: 230.,
+                        width: 400.,
+                        height: 60.,
+                    },
+                    "popup".into(),
+                    4,
+                    1,
+                    &[0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+                )
+                .unwrap(),
+            );
+        }
         Ok(DesktopObserveData {
-            captured_regions: Vec::new(),
+            capture: crop.map(|_| {
+                anycu_platform::CapturedFrame::from_pixels(
+                    Rect {
+                        x: 300.,
+                        y: 220.,
+                        width: 800.,
+                        height: 600.,
+                    },
+                    (1600, 1200),
+                    (40, 20),
+                    (800, 600),
+                    captured_regions,
+                )
+            }),
             tree: Some(tree),
             png_bytes: Some(vec![137, 80, 78, 71]),
             image_mime: Some("image/png".into()),
@@ -776,13 +807,132 @@ impl IsolatedWorkspaceProvider for FullMockWorkspaceProvider {
     async fn execute_workspace_action(
         &self,
         _workspace_id: &str,
-        _req: &ActionRequest,
+        req: &ActionRequest,
         resolved_backend_key: Option<&str>,
-        _resolved_rect: Option<Rect>,
+        resolved_rect: Option<Rect>,
     ) -> ActionReceipt {
         let mut r = ActionReceipt::success(ChannelKind::Isolated, 3, true);
         r.delivery_note = resolved_backend_key.map(|k| format!("iso:{k}"));
+        let point = match req {
+            ActionRequest::Drag { from, .. } => Some(*from),
+            _ => resolved_rect.map(|r| r.center()),
+        };
+        r.data = point.map(|p| serde_json::json!([p.x, p.y]));
         r
+    }
+}
+
+async fn workspace_popup_actions(x: f64) -> Vec<DaemonResponse> {
+    let engine = AnyCuEngine::new(
+        Arc::new(MockDesktopBackend { ax_granted: true }),
+        Arc::new(BrowserManager::new()),
+        Arc::new(FullMockWorkspaceProvider),
+    );
+    let target = TargetId::WorkspaceWindow {
+        workspace_id: "ws-iso".into(),
+        window_id: 555,
+    };
+    // 800x600 pixels cover screen (320,230)..(720,530); the menu extends to x=740.
+    let DaemonResponse::Observed(obs) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Image,
+            view: Default::default(),
+            filter: None,
+            rect: Some(Rect {
+                x: 20.,
+                y: 10.,
+                width: 400.,
+                height: 300.,
+            }),
+            disable_diff: true,
+            offset: 0,
+            limit: 50,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("expected a workspace screenshot");
+    };
+    let screenshot_id = obs.screenshot_id.unwrap();
+    let locator = TargetLocator::Coords {
+        x,
+        y: 10.,
+        screenshot_id: screenshot_id.clone(),
+    };
+    let mut responses = Vec::new();
+    for request in [
+        ActionRequest::Click {
+            target: target.clone(),
+            locator: locator.clone(),
+            button: Default::default(),
+            count: 1,
+            hold_ms: 35,
+            channel_pref: Default::default(),
+        },
+        ActionRequest::Scroll {
+            target: target.clone(),
+            locator: Some(locator),
+            page: Some(1.),
+            dx: None,
+            dy: None,
+        },
+        ActionRequest::Drag {
+            target,
+            from: Point { x, y: 10. },
+            to: Point { x: 400., y: 30. },
+            screenshot_id,
+            steps: 10,
+        },
+    ] {
+        responses.push(
+            engine
+                .dispatch(DaemonRequest::ExecuteAction { request })
+                .await,
+        );
+    }
+    responses
+}
+
+#[tokio::test]
+async fn workspace_popup_routes_visible_pixels_in_screen_space() {
+    for response in workspace_popup_actions(300.).await {
+        let DaemonResponse::Action(r) = response else {
+            panic!("expected workspace delivery");
+        };
+        assert_eq!(r.data, Some(serde_json::json!([470., 235.])));
+        assert_eq!(r.delivery_note.as_deref(), Some("iso:popup"));
+    }
+}
+
+#[tokio::test]
+async fn workspace_popup_rejects_outside_crop_before_delivery() {
+    for x in [800., -1., f64::NAN] {
+        for response in workspace_popup_actions(x).await {
+            assert!(matches!(
+                response,
+                DaemonResponse::Error {
+                    code: ActionErrorCode::TargetNotFound,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_popup_transparent_edge_is_not_a_stale_screenshot() {
+    for response in workspace_popup_actions(60.).await {
+        assert!(matches!(
+            response,
+            DaemonResponse::Error {
+                code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                suggested_action: None,
+                ..
+            }
+        ));
     }
 }
 
@@ -915,7 +1065,7 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
             _: bool,
         ) -> Result<DesktopObserveData, PlatformError> {
             Ok(DesktopObserveData {
-                captured_regions: Vec::new(),
+                capture: None,
                 tree: Some(UiTree {
                     title: "WPS".into(),
                     url: None,
@@ -1094,7 +1244,7 @@ async fn click_routes_directly_to_bg_msg_after_two_ax_noops() {
             _: bool,
         ) -> Result<DesktopObserveData, PlatformError> {
             Ok(DesktopObserveData {
-                captured_regions: Vec::new(),
+                capture: None,
                 tree: Some(UiTree {
                     title: "WPS".into(),
                     url: None,
@@ -1291,7 +1441,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
                 (1280, 754)
             };
             Ok(DesktopObserveData {
-                captured_regions: Vec::new(),
+                capture: None,
                 tree: None,
                 png_bytes: Some(vec![0x89, b'P', b'N', b'G']),
                 image_mime: Some("image/png".into()),
@@ -1620,7 +1770,7 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
         ) -> Result<DesktopObserveData, PlatformError> {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             Ok(DesktopObserveData {
-                captured_regions: Vec::new(),
+                capture: None,
                 tree: Some(UiTree {
                     title: "App".into(),
                     url: None,
