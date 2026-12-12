@@ -31,6 +31,11 @@ Every change is gated by workspace invariant suites ([invariants.rs](crates/anyc
 3. **Targeted Window Messages (`bg_msg`)**: Cursor-safe `CGEventPostToPid` (macOS), `PostMessageW` (Windows), and `XSendEvent` (Linux X11).
 4. **Isolated Workspace (`isolated`)**: Off-screen/headless execution (`CreateDesktopW` + dedicated `SetThreadDesktop` worker / Windows `Child Sessions` PiP routing, Linux `weston --backend=headless` / `Xvfb`, macOS background session routing) that continues uninterrupted during lock screens.
 
+### Verified actions
+- **macOS**: `anycu.check({target, role:"checkbox", name, checked:true})` sets a known state without toggling it twice. For MCP use `click` with `checked`. Inspect `verified` and `data.pending` before retrying. Add `observe_after:true, settle:"stable", timeout_ms:1500` to also wait for UI changes.
+- **Windows**: After opening a menu, observe the owner window again. Clicks, scrolling and drags use popup regions from that screenshot, including in local isolated desktops. Use pixels inside the image and avoid transparent popup edges. If the popup changes, take a fresh screenshot.
+- **Browser**: `browser_tab` returns `target` directly on `open` and `attach`. For `goto` and `reload`, `wait_for_settle:true` waits for network and DOM quiet. Check `data.settled` and `data.timed_out`; use `wait_for` for a specific element.
+
 ### Low-Latency Perception & Multi-Level Grounding (`S1–S3` & `W1–W3`)
 - **3-Second Sliding Burst Frame Pool**: macOS `SCStream` (`burst_stream.rs`) and Windows `Windows.Graphics.Capture` D3D11 (`wgc.rs`) with `fast_jpeg` (1280px JPEG Q80) and `16×16` luminance `GridSignature` dirty-ROI detection (`dirty_roi_norm`).
 - **L0 Layout Anchor Hot Cache (`AnchorCache`)**: 256-entry LRU keyed by `(app_id, 32px_bucket, query)` with live `8×8` local patch Hamming-distance verification.

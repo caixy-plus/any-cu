@@ -31,6 +31,11 @@ Agent 可直接在后台完成 观测 → 锚定 → 执行 → 稳定就绪 全
 3. **后台窗口消息 (`bg_msg`)**：macOS `CGEventPostToPid`、Windows `PostMessageW`、Linux X11 `XSendEvent`。
 4. **隔离工作台 (`isolated`)**：锁屏可持续运行——Windows 双模工作台（官方 `Child Sessions` PiP 优先，未开启策略或家庭版自动回退 `CreateDesktopW` + `SetThreadDesktop` 专属无窗线程）、Linux `weston --backend=headless` / `Xvfb`、macOS 后台隔离会话路由。
 
+### 动作验证与等待
+- **macOS**：`anycu.check({target, role:"checkbox", name, checked:true})` 会先读取状态，已开启就不再点击。MCP 使用 `click` 的 `checked` 参数。重试前查看 `verified` 和 `data.pending`。可加 `observe_after:true, settle:"stable", timeout_ms:1500` 等待界面稳定。
+- **Windows**：打开菜单后重新观察主窗口。坐标点击、滚动和拖动会按该次截图记录的弹窗区域分发，本地隔离桌面同样适用。请使用图内坐标，避开弹窗透明边角；弹窗变化后需重新截图。
+- **浏览器**：`browser_tab` 的 `open`、`attach` 直接返回 `target`。`goto`、`reload` 可传 `wait_for_settle:true` 等待网络和 DOM 稳定，查看 `data.settled` 和 `data.timed_out` 判断结果。需要特定元素时用 `wait_for`。
+
 ### 极速感知、五级定位漏斗与自愈剧本
 - **3 秒滑动租约热流池**：macOS `SCStream`（`burst_stream.rs`）与 Windows `Windows.Graphics.Capture` D3D11（`wgc.rs`），支持 `fast_jpeg`（1280px JPEG Q80）及 `16×16` 亮度网格 `dirty_roi_norm` 脏区检测。
 - **L0 布局锚点热缓存 (`AnchorCache`)**：256 项 LRU 缓存，命中后先做实时 `8×8` 局部纹理指纹校验，界面未位移即可跳过全树查询。
