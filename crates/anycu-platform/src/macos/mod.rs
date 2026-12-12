@@ -317,6 +317,78 @@ impl DesktopBackend for MacOsBackend {
             .map_err(|e| PlatformError::Internal(e.to_string()))?
     }
 
+    async fn read_toggle(&self, pid: u32, window_id: u64, path: &str) -> Option<UiNode> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || ax::read_toggle(pid, window_id, &path))
+            .await
+            .ok()?
+    }
+
+    async fn deliver_toggle(
+        &self,
+        request: &ActionRequest,
+        node: &UiNode,
+        is_fallback: bool,
+    ) -> ActionReceipt {
+        let ActionRequest::Click {
+            target: TargetId::DesktopWindow { pid, window_id, .. },
+            channel_pref,
+            hold_ms,
+            ..
+        } = request
+        else {
+            return ActionReceipt::failure(
+                ChannelKind::Ax,
+                0,
+                ActionErrorCode::TargetNotFound,
+                "expected desktop toggle",
+            );
+        };
+        let (pid, window_id, hold_ms, channel_pref) = (*pid, *window_id, *hold_ms, *channel_pref);
+        let pixel = matches!(
+            channel_pref,
+            anycu_core::ActionChannelPreference::BgMsg
+                | anycu_core::ActionChannelPreference::Skylight
+        );
+        let channel = if pixel {
+            ChannelKind::BgMsg
+        } else {
+            ChannelKind::Ax
+        };
+        let node = node.clone();
+        let started = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            ax::deliver_toggle(pid, window_id, &node, channel_pref, hold_ms, is_fallback)
+        })
+        .await;
+        let elapsed = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(Ok(actual)) => ActionReceipt::success(actual, elapsed, false),
+            Ok(Err(e)) => {
+                let code = match e {
+                    PlatformError::NotFound(_) => ActionErrorCode::TargetNotFound,
+                    PlatformError::ScreenLocked => ActionErrorCode::ScreenLocked,
+                    PlatformError::PermissionRequired(_) => ActionErrorCode::PermissionRequired,
+                    PlatformError::BackgroundDeliveryUnsupported(_) => {
+                        ActionErrorCode::BackgroundDeliveryUnsupported
+                    }
+                    _ => ActionErrorCode::InternalError,
+                };
+                let mut receipt = ActionReceipt::failure(channel, elapsed, code, e.to_string());
+                if let PlatformError::PermissionRequired(kind) = e {
+                    receipt.missing_permission = Some(kind);
+                }
+                receipt
+            }
+            Err(e) => ActionReceipt::failure(
+                channel,
+                elapsed,
+                ActionErrorCode::InternalError,
+                e.to_string(),
+            ),
+        }
+    }
+
     async fn execute_action(
         &self,
         req: &ActionRequest,
@@ -335,7 +407,11 @@ impl DesktopBackend for MacOsBackend {
         let elapsed = start.elapsed().as_millis() as u64;
         match res {
             Ok(Ok((channel, note))) => {
-                let mut r = ActionReceipt::success(channel, elapsed, true);
+                let mut r = ActionReceipt::success(
+                    channel,
+                    elapsed,
+                    !matches!(req, ActionRequest::Click { .. }),
+                );
                 r.delivery_note = note;
                 r
             }
@@ -481,6 +557,10 @@ impl DesktopBackend for MacOsBackend {
 
     fn window_bounds(&self, window_id: u64) -> Option<Rect> {
         apps::window_bounds_by_id(window_id)
+    }
+
+    fn matches_window_owner(&self, app_id: &str, pid: u32, window_id: u64) -> bool {
+        apps::matches_window_owner(app_id, pid, window_id)
     }
 
     async fn sample_window_luma_signature(&self, window_id: u64) -> Option<GridSignature> {

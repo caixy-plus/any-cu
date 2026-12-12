@@ -178,6 +178,37 @@ impl WindowTucker {
         let _ = write_records_atomic(&self.store_path, &records);
     }
 
+    pub(super) fn owns_offscreen_point(
+        &self,
+        pid: u32,
+        window_id: u64,
+        window: Rect,
+        point: anycu_core::Point,
+    ) -> bool {
+        if !self.is_enabled() || !window.contains(point) {
+            return false;
+        }
+        let owned = self.entries.lock().ok().is_some_and(|entries| {
+            entries.get(&window_id).is_some_and(|entry| {
+                entry.record.pid == pid
+                    && entry.record.tucked_x == window.x
+                    && entry.record.tucked_y == window.y
+                    && entry.last_access.elapsed() < self.lease_ttl
+            })
+        });
+        owned
+            && CGDisplay::active_displays().is_ok_and(|displays| {
+                !displays.is_empty()
+                    && displays.iter().all(|id| {
+                        let b = CGDisplay::new(*id).bounds();
+                        point.x < b.origin.x
+                            || point.x >= b.origin.x + b.size.width
+                            || point.y < b.origin.y
+                            || point.y >= b.origin.y + b.size.height
+                    })
+            })
+    }
+
     pub fn ensure_tucked_or_touch(self: &Arc<Self>, pid: u32, window_id: u64, app_id: &str) {
         if !self.is_enabled() || window_id == 0 || pid == std::process::id() {
             return;

@@ -24,7 +24,15 @@ pub struct SnapshotRecord {
     pub target: TargetId,
     pub tree: UiTree,
     pub window_bounds: Option<Rect>,
+    /// Compact text can only diff against a snapshot presented in the same units and crop.
+    pub display: Option<DisplayGeometry>,
     pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayGeometry {
+    pub screen_bounds: Option<Rect>,
+    pub image_bounds: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +204,16 @@ impl SnapshotStore {
         tree: UiTree,
         window_bounds: Option<Rect>,
     ) -> SnapshotId {
+        self.insert_observation(target, tree, window_bounds, None)
+    }
+
+    pub fn insert_observation(
+        &mut self,
+        target: TargetId,
+        tree: UiTree,
+        window_bounds: Option<Rect>,
+        display: Option<DisplayGeometry>,
+    ) -> SnapshotId {
         let now = Instant::now();
         self.prune_expired(now);
         let id = SnapshotId(format!("snap_{}", self.next_seq));
@@ -208,6 +226,7 @@ impl SnapshotStore {
                 target,
                 tree,
                 window_bounds,
+                display,
                 created_at: now,
             },
         );

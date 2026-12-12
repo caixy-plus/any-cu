@@ -139,6 +139,35 @@ pub trait DesktopBackend: Send + Sync {
         resolved_backend_key: Option<&str>,
         resolved_rect: Option<Rect>,
     ) -> ActionReceipt;
+    /// Re-read a single grounded control. Native AX overrides this to avoid walking the tree.
+    async fn read_toggle(
+        &self,
+        pid: u32,
+        window_id: u64,
+        path: &str,
+    ) -> Option<anycu_core::UiNode> {
+        let data = self
+            .observe_window(pid, window_id, ObservationMode::Tree, None, false)
+            .await
+            .ok()?;
+        let tree = data.tree?;
+        tree.flatten()
+            .into_iter()
+            .find(|n| n.backend_key.as_deref() == Some(path))
+            .cloned()
+    }
+
+    /// One channel only: the caller owns verification and the single retry budget.
+    /// Automatic retries may select BgMsg, but cannot opt in to off-display hit inference.
+    async fn deliver_toggle(
+        &self,
+        request: &ActionRequest,
+        node: &anycu_core::UiNode,
+        _is_fallback: bool,
+    ) -> ActionReceipt {
+        self.execute_action(request, node.backend_key.as_deref(), node.bounds)
+            .await
+    }
     fn check_permissions(&self) -> SystemPermissionsReport;
     async fn probe_permission_live(&self, kind: PermissionKind) -> (bool, String) {
         let report = self.check_permissions();
@@ -156,6 +185,9 @@ pub trait DesktopBackend: Send + Sync {
     }
     fn window_bounds(&self, _window_id: u64) -> Option<Rect> {
         None
+    }
+    fn matches_window_owner(&self, _app_id: &str, _pid: u32, _window_id: u64) -> bool {
+        true
     }
     async fn sample_window_luma_signature(&self, _window_id: u64) -> Option<GridSignature> {
         None

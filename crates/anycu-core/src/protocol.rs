@@ -314,6 +314,17 @@ pub struct ObserveResult {
     pub image_mime: Option<String>,
     pub image_width: Option<u32>,
     pub image_height: Option<u32>,
+    /// Extent of this observation in desktop points, window-local points and image pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_roi_norm: Option<Rect>,
     pub screen_locked: bool,
@@ -357,10 +368,20 @@ pub enum DaemonRequest {
     },
     WaitSettled {
         target: TargetId,
+        #[serde(default)]
+        stable: bool,
         #[serde(default = "default_min_quiet_ms")]
         min_quiet_ms: u64,
         #[serde(default = "default_settle_timeout_ms")]
         timeout_ms: u64,
+    },
+    /// Kept distinct on the wire so an older daemon cannot treat a check as a blind click.
+    Check {
+        target: TargetId,
+        locator: TargetLocator,
+        checked: bool,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
     },
     ExecuteAction {
         request: ActionRequest,

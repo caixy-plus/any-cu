@@ -114,6 +114,18 @@ if (!globalThis.__anycu_sdk_installed) {
     const raw = await globalThis.__anycu_invoke(method, JSON.stringify(args ?? {}));
     return JSON.parse(raw);
   };
+  const act = async (method, args) => {
+    const r = await invoke(method, args);
+    if (!args?.observe_after || !(r.ok || r.data?.delivered)) return r;
+    const stable = args.settle === "stable";
+    const target = args.target;
+    const settle = await invoke("wait_settled", { target, settle: args.settle,
+      min_quiet_ms: stable ? 120 : 28, timeout_ms: args.timeout_ms ?? (stable ? 1500 : 220) });
+    const obs = await invoke("observe", { target, mode: "tree", disable_diff: stable });
+    r.after_observe = { snapshot_id: obs.snapshot_id, observation: obs.observation,
+      tree_space: obs.tree_space, settle, error: obs.message };
+    return r;
+  };
   const matchStr = (hay, needle) => {
     if (!needle) return true;
     if (hay == null) return false;
@@ -144,6 +156,7 @@ if (!globalThis.__anycu_sdk_installed) {
           value: node.value ?? null,
           bounds: node.bounds ?? null,
           enabled: Boolean(node.enabled),
+          checked: node.checked ?? null,
           actions: Array.isArray(node.actions) ? node.actions : [],
         });
         if (q.limit && out.length >= q.limit) return;
@@ -169,12 +182,13 @@ if (!globalThis.__anycu_sdk_installed) {
       }
       return invoke("observe", { target, ...(opts ?? {}) });
     },
-    click: (args) => invoke("click", args),
-    typeText: (args) => invoke("type_text", args),
-    setValue: (args) => invoke("set_value", args),
-    paste: (args) => invoke("paste", args),
-    pressKey: (args) => invoke("press_key", args),
-    scroll: (args) => invoke("scroll", args),
+    click: (args) => act(args?.checked == null ? "click" : "check", args),
+    check: (args) => act("check", args),
+    typeText: (args) => act("type_text", args),
+    setValue: (args) => act("set_value", args),
+    paste: (args) => act("paste", args),
+    pressKey: (args) => act("press_key", args),
+    scroll: (args) => act("scroll", args),
     select: (args) => invoke("select", args),
     drag: (args) => invoke("drag", args),
     browserTab: (args) => invoke("browser_tab", args),
@@ -239,8 +253,9 @@ if (!globalThis.__anycu_sdk_installed) {
     savePlaybook: (name, spec = {}) => invoke("save_playbook", { ...(spec ?? {}), name }),
     batch: async (target, steps = [], opts = {}) => {
       const settle = opts?.settle !== false;
-      const minQuietMs = Number(opts?.min_quiet_ms ?? 28);
-      const timeoutMs = Number(opts?.timeout_ms ?? 450);
+      const stable = opts?.settle === "stable";
+      const minQuietMs = Number(opts?.min_quiet_ms ?? (stable ? 120 : 28));
+      const timeoutMs = Number(opts?.timeout_ms ?? (stable ? 1500 : 450));
       const list = Array.isArray(steps) ? steps : [];
       const results = [];
       const started = Date.now();
@@ -249,6 +264,7 @@ if (!globalThis.__anycu_sdk_installed) {
         if ("sleep" in step) return { kind: "sleep", ms: Number(step.sleep ?? 0) };
         const pairs = [
           ["click", "click"],
+          ["check", "check"],
           ["type_text", "type_text"],
           ["typeText", "type_text"],
           ["set_value", "set_value"],
@@ -302,15 +318,14 @@ if (!globalThis.__anycu_sdk_installed) {
           continue;
         }
         const payload = { target, ...mapped.payload };
+        if (mapped.method === "click" && payload.checked != null) mapped.method = "check";
         let res = await invoke(mapped.method, payload);
         let latestObs = null;
-        if (!isOk(res) && isRecoverable(res)) {
+        // Never attach a previous tree's eN to a new snapshot. Check owns its own retries.
+        if (!isOk(res) && isRecoverable(res) && mapped.method !== "check" &&
+            !payload.snapshot_id && !payload.ref && !payload.ref_id && !payload.locator && !res.data?.delivered) {
           latestObs = await invoke("observe", { target, mode: "full", fast_jpeg: true, disable_diff: true });
-          const retryPayload = { ...payload };
-          if (latestObs?.snapshot_id && "snapshot_id" in retryPayload) {
-            retryPayload.snapshot_id = latestObs.snapshot_id;
-          }
-          res = await invoke(mapped.method, retryPayload);
+          res = await invoke(mapped.method, payload);
         }
         if (!isOk(res)) {
           if (!latestObs) {
@@ -329,7 +344,10 @@ if (!globalThis.__anycu_sdk_installed) {
         }
         results.push({ step: i, method: mapped.method, ok: true, result: res });
         if (settle && i < list.length - 1 && mapped.method !== "wait_settled" && mapped.method !== "observe") {
-          await invoke("wait_settled", { target, min_quiet_ms: minQuietMs, timeout_ms: timeoutMs });
+          const wait = await invoke("wait_settled", { target: payload.target, settle: opts?.settle, min_quiet_ms: minQuietMs, timeout_ms: timeoutMs });
+          if (stable && !wait.settled) {
+            return { ok: false, failed_step: i, reason: "interface did not settle", settle: wait, results, elapsed_ms: Date.now() - started };
+          }
         }
       }
       return { ok: true, steps_completed: list.length, results, elapsed_ms: Date.now() - started };
@@ -356,6 +374,7 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.workspace({ sub_action: 'list'|'create'|'launch'|'stop', ... })",
       "- await anycu.observe(target, { mode?: 'tree'|'image'|'full', view?: 'compact'|'interactive', filter?, rect?, disable_diff?, fast_jpeg?, include_ocr?, som? }) | await anycu.observe({ target, ... })",
       "- await anycu.click({ target, ref_id|ref, snapshot_id } | { target, x, y, screenshot_id, channel_pref? } | { target, selector | role | name })",
+      "- await anycu.check({target, role:'checkbox', name, checked:true}) // AX; verify r.verified, r.data.checked. Actions: observe_after:true, settle:'stable', timeout_ms:1500",
       "- await anycu.typeText({ target, text, ref_id?, snapshot_id?, clear?, submit? })",
       "- await anycu.setValue({ target, ref_id, snapshot_id, value, autosubmit? })",
       "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files', ref_id?, snapshot_id?, x?, y?, screenshot_id? })",

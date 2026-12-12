@@ -96,6 +96,9 @@ impl DesktopBackend for MockDesktopBackend {
 
 struct MockWorkspaceProvider;
 
+#[path = "fixtures/reliability.rs"]
+mod reliability;
+
 #[async_trait]
 impl IsolatedWorkspaceProvider for MockWorkspaceProvider {
     async fn list_workspaces(&self) -> Vec<WorkspaceInfo> {
@@ -1432,6 +1435,11 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
     else {
         panic!("expected Observed");
     };
+    let metadata = serde_json::to_value(&obs_crop).unwrap();
+    assert_eq!(metadata["screen_bounds"]["y"], 134.0);
+    assert_eq!(metadata["window_bounds"]["y"], 100.0);
+    assert_eq!(metadata["image_bounds"]["width"], 1200.0);
+    assert_eq!(metadata["scale_factor"], 2.0);
     let crop_shot = obs_crop.screenshot_id.expect("crop screenshot_id");
 
     let drag_resp = engine

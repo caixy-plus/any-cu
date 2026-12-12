@@ -25,6 +25,21 @@ pub struct UiNode {
 }
 
 impl UiNode {
+    pub fn matches_role(&self, role: &str) -> bool {
+        fn bare(s: &str) -> &str {
+            if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("AX")) {
+                &s[2..]
+            } else {
+                s
+            }
+        }
+        bare(&self.role).eq_ignore_ascii_case(bare(role))
+    }
+
+    pub fn is_toggle(&self) -> bool {
+        self.matches_role("checkbox") || self.matches_role("switch")
+    }
+
     pub fn is_interactive(&self) -> bool {
         if !self.actions.is_empty() {
             return true;
@@ -58,6 +73,7 @@ impl UiNode {
                 | "slider"
                 | "axslider"
                 | "switch"
+                | "axswitch"
                 | "option"
                 | "listbox"
                 | "axrow"
@@ -184,14 +200,21 @@ pub fn format_node_line(node: &UiNode, depth: usize) -> String {
             b.height.round() as i64
         ));
     }
-    if !node.enabled {
+    if node.is_toggle() {
+        meta.push(format!("enabled={}", node.enabled));
+        if node.bounds.is_some_and(|r| r.width <= 1. || r.height <= 1.) {
+            meta.push("tiny".into());
+        }
+    } else if !node.enabled {
         meta.push("disabled".to_string());
     }
     if node.focused {
         meta.push("focused".to_string());
     }
     if let Some(checked) = node.checked {
-        meta.push(if checked { "checked" } else { "unchecked" }.to_string());
+        meta.push(format!("checked={checked}"));
+    } else if node.is_toggle() {
+        meta.push("checked=unknown".into());
     }
     if let Some(id) = node.identifier.as_deref().filter(|s| !s.is_empty()) {
         meta.push(format!("id={id}"));
@@ -205,49 +228,124 @@ pub fn format_node_line(node: &UiNode, depth: usize) -> String {
     line
 }
 
+#[derive(Default)]
+struct TreeFilter<'a> {
+    role: Option<&'a str>,
+    interactive: bool,
+    dialog: bool,
+    context: usize,
+    literal: String,
+    regex: Option<regex::Regex>,
+}
+
+impl<'a> TreeFilter<'a> {
+    fn parse(mut text: &'a str) -> Self {
+        let mut f = Self::default();
+        loop {
+            let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+            match word {
+                "interactive:true" => f.interactive = true,
+                "dialog:true" => f.dialog = true,
+                _ if word.starts_with("role:") => f.role = Some(&word[5..]),
+                _ if word.starts_with("context:") => {
+                    f.context = word[8..].parse::<usize>().unwrap_or(0).min(4);
+                }
+                _ => break,
+            }
+            text = rest.trim_start();
+        }
+        if let Some(literal) = text.strip_prefix("literal:") {
+            f.literal = literal.to_ascii_lowercase();
+        } else {
+            let pattern = text
+                .strip_prefix("re:")
+                .or_else(|| text.contains('|').then_some(text));
+            f.regex = pattern.and_then(|p| {
+                regex::RegexBuilder::new(p)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .ok()
+            });
+            f.literal = text.to_ascii_lowercase();
+        }
+        f
+    }
+
+    fn matches(&self, node: &UiNode, line: &str) -> bool {
+        (!self.interactive || node.is_interactive())
+            && self.role.is_none_or(|r| node.matches_role(r))
+            && match &self.regex {
+                Some(re) => re.is_match(line),
+                None => {
+                    self.literal.is_empty() || line.to_ascii_lowercase().contains(&self.literal)
+                }
+            }
+    }
+}
+
 pub fn render_tree_lines(
     tree: &UiTree,
     view: ObservationView,
     filter: Option<&str>,
 ) -> Vec<String> {
-    let filter_lc = filter.map(|f| f.to_ascii_lowercase());
+    let filter = TreeFilter::parse(filter.unwrap_or_default());
     let mut lines = Vec::new();
-
-    fn subtree_has_interactive(node: &UiNode) -> bool {
-        node.is_interactive() || node.children.iter().any(subtree_has_interactive)
-    }
 
     fn walk(
         nodes: &[UiNode],
         depth: usize,
         view: ObservationView,
-        filter_lc: Option<&str>,
-        out: &mut Vec<String>,
-    ) {
+        filter: &TreeFilter<'_>,
+        inherited: usize,
+        out: &mut Vec<(String, bool)>,
+    ) -> (bool, usize) {
+        let mut interactive = false;
+        let mut up = 0;
         for node in nodes {
-            let include = match view {
+            let line = format_node_line(node, depth);
+            let hit = filter.matches(node, &line);
+            let index = out.len();
+            out.push((line, false));
+            let down = if hit {
+                filter.context
+            } else {
+                inherited.saturating_sub(1)
+            };
+            let (child_interactive, child_context) =
+                walk(&node.children, depth + 1, view, filter, down, out);
+            let active = node.is_interactive() || child_interactive;
+            interactive |= active;
+            let visible = match view {
                 ObservationView::Compact => {
                     node.has_meaningful_content() || !node.children.is_empty()
                 }
-                ObservationView::Interactive => subtree_has_interactive(node),
+                ObservationView::Interactive => active,
             };
-            if !include {
-                continue;
+            out[index].1 = (visible && hit) || inherited > 0 || child_context > 0;
+            if visible && hit {
+                up = up.max(filter.context);
             }
-            let line = format_node_line(node, depth);
-            let matches_filter = match filter_lc {
-                Some(f) => line.to_ascii_lowercase().contains(f),
-                None => true,
-            };
-            if matches_filter && (view != ObservationView::Interactive || node.is_interactive() || !node.children.is_empty()) {
-                out.push(line);
-            }
-            walk(&node.children, depth + 1, view, filter_lc, out);
+            up = up.max(child_context.saturating_sub(1));
         }
+        (interactive, up)
     }
 
-    walk(&tree.roots, 0, view, filter_lc.as_deref(), &mut lines);
+    let roots = if filter.dialog {
+        let dialog = tree.flatten().into_iter().rev().find(|n| {
+            ["dialog", "systemdialog", "sheet", "alertdialog", "popover"]
+                .iter()
+                .any(|role| n.matches_role(role))
+        });
+        dialog.map_or(&[][..], std::slice::from_ref)
+    } else {
+        &tree.roots
+    };
+    walk(roots, 0, view, &filter, 0, &mut lines);
     lines
+        .into_iter()
+        .filter_map(|(line, show)| show.then_some(line))
+        .collect()
 }
 
 pub fn render_tree(
@@ -410,7 +508,7 @@ pub fn find_nodes(tree: &UiTree, query: &NodeQuery) -> Vec<NodeMatch> {
 
     for node in tree.flatten() {
         if let Some(role) = &query.role
-            && !node.role.eq_ignore_ascii_case(role)
+            && !node.matches_role(role)
         {
             continue;
         }
@@ -545,6 +643,52 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn filtered_dialog_keeps_refs_and_only_requested_context() {
+        let mut tree = sample_tree("Submit");
+        let mut dialog = tree.roots[0].children.pop().unwrap();
+        dialog.role = "AXDialog".into();
+        let mut child = tree.roots[0].children[0].clone();
+        child.ref_id = "e4".into();
+        dialog.children.push(child);
+        tree.roots[0].children.push(dialog);
+        let filter = |f| render_tree_lines(&tree, ObservationView::Compact, Some(f)).join("\n");
+        let hits = filter("dialog:true role:textbox interactive:true re:em[a-z]+");
+        assert!(hits.contains("ref=e4"));
+        assert!(!hits.contains("ref=e2"));
+        let ctx = filter("context:1 role:dialog");
+        assert!(ctx.contains("ref=e1") && ctx.contains("ref=e4"));
+        assert!(!ctx.contains("ref=e2"));
+        assert!(filter("literal:Submit|Email").is_empty());
+    }
+
+    #[test]
+    fn electron_toggle_is_searchable_with_explicit_state() {
+        let mut tree = sample_tree("Gemini 4 Carbon");
+        let toggle = &mut tree.roots[0].children[1];
+        toggle.role = "AXCheckBox".into();
+        toggle.checked = Some(false);
+        let lines = render_tree_lines(
+            &tree,
+            ObservationView::Compact,
+            Some("Model|模型|Gemini|Ultra"),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("checked=false"));
+        assert!(lines[0].contains("enabled=true"));
+        assert_eq!(
+            find_nodes(
+                &tree,
+                &NodeQuery {
+                    role: Some("checkbox".into()),
+                    ..Default::default()
+                }
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]

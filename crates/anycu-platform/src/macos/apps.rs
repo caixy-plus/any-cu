@@ -122,6 +122,23 @@ pub fn window_bounds_by_id(window_id: u64) -> Option<Rect> {
     window_record_by_id(window_id).map(|rec| rec.bounds)
 }
 
+pub(super) fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let record = window_record_by_id(window_id);
+    if window_id != 0 && record.as_ref().is_none_or(|r| r.owner_pid != pid) {
+        return false;
+    }
+    let actual = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier().or_else(|| app.localizedName()))
+        .map(|s| s.to_string())
+        .or_else(|| record.map(|r| r.owner_name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("pid:{pid}"));
+    actual == app_id
+}
+
 pub fn is_window_on_screen_by_id(window_id: u64) -> Option<bool> {
     window_record_by_id(window_id).map(|rec| rec.is_on_screen)
 }

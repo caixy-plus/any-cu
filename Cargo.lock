@@ -149,6 +149,7 @@ version = "0.1.6"
 dependencies = [
  "dirs 6.0.0",
  "image",
+ "regex",
  "schemars 1.2.3",
  "serde",
  "serde_json",

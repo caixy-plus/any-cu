@@ -339,6 +339,7 @@ fn child_node_cap(
 
 struct BatchedAxAttrs {
     role: String,
+    checked: Option<bool>,
     name: Option<String>,
     value: Option<String>,
     description: Option<String>,
@@ -354,7 +355,54 @@ fn cftype_as_string(item: &CFType) -> Option<String> {
 }
 
 fn cftype_as_bool(item: &CFType) -> Option<bool> {
-    item.downcast::<CFBoolean>().map(bool::from)
+    if let Some(v) = item.downcast::<CFBoolean>() {
+        return Some(bool::from(v));
+    }
+    if let Some(n) = item.downcast::<CFNumber>() {
+        return match n.to_i64()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None, // NSControlStateValueMixed / ARIA mixed
+        };
+    }
+    match cftype_as_string(item)?.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "unchecked" => Some(false),
+        "1" | "true" | "on" | "checked" => Some(true),
+        _ => None,
+    }
+}
+
+fn ax_checked(role: &str, value: &CFType) -> Option<bool> {
+    match role {
+        "AXCheckBox" | "AXSwitch" | "AXRadioButton" => cftype_as_bool(value),
+        _ => None,
+    }
+}
+
+fn compact_wrapper(frame: Rect, group: Rect) -> bool {
+    (8.0..=80.0).contains(&group.width)
+        && (8.0..=48.0).contains(&group.height)
+        && group.contains(frame.center())
+}
+
+// Electron sometimes exposes a visually hidden input inside the switch's wrapper.
+// Only inherit a compact frame from a group containing this input and nothing else.
+fn toggle_frame(elem: AXUIElementRef, role: &str, frame: Option<Rect>) -> Option<Rect> {
+    let b = frame?;
+    if !matches!(role, "AXCheckBox" | "AXSwitch") || (b.width > 1. && b.height > 1.) {
+        return frame;
+    }
+    if let Some(parent) = copy_single_element_attr(elem, "AXParent")
+        && copy_string_attr(parent.0, "AXRole").as_deref() == Some("AXGroup")
+        && let Some(p) = copy_rect_attr(parent.0)
+        && compact_wrapper(b, p)
+        && let [child] = copy_children(parent.0).as_slice()
+        // SAFETY: both AX elements are live for the duration of the comparison.
+        && unsafe { core_foundation::base::CFEqual(child.0.cast(), elem.cast()) != 0 }
+    {
+        return Some(p);
+    }
+    frame
 }
 
 fn cftype_pair_as_rect(pos_raw: &CFType, size_raw: &CFType) -> Option<Rect> {
@@ -400,6 +448,7 @@ fn copy_node_attrs_batched(elem: AXUIElementRef) -> BatchedAxAttrs {
         CFString::new("AXFocused"),
         CFString::new("AXPosition"),
         CFString::new("AXSize"),
+        CFString::new("AXSubrole"),
     ]);
 
     let mut out_ref: CFArrayRef = std::ptr::null();
@@ -416,13 +465,26 @@ fn copy_node_attrs_batched(elem: AXUIElementRef) -> BatchedAxAttrs {
     if err == kAXErrorSuccess && !out_ref.is_null() {
         let vals: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out_ref) };
         if vals.len() >= 11 {
-            let role = vals
+            let mut role = vals
                 .get(0)
                 .and_then(|v| cftype_as_string(&v))
                 .unwrap_or_else(|| "AXUnknown".to_string());
-            let title = vals.get(1).and_then(|v| cftype_as_string(&v));
+            if matches!(role.as_str(), "AXGroup" | "AXWindow" | "AXCheckBox")
+                && let Some(sub) = vals.get(11).and_then(|v| cftype_as_string(&v))
+                && matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXSwitch")
+            {
+                role = sub;
+            }
+            let title = vals
+                .get(1)
+                .and_then(|v| cftype_as_string(&v))
+                .filter(|s| !s.trim().is_empty());
             let ax_desc = vals.get(2).and_then(|v| cftype_as_string(&v));
-            let value = vals.get(3).and_then(|v| cftype_as_string(&v));
+            let checked = vals.get(3).and_then(|v| ax_checked(&role, &v));
+            let value = vals
+                .get(3)
+                .and_then(|v| cftype_as_string(&v))
+                .filter(|_| checked.is_none());
             let description = vals.get(4).and_then(|v| cftype_as_string(&v));
             let identifier = vals.get(5).and_then(|v| cftype_as_string(&v));
             let placeholder = vals.get(6).and_then(|v| cftype_as_string(&v));
@@ -434,6 +496,8 @@ fn copy_node_attrs_batched(elem: AXUIElementRef) -> BatchedAxAttrs {
             };
             let name = title.or(ax_desc).or_else(|| placeholder.clone());
             return BatchedAxAttrs {
+                bounds: toggle_frame(elem, &role, bounds),
+                checked,
                 role,
                 name,
                 value,
@@ -442,27 +506,36 @@ fn copy_node_attrs_batched(elem: AXUIElementRef) -> BatchedAxAttrs {
                 placeholder,
                 enabled,
                 focused,
-                bounds,
             };
         }
     }
 
     // Fallback to individual attribute IPC calls if batching is unsupported for this element.
-    let role = copy_string_attr(elem, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    let role = copy_string_attr(elem, "AXSubrole")
+        .filter(|s| matches!(s.as_str(), "AXDialog" | "AXSystemDialog" | "AXSwitch"))
+        .or_else(|| copy_string_attr(elem, "AXRole"))
+        .unwrap_or_else(|| "AXUnknown".to_string());
     let placeholder = copy_string_attr(elem, "AXPlaceholderValue");
     let name = copy_string_attr(elem, "AXTitle")
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| copy_string_attr(elem, "AXDescription"))
         .or_else(|| placeholder.clone());
+    let value = copy_attr_raw(elem, "AXValue");
+    let checked = value.as_ref().and_then(|v| ax_checked(&role, v));
     BatchedAxAttrs {
+        bounds: toggle_frame(elem, &role, copy_rect_attr(elem)),
+        checked,
         role,
         name,
-        value: copy_string_attr(elem, "AXValue"),
+        value: value
+            .as_ref()
+            .and_then(cftype_as_string)
+            .filter(|_| checked.is_none()),
         description: copy_string_attr(elem, "AXHelp"),
         identifier: copy_string_attr(elem, "AXIdentifier"),
         placeholder,
         enabled: copy_bool_attr(elem, "AXEnabled").unwrap_or(true),
         focused: copy_bool_attr(elem, "AXFocused").unwrap_or(false),
-        bounds: copy_rect_attr(elem),
     }
 }
 
@@ -549,6 +622,23 @@ fn build_ax_node(
         ancestors.pop();
     }
 
+    let mut node = node_from_attrs(attrs, path, ref_id, actions, children);
+    if node.is_toggle() {
+        // A recycled AXChildren index alone is not an element identity.
+        // SAFETY: build_ax_node owns the AX element for the whole traversal.
+        let hash = unsafe { core_foundation::base::CFHash(elem.cast()) };
+        node.backend_key = Some(format!("{path}#{hash}"));
+    }
+    node
+}
+
+fn node_from_attrs(
+    attrs: BatchedAxAttrs,
+    path: &str,
+    ref_id: String,
+    actions: Vec<String>,
+    children: Vec<UiNode>,
+) -> UiNode {
     UiNode {
         ref_id,
         role: attrs.role,
@@ -561,14 +651,275 @@ fn build_ax_node(
         bounds: attrs.bounds,
         enabled: attrs.enabled,
         focused: attrs.focused,
-        checked: None,
+        checked: attrs.checked,
         actions,
         children,
         backend_key: Some(path.to_string()),
     }
 }
 
+fn live_toggle(
+    pid: u32,
+    window_id: u64,
+    path: &str,
+) -> Result<(OwnedAxElement, UiNode), PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    let elem = resolve_element_by_path(pid, path)?;
+    let mut wid = 0;
+    // SAFETY: the path resolution above retains elem, wid is a valid out parameter.
+    if unsafe { _AXUIElementGetWindow(elem.0, &mut wid) } != kAXErrorSuccess
+        || window_id == 0
+        || u64::from(wid) != window_id
+    {
+        return Err(PlatformError::NotFound("AX window changed".into()));
+    }
+    let attrs = copy_node_attrs_batched(elem.0);
+    Ok((
+        elem,
+        node_from_attrs(attrs, path, String::new(), vec![], vec![]),
+    ))
+}
+
+pub(super) fn read_toggle(pid: u32, window_id: u64, path: &str) -> Option<UiNode> {
+    live_toggle(pid, window_id, path).ok().map(|(_, node)| node)
+}
+
+// Electron pairs its web view host with an empty, identically sized native
+// layout group. This exception must never apply to content inside the WebArea.
+fn empty_host_peer(peer: AXUIElementRef, host: AXUIElementRef, frame: Rect) -> bool {
+    let attrs = copy_node_attrs_batched(peer);
+    attrs.role == "AXGroup"
+        && !attrs.focused
+        && attrs.name.as_deref().is_none_or(str::is_empty)
+        && attrs.identifier.as_deref().is_none_or(str::is_empty)
+        && attrs.bounds == Some(frame)
+        && copy_rect_attr(host) == Some(frame)
+        && copy_string_attr(host, "AXRole").as_deref() == Some("AXGroup")
+        && copy_attr_raw(peer, "AXChildren")
+            .and_then(|v| v.downcast::<CFArray>())
+            .is_some_and(|children| children.is_empty())
+        && !copy_actions(peer).iter().any(|action| action == "AXPress")
+}
+
+// AppKit can return AXMenuBar for every point beyond the display. Only for our
+// own tucked WebArea, require a unique path through the live window at that point.
+fn unique_window_hit(elem: AXUIElementRef, window_id: u64, bounds: Rect) -> bool {
+    let start = Instant::now();
+    let pt = bounds.center();
+    let mut web = false;
+    // SAFETY: caller retains elem for the whole hit test.
+    let Some(mut child) = (unsafe { OwnedAxElement::from_borrowed(elem) }) else {
+        return false;
+    };
+    for _ in 0..AX_MAX_DEPTH {
+        let Some(parent) = copy_single_element_attr(child.0, "AXParent") else {
+            return false;
+        };
+        let Some(frame) = copy_rect_attr(parent.0).filter(|r| r.contains(pt)) else {
+            return false;
+        };
+        let role = copy_string_attr(parent.0, "AXRole");
+        let mut found = false;
+        let children = copy_children(parent.0);
+        for other in &children {
+            if start.elapsed() > Duration::from_millis(250) {
+                return false;
+            }
+            // SAFETY: both elements are retained for this comparison.
+            if unsafe { core_foundation::base::CFEqual(other.0.cast(), child.0.cast()) != 0 } {
+                found = true;
+            } else if copy_rect_attr(other.0).is_none_or(|r| r.contains(pt))
+                && !(web
+                    && children.len() == 2
+                    && role.as_deref() == Some("AXGroup")
+                    && empty_host_peer(other.0, child.0, frame))
+            {
+                return false;
+            }
+        }
+        if !found {
+            return false;
+        }
+        match role.as_deref() {
+            Some("AXWebArea") => web = true,
+            Some("AXWindow") => {
+                let mut wid = 0;
+                // SAFETY: parent is retained and wid is a writable out parameter.
+                return web
+                    && unsafe { _AXUIElementGetWindow(parent.0, &mut wid) } == kAXErrorSuccess
+                    && u64::from(wid) == window_id;
+            }
+            None => return false,
+            _ => {}
+        }
+        child = parent;
+    }
+    false
+}
+
+fn hit_is_toggle(
+    pid: u32,
+    window_id: u64,
+    window: Rect,
+    elem: AXUIElementRef,
+    bounds: Rect,
+    explicit_bg_msg: bool,
+) -> bool {
+    let Some(app) =
+        (unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) })
+    else {
+        return false;
+    };
+    let pt = bounds.center();
+    let mut hit = std::ptr::null_mut();
+    // SAFETY: app is retained and successful Copy returns an owned AX element.
+    if unsafe { AXUIElementCopyElementAtPosition(app.0, pt.x as f32, pt.y as f32, &mut hit) }
+        != kAXErrorSuccess
+    {
+        return false;
+    }
+    let Some(hit) = (unsafe { OwnedAxElement::from_create(hit) }) else {
+        return false;
+    };
+    if unsafe { core_foundation::base::CFEqual(hit.0.cast(), elem.cast()) != 0 } {
+        return true;
+    }
+    if copy_string_attr(hit.0, "AXRole").as_deref() == Some("AXMenuBar") {
+        // AX geometry cannot account for DOM-only pointer interceptors.
+        // Auto and its retries require a real hit, never geometry alone.
+        return explicit_bg_msg
+            && super::window_tuck::global_window_tucker()
+                .owns_offscreen_point(pid, window_id, window, pt)
+            && unique_window_hit(elem, window_id, bounds);
+    }
+    // Only a previously validated sole-child wrapper may stand in for a hidden input.
+    copy_rect_attr(elem)
+        .is_some_and(|b| (b.width <= 1. || b.height <= 1.) && compact_wrapper(b, bounds))
+        && copy_rect_attr(hit.0) == Some(bounds)
+        && copy_single_element_attr(elem, "AXParent").is_some_and(|p| unsafe {
+            core_foundation::base::CFEqual(hit.0.cast(), p.0.cast()) != 0
+        })
+}
+
+fn inside_web_area(elem: AXUIElementRef) -> bool {
+    let mut current = copy_single_element_attr(elem, "AXParent");
+    for _ in 0..AX_MAX_DEPTH {
+        let Some(parent) = current else { break };
+        match copy_string_attr(parent.0, "AXRole").as_deref() {
+            Some("AXWebArea") => return true,
+            Some("AXWindow") | None => break,
+            _ => current = copy_single_element_attr(parent.0, "AXParent"),
+        }
+    }
+    false
+}
+
+/// Revalidate and press the same retained AX element, without the generic hit-test retry.
+pub(super) fn deliver_toggle(
+    pid: u32,
+    window_id: u64,
+    expected: &UiNode,
+    preference: anycu_core::ActionChannelPreference,
+    hold_ms: u64,
+    is_fallback: bool,
+) -> Result<anycu_core::ChannelKind, PlatformError> {
+    use anycu_core::{ActionChannelPreference as Pref, ChannelKind};
+    let path = expected
+        .backend_key
+        .as_deref()
+        .ok_or_else(|| PlatformError::NotFound("missing AX path".into()))?;
+    let (elem, live) = live_toggle(pid, window_id, path)?;
+    if !live.enabled
+        || !live.is_toggle()
+        || live.role != expected.role
+        || live.name != expected.name
+        || live.identifier != expected.identifier
+        || live.checked != expected.checked
+        || live.bounds != expected.bounds
+    {
+        return Err(PlatformError::NotFound(
+            "AX toggle changed before delivery".into(),
+        ));
+    }
+    // For web-backed controls AXPress is asynchronous and can focus without toggling.
+    // Prefer one validated window event up front, never race an accepted AXPress.
+    let pixel = matches!(preference, Pref::BgMsg | Pref::Skylight);
+    let explicit_bg_msg = preference == Pref::BgMsg && !is_fallback;
+    let web = preference == Pref::Auto
+        && live.checked.is_some()
+        && live.bounds.is_some_and(|r| r.width >= 4. && r.height >= 4.)
+        && !super::capture::is_screen_locked()
+        && inside_web_area(elem.0);
+    if pixel || web {
+        if super::capture::is_screen_locked() {
+            return Err(PlatformError::ScreenLocked);
+        }
+        let window = super::apps::window_bounds_by_id(window_id);
+        let bounds = live
+            .bounds
+            .filter(|r| r.width >= 4. && r.height >= 4.)
+            .ok_or_else(|| PlatformError::NotFound("tiny AX toggle".into()))?;
+        let pt = bounds.center();
+        if let Some(window) = window.filter(|r| r.contains(pt))
+            && super::apps::topmost_overlay_at_point(pid, window_id, pt).is_none()
+            && super::apps::is_window_on_screen_by_id(window_id) == Some(true)
+            && hit_is_toggle(pid, window_id, window, elem.0, bounds, explicit_bg_msg)
+            && super::apps::window_bounds_by_id(window_id) == Some(window)
+        {
+            let current = copy_node_attrs_batched(elem.0);
+            if !current.enabled
+                || current.checked != live.checked
+                || current.bounds != live.bounds
+                || current.role != live.role
+                || current.name != live.name
+                || current.identifier != live.identifier
+            {
+                return Err(PlatformError::NotFound(
+                    "AX toggle changed during hit test".into(),
+                ));
+            }
+            super::input::post_mouse_click_to_pid(
+                pid,
+                window_id,
+                Some(window),
+                pt,
+                anycu_core::MouseButton::Left,
+                1,
+                hold_ms,
+            )?;
+            return Ok(ChannelKind::BgMsg);
+        }
+        if pixel {
+            return Err(PlatformError::NotFound(
+                "AX toggle obscured or outside window".into(),
+            ));
+        }
+        // Auto preflight posted nothing. The retained AX element is still grounded.
+    }
+    let action = CFString::new("AXPress");
+    // SAFETY: both the element and the CF action name are retained during IPC.
+    let err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
+    if err == kAXErrorSuccess {
+        Ok(ChannelKind::Ax)
+    } else if err == accessibility_sys::kAXErrorActionUnsupported {
+        Err(PlatformError::BackgroundDeliveryUnsupported(
+            "AXPress unsupported".into(),
+        ))
+    } else {
+        Err(PlatformError::Internal(format!(
+            "AXPress returned AXError {err}"
+        )))
+    }
+}
+
 fn resolve_element_by_path(pid: u32, path: &str) -> Result<OwnedAxElement, PlatformError> {
+    let (path, fingerprint) = path
+        .split_once('#')
+        .map_or((path, None), |(p, hash)| (p, Some(hash)));
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
         .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
 
@@ -609,6 +960,14 @@ fn resolve_element_by_path(pid: u32, path: &str) -> Result<OwnedAxElement, Platf
             .ok_or_else(|| PlatformError::NotFound(format!("AX child `{path}` vanished")))?;
     }
 
+    if let Some(hash) = fingerprint
+        // SAFETY: current retains the resolved node.
+        && hash.parse::<usize>().ok() != Some(unsafe { core_foundation::base::CFHash(current.0.cast()) })
+    {
+        return Err(PlatformError::NotFound(
+            "AX element at path was replaced".into(),
+        ));
+    }
     Ok(current)
 }
 
@@ -619,6 +978,7 @@ fn is_actionable_press_role(role: &str) -> bool {
             | "AXLink"
             | "AXMenuItem"
             | "AXCheckBox"
+            | "AXSwitch"
             | "AXRadioButton"
             | "AXPopUpButton"
             | "AXMenuButton"
@@ -1136,6 +1496,48 @@ pub fn try_press_menubar_shortcut(pid: u32, keys: &str) -> Result<bool, Platform
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_compact_wrapper_can_supply_hidden_input_geometry() {
+        let tiny = Rect {
+            x: 1546.,
+            y: 1056.,
+            width: 1.,
+            height: 1.,
+        };
+        let row = Rect {
+            x: 1546.,
+            y: 1048.,
+            width: 308.,
+            height: 16.,
+        };
+        assert!(!compact_wrapper(tiny, row));
+        assert!(compact_wrapper(tiny, Rect { width: 24., ..row }));
+        assert!(!compact_wrapper(
+            tiny,
+            Rect {
+                width: 24.,
+                x: 1590.,
+                ..row
+            }
+        ));
+    }
+
+    #[test]
+    fn switch_is_pressable_and_number_values_preserve_unknown() {
+        assert!(is_actionable_press_role("AXSwitch"));
+        assert_eq!(cftype_as_bool(&CFNumber::from(0).as_CFType()), Some(false));
+        assert_eq!(cftype_as_bool(&CFNumber::from(1).as_CFType()), Some(true));
+        assert_eq!(cftype_as_bool(&CFNumber::from(2).as_CFType()), None);
+        assert_eq!(
+            cftype_as_bool(&CFString::new("false").as_CFType()),
+            Some(false)
+        );
+        assert_eq!(
+            cftype_as_bool(&CFBoolean::true_value().as_CFType()),
+            Some(true)
+        );
+    }
 
     #[test]
     fn actionable_and_editable_roles_classified_accurately() {

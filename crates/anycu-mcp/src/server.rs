@@ -96,20 +96,27 @@ impl AnyCuMcpServer {
         target: TargetId,
         resp: DaemonResponse,
         observe_after: Option<bool>,
+        wait: WaitOptions,
     ) -> Result<CallToolResult, McpError> {
         if observe_after != Some(true)
-            || !matches!(&resp, DaemonResponse::Action(receipt) if receipt.ok)
+            || !matches!(&resp, DaemonResponse::Action(r) if r.ok || r.data.as_ref().is_some_and(|d| d["delivered"] == true))
         {
             return json_result(&resp);
         }
 
-        let _ = self
+        let stable = matches!(wait.settle, Some(Settle::Stable));
+        let settle = match self
             .call_daemon(DaemonRequest::WaitSettled {
                 target: target.clone(),
-                min_quiet_ms: 28,
-                timeout_ms: 220,
+                stable,
+                min_quiet_ms: if stable { 120 } else { 28 },
+                timeout_ms: wait.timeout_ms.unwrap_or(if stable { 1500 } else { 220 }),
             })
-            .await;
+            .await
+        {
+            Ok(DaemonResponse::Action(r)) => r.data,
+            _ => Some(serde_json::json!({"settled":false,"unavailable":true})),
+        };
 
         let after = self
             .call_daemon(DaemonRequest::Observe {
@@ -118,29 +125,30 @@ impl AnyCuMcpServer {
                 view: ObservationView::Compact,
                 filter: None,
                 rect: None,
-                disable_diff: false,
+                disable_diff: stable,
                 offset: 0,
                 limit: 300,
                 fast_jpeg: false,
                 include_ocr: None,
                 som: false,
             })
-            .await?;
+            .await;
 
         let mut action_val = serde_json::to_value(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        if let DaemonResponse::Observed(obs) = after
-            && let Some(obj) = action_val.as_object_mut()
-        {
-            obj.insert(
-                "after_observe".into(),
-                serde_json::json!({
-                    "snapshot_id": obs.snapshot_id,
-                    "dirty_roi_norm": obs.dirty_roi_norm,
-                    "observation": obs.observation,
-                }),
-            );
-        }
+        action_val["after_observe"] = match after {
+            Ok(DaemonResponse::Observed(obs)) => serde_json::json!({
+                "snapshot_id": obs.snapshot_id,
+                "dirty_roi_norm": obs.dirty_roi_norm,
+                "observation": obs.observation,
+                "tree_space": obs.tree_space,
+                "settle": settle,
+            }),
+            Ok(DaemonResponse::Error { message, .. }) => {
+                serde_json::json!({"settle":settle,"error":message})
+            }
+            _ => serde_json::json!({"settle":settle,"error":"observation unavailable"}),
+        };
         json_result(&action_val)
     }
 }
@@ -282,8 +290,8 @@ fn stage_paste_files_for_daemon(raw: &str) -> String {
 }
 
 fn json_result(val: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string_pretty(val)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let text =
+        serde_json::to_string(val).map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
@@ -344,6 +352,7 @@ pub struct ObserveParams {
     pub mode: Option<ObservationMode>,
     /// "compact" | "interactive" (default "compact").
     pub view: Option<ObservationView>,
+    /// Prefixes: role:checkbox interactive:true dialog:true context:1; then literal text, A|B or re:pattern.
     pub filter: Option<String>,
     pub rect: Option<Rect>,
     pub disable_diff: Option<bool>,
@@ -358,8 +367,26 @@ pub struct ObserveParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Settle {
+    Stable,
+    Quick,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct WaitOptions {
+    pub settle: Option<Settle>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClickParams {
     pub target: TargetId,
+    /// Desired AX checkbox/switch value; pass name (+role) or ref_id + snapshot_id.
+    pub checked: Option<bool>,
+    pub role: Option<String>,
+    pub name: Option<String>,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub x: Option<f64>,
@@ -370,8 +397,10 @@ pub struct ClickParams {
     pub count: Option<u8>,
     pub hold_ms: Option<u64>,
     pub channel_pref: Option<ActionChannelPreference>,
-    /// Wait briefly to settle and return the updated compact tree + `snapshot_id` (`after_observe`) in the same call.
+    /// Return a fresh tree. settle:"stable" waits up to timeout_ms (default 1500).
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -387,6 +416,8 @@ pub struct TypeTextParams {
     pub clear: Option<bool>,
     pub submit: Option<bool>,
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -401,6 +432,8 @@ pub struct SetValueParams {
     pub value: String,
     pub autosubmit: Option<bool>,
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -415,6 +448,8 @@ pub struct PasteParams {
     pub screenshot_id: Option<String>,
     pub selector: Option<String>,
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -423,6 +458,8 @@ pub struct PressKeyParams {
     /// Key chord or space-separated sequence, e.g. "cmd+f" or "ctrl+a backspace".
     pub keys: String,
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -446,6 +483,8 @@ pub struct ScrollParams {
     /// Vertical pixel delta (DOM `deltaY` convention across desktop & browser: `-dy` scrolls UP toward top, `+dy` scrolls DOWN toward bottom).
     pub dy: Option<f64>,
     pub observe_after: Option<bool>,
+    #[serde(flatten)]
+    pub wait: WaitOptions,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -566,7 +605,7 @@ impl AnyCuMcpServer {
                     .clone()
                     .unwrap_or_else(|| "image/png".to_string());
                 let mut blocks = Vec::new();
-                let summary = serde_json::to_string_pretty(&obs)
+                let summary = serde_json::to_string(&obs)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 blocks.push(ContentBlock::text(summary));
                 if let Some(b64) = img
@@ -585,17 +624,56 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<ClickParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = build_locator(
-            p.ref_id,
-            p.snapshot_id,
-            p.x,
-            p.y,
-            p.screenshot_id,
-            p.selector,
-        )?;
+        let locator = if p.name.is_some() || p.role.is_some() {
+            if p.ref_id.is_some()
+                || p.snapshot_id.is_some()
+                || p.x.is_some()
+                || p.y.is_some()
+                || p.screenshot_id.is_some()
+                || p.selector.is_some()
+                || p.name.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(McpError::invalid_params(
+                    "use one exact name (+role) or one grounded locator",
+                    None,
+                ));
+            }
+            TargetLocator::Semantic {
+                role: p.role,
+                name: p.name,
+                label: None,
+                placeholder: None,
+                css: None,
+            }
+        } else {
+            build_locator(
+                p.ref_id,
+                p.snapshot_id,
+                p.x,
+                p.y,
+                p.screenshot_id,
+                p.selector,
+            )?
+        };
         let target_for_obs = p.target.clone();
-        let resp = self
-            .call_daemon(DaemonRequest::ExecuteAction {
+        let request = if let Some(checked) = p.checked {
+            if p.count.unwrap_or(1) != 1
+                || p.button.unwrap_or_default() != MouseButton::Left
+                || p.hold_ms.is_some()
+            {
+                return Err(McpError::invalid_params(
+                    "checked requires a single default left click",
+                    None,
+                ));
+            }
+            DaemonRequest::Check {
+                target: p.target,
+                locator,
+                checked,
+                channel_pref: p.channel_pref.unwrap_or_default(),
+            }
+        } else {
+            DaemonRequest::ExecuteAction {
                 request: ActionRequest::Click {
                     target: p.target,
                     locator,
@@ -604,9 +682,10 @@ impl AnyCuMcpServer {
                     hold_ms: p.hold_ms.unwrap_or(35),
                     channel_pref: p.channel_pref.unwrap_or_default(),
                 },
-            })
-            .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+            }
+        };
+        let resp = self.call_daemon(request).await?;
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -639,7 +718,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -667,7 +746,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -705,7 +784,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -723,7 +802,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -759,7 +838,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
             .await
     }
 
@@ -1264,6 +1343,10 @@ mod tests {
         let click_plain = server
             .click(Parameters(super::ClickParams {
                 target: target.clone(),
+                checked: None,
+                role: None,
+                name: None,
+                wait: Default::default(),
                 ref_id: Some("e2".into()),
                 snapshot_id: Some(snap_id.clone()),
                 x: None,
@@ -1282,9 +1365,43 @@ mod tests {
             serde_json::from_str(&click_plain.content[0].as_text().unwrap().text).unwrap();
         assert!(plain_json.get("after_observe").is_none());
 
+        let guarded = server
+            .click(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "target":target, "ref_id":"e2", "snapshot_id":snap_id, "checked":true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let guarded: serde_json::Value =
+            serde_json::from_str(&guarded.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            guarded["resp"], "error",
+            "never turn check on a button into a click"
+        );
+
+        let stable = server
+            .click(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "target":target, "ref_id":"e2", "snapshot_id":snap_id,
+                    "observe_after":true, "settle":"stable", "timeout_ms":1200
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let stable: serde_json::Value =
+            serde_json::from_str(&stable.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(stable["after_observe"]["settle"]["settled"], true);
+
         let click_with_obs = server
             .click(Parameters(super::ClickParams {
                 target,
+                checked: None,
+                role: None,
+                name: None,
+                wait: Default::default(),
                 ref_id: Some("e2".into()),
                 snapshot_id: Some(snap_id),
                 x: None,

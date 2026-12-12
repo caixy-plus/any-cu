@@ -30,6 +30,8 @@ use crate::audit::{
 };
 use crate::preview::PreviewHub;
 
+mod reliability;
+
 tokio::task_local! {
     static IN_SCRIPT_CALL: bool;
 }
@@ -274,6 +276,7 @@ pub struct AnyCuEngine {
     snapshots: Mutex<SnapshotStore>,
     anchors: std::sync::Mutex<AnchorCache>,
     ax_affinity: std::sync::Mutex<AxPressAffinityCache>,
+    pending_toggles: std::sync::Mutex<reliability::PendingToggles>,
     stall_detector: std::sync::Mutex<StallDetector>,
     recent_audits: std::sync::Mutex<VecDeque<AuditEntry>>,
     grid_sigs: std::sync::Mutex<HashMap<String, GridSignature>>,
@@ -305,6 +308,7 @@ impl AnyCuEngine {
             snapshots: Mutex::new(SnapshotStore::default()),
             anchors: std::sync::Mutex::new(AnchorCache::default()),
             ax_affinity: std::sync::Mutex::new(AxPressAffinityCache::default()),
+            pending_toggles: Default::default(),
             stall_detector: std::sync::Mutex::new(StallDetector::default()),
             recent_audits: std::sync::Mutex::new(VecDeque::with_capacity(64)),
             grid_sigs: std::sync::Mutex::new(HashMap::new()),
@@ -676,9 +680,13 @@ impl AnyCuEngine {
         self.desktop.probe_permission_live(kind).await
     }
 
-    async fn lock_for_target(&self, key: &str) -> Arc<Mutex<()>> {
+    async fn lock_for_target(&self, target: &TargetId) -> Arc<Mutex<()>> {
+        let key = match target {
+            TargetId::DesktopWindow { pid, window_id, .. } => format!("desktop:{pid}:{window_id}"),
+            _ => target.key(),
+        };
         let mut map = self.target_locks.lock().await;
-        map.entry(key.to_string())
+        map.entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
@@ -883,10 +891,33 @@ impl AnyCuEngine {
             }
             DaemonRequest::WaitSettled {
                 target,
+                stable,
                 min_quiet_ms,
                 timeout_ms,
-            } => self.handle_wait_settled(target, min_quiet_ms, timeout_ms).await,
-            DaemonRequest::ExecuteAction { request } => self.handle_action(request).await,
+            } => {
+                self.handle_wait_settled(target, min_quiet_ms, timeout_ms, stable)
+                    .await
+            }
+            DaemonRequest::Check {
+                target,
+                locator,
+                checked,
+                channel_pref,
+            } => {
+                self.handle_action(
+                    ActionRequest::Click {
+                        target,
+                        locator,
+                        button: Default::default(),
+                        count: 1,
+                        hold_ms: 35,
+                        channel_pref,
+                    },
+                    Some(checked),
+                )
+                .await
+            }
+            DaemonRequest::ExecuteAction { request } => self.handle_action(request, None).await,
             DaemonRequest::RunScript {
                 code,
                 scope,
@@ -1128,7 +1159,7 @@ impl AnyCuEngine {
     ) -> DaemonResponse {
         let t0 = Instant::now();
         let _wake_guard = self.refresh_active_wake_lease("anyCu observe");
-        let lock = self.lock_for_target(&target.key()).await;
+        let lock = self.lock_for_target(&target).await;
         let t_lock = Instant::now();
         let _guard = lock.lock().await;
         let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
@@ -1491,6 +1522,38 @@ impl AnyCuEngine {
             }
         }
 
+        let screen_bounds = if matches!(target, TargetId::DesktopWindow { .. }) {
+            if png_bytes.is_some() {
+                screenshot_view_bounds
+            } else {
+                base_bounds
+            }
+        } else {
+            None
+        };
+        let window_bounds = screen_bounds.zip(base_bounds).map(|(area, window)| Rect {
+            x: area.x - window.x,
+            y: area.y - window.y,
+            ..area
+        });
+        let image_bounds = (png_bytes.is_some() && width > 0 && height > 0).then_some(Rect {
+            x: 0.,
+            y: 0.,
+            width: width.into(),
+            height: height.into(),
+        });
+        let tree_space = screen_bounds.and(tree.as_ref()).map(|_| {
+            if image_bounds.is_some() {
+                "image_px"
+            } else {
+                "window_pt"
+            }
+            .to_owned()
+        });
+        let display_geometry = Some(anycu_core::snapshot::DisplayGeometry {
+            screen_bounds,
+            image_bounds,
+        });
         let mut snapshots = self.snapshots.lock().await;
         let mut observation = tree.as_ref().map(|t| {
             let base = if disable_diff {
@@ -1498,15 +1561,22 @@ impl AnyCuEngine {
             } else {
                 snapshots
                     .latest_snapshot(&target)
-                    .map(|rec| (rec.id.clone(), rec.tree.clone()))
+                    .filter(|rec| rec.display == display_geometry)
+                    .map(|rec| {
+                        (
+                            rec.id.clone(),
+                            project_tree(&rec.tree, screen_bounds, image_bounds),
+                        )
+                    })
             };
+            let display = project_tree(t, screen_bounds, image_bounds);
             render_tree(
-                t,
+                &display,
                 view,
                 filter.as_deref(),
                 offset,
                 limit,
-                base.as_ref().map(|(id, tr)| (id, tr)),
+                base.as_ref().map(|(id, tr)| (id, tr.as_ref())),
             )
         });
 
@@ -1527,9 +1597,9 @@ impl AnyCuEngine {
             }
         }
 
-        let snapshot_id = tree
-            .clone()
-            .map(|t| snapshots.insert_snapshot_with_bounds(target.clone(), t, base_bounds));
+        let snapshot_id = tree.clone().map(|t| {
+            snapshots.insert_observation(target.clone(), t, base_bounds, display_geometry)
+        });
 
         let t_enc = Instant::now();
         let image_png_base64 = png_bytes
@@ -1634,13 +1704,18 @@ impl AnyCuEngine {
             image_mime,
             image_width: if width > 0 { Some(width) } else { None },
             image_height: if height > 0 { Some(height) } else { None },
+            screen_bounds,
+            window_bounds,
+            image_bounds,
+            scale_factor: image_bounds.and(screen_bounds).map(|_| scale_factor),
+            tree_space,
             dirty_roi_norm,
             screen_locked,
             window_minimized,
         }))
     }
 
-    async fn handle_action(&self, req: ActionRequest) -> DaemonResponse {
+    async fn handle_action(&self, req: ActionRequest, checked: Option<bool>) -> DaemonResponse {
         if self.is_paused() {
             let msg = "anyCu 已被用户暂停，请在浮窗或托盘点击恢复";
             self.record_error_audit(
@@ -1726,8 +1801,23 @@ impl AnyCuEngine {
             };
         };
 
-        let lock = self.lock_for_target(&target.key()).await;
+        let lock = self.lock_for_target(&target).await;
         let _guard = lock.lock().await;
+        if let TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id,
+        } = &target
+            && matches!(req, ActionRequest::Click { .. })
+            && !self.desktop.matches_window_owner(app_id, *pid, *window_id)
+        {
+            return DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                message: "application, PID and window identity do not match".into(),
+                missing_permission: None,
+                suggested_action: Some("list_targets".into()),
+            };
+        }
 
         struct InFlightDesktopGuard<'a>(&'a dyn DesktopBackend);
         impl Drop for InFlightDesktopGuard<'_> {
@@ -1760,24 +1850,40 @@ impl AnyCuEngine {
 
         let action_started = Instant::now();
         let locator_kind = action_locator_kind(&req);
-        let (backend_key, resolved_rect, resolved_role) =
-            match self.ground_action(&target, &req).await {
-                Ok(triple) => triple,
-                Err(resp) => {
-                    if let DaemonResponse::Error { code, message, .. } = &resp {
-                        self.record_error_audit(
-                            action_op_name(&req),
-                            Some(target.app_identifier()),
-                            None,
-                            action_started.elapsed().as_millis() as u64,
-                            *code,
-                            locator_kind.clone(),
-                            message,
-                        );
-                    }
-                    return resp;
+        let grounded = async {
+            if let Some(toggle) = self.ground_toggle(&req, checked).await? {
+                let node = &toggle.node;
+                return Ok((
+                    (
+                        node.backend_key.clone(),
+                        node.bounds,
+                        Some(node.role.clone()),
+                    ),
+                    Some(toggle),
+                ));
+            }
+            self.ground_action(&target, &req)
+                .await
+                .map(|ground| (ground, None))
+        }
+        .await;
+        let ((backend_key, resolved_rect, resolved_role), toggle) = match grounded {
+            Ok(result) => result,
+            Err(resp) => {
+                if let DaemonResponse::Error { code, message, .. } = &resp {
+                    self.record_error_audit(
+                        action_op_name(&req),
+                        Some(target.app_identifier()),
+                        None,
+                        action_started.elapsed().as_millis() as u64,
+                        *code,
+                        locator_kind.clone(),
+                        message,
+                    );
                 }
-            };
+                return resp;
+            }
+        };
 
         let live_win_bounds = if let TargetId::DesktopWindow { window_id, .. } = &target {
             self.desktop.window_bounds(*window_id)
@@ -1826,6 +1932,7 @@ impl AnyCuEngine {
             hold_ms,
             channel_pref: ActionChannelPreference::Auto,
         } = &req
+            && toggle.is_none()
             && let TargetId::DesktopWindow { pid, .. } = &target
             && resolved_rect.is_some()
             && let Some(role) = resolved_role.as_deref()
@@ -1852,6 +1959,7 @@ impl AnyCuEngine {
             locator,
             ..
         } = &req
+            && toggle.is_none()
             && !matches!(locator, TargetLocator::Coords { .. })
             && let TargetId::DesktopWindow { window_id, .. } = &target
             && resolved_rect.is_some()
@@ -1862,19 +1970,30 @@ impl AnyCuEngine {
             None
         };
 
-        let mut receipt = match &target {
-            TargetId::BrowserTab { .. } => {
+        let mut fallback_from = None;
+        let mut receipt = match (&target, toggle.as_ref()) {
+            (TargetId::BrowserTab { .. }, _) => {
                 let backend_node_id = backend_key.as_deref().and_then(|k| k.parse::<i64>().ok());
                 self.browser
                     .execute_action(&req, backend_node_id, resolved_rect)
                     .await
             }
-            TargetId::DesktopWindow { .. } => {
+            (TargetId::DesktopWindow { pid, window_id, .. }, Some(toggle)) => {
+                let (mut receipt, retried) = self
+                    .execute_toggle(&req, *pid, *window_id, toggle, checked)
+                    .await;
+                if retried {
+                    fallback_from = Some("ax".into());
+                }
+                receipt.elapsed_ms = action_started.elapsed().as_millis() as u64;
+                receipt
+            }
+            (TargetId::DesktopWindow { .. }, None) => {
                 self.desktop
                     .execute_action(&req, backend_key.as_deref(), resolved_rect)
                     .await
             }
-            TargetId::WorkspaceWindow { workspace_id, .. } => {
+            (TargetId::WorkspaceWindow { workspace_id, .. }, _) => {
                 self.workspaces
                     .execute_workspace_action(
                         workspace_id,
@@ -1890,7 +2009,6 @@ impl AnyCuEngine {
         // UI change. Verify luma visual delta and automatically fall back once to `CGEventPostToPid`,
         // updating `(pid, role)` channel affinity so repeated no-op probes are skipped.
         let mut visual_changed: Option<bool> = None;
-        let mut fallback_from: Option<String> = None;
         if receipt.ok
             && receipt.channel == ChannelKind::Ax
             && let Some(before) = click_check_before
@@ -1917,7 +2035,7 @@ impl AnyCuEngine {
                         .unwrap_or_else(|e| e.into_inner())
                         .record_ax_succeeded(*pid, role);
                 }
-            } else {
+            } else if after_ax.is_some() && !self.is_paused() && !self.desktop.is_screen_locked() {
                 fallback_from = Some("ax".into());
                 let fb_req = ActionRequest::Click {
                     target: click_target.clone(),
@@ -1962,7 +2080,12 @@ impl AnyCuEngine {
 
         self.record_audit_with_stall(AuditEntry {
             ts_unix_ms: now_unix_ms(),
-            op: action_op_name(&req).into(),
+            op: if checked.is_some() {
+                "check"
+            } else {
+                action_op_name(&req)
+            }
+            .into(),
             target: Some(target.app_identifier().to_string()),
             channel: Some(channel_name(receipt.channel).into()),
             ok: receipt.ok,
@@ -2050,6 +2173,7 @@ impl AnyCuEngine {
         target: TargetId,
         min_quiet_ms: u64,
         timeout_ms: u64,
+        stable: bool,
     ) -> DaemonResponse {
         let started = Instant::now();
         let quiet_ms = min_quiet_ms.clamp(16, 2_000);
@@ -2058,6 +2182,10 @@ impl AnyCuEngine {
         let key = target.key();
 
         let (receipt, visual_changed) = match &target {
+            TargetId::DesktopWindow { pid, window_id, .. } if stable => {
+                self.wait_stable(*pid, *window_id, quiet_ms, timeout_ms)
+                    .await
+            }
             TargetId::DesktopWindow { window_id, .. } => {
                 let mut changed = false;
                 let mut dirty_roi = None;
@@ -2181,7 +2309,7 @@ impl AnyCuEngine {
                         break;
                     }
                     if elapsed_total >= max_ms {
-                        settled = ready_complete;
+                        settled = !stable && ready_complete;
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
@@ -2722,6 +2850,7 @@ impl ScriptHost for EngineScriptHost {
                     true,
                     self.engine.dispatch(DaemonRequest::WaitSettled {
                         target,
+                        stable: args.get("settle").and_then(Value::as_str) == Some("stable"),
                         min_quiet_ms,
                         timeout_ms,
                     }),
@@ -2797,6 +2926,45 @@ impl ScriptHost for EngineScriptHost {
                         .unwrap_or(false),
                     include_ocr: args.get("include_ocr").and_then(|v| v.as_bool()),
                     som: args.get("som").and_then(|v| v.as_bool()).unwrap_or(false),
+                }
+            }
+            "check" => {
+                let map = args.as_object().ok_or("check expects an object")?;
+                if map.get("button").is_some_and(|b| b != "left")
+                    || map.get("count").is_some_and(|n| n != 1)
+                    || map.contains_key("hold_ms")
+                    || map.contains_key("x")
+                    || map.contains_key("y")
+                    || map.contains_key("screenshot_id")
+                {
+                    return Err("check requires a single default left click by name or ref".into());
+                }
+                let locator = map
+                    .get("locator")
+                    .cloned()
+                    .or_else(|| build_locator_from_flat(map))
+                    .ok_or("check needs name or ref + snapshot_id")?;
+                if (map.contains_key("ref_id")
+                    || map.contains_key("ref")
+                    || map.contains_key("snapshot_id"))
+                    && locator["op"] != "ref"
+                {
+                    return Err("check requires a complete ref + snapshot_id".into());
+                }
+                DaemonRequest::Check {
+                    target: serde_json::from_value(args["target"].clone())
+                        .map_err(|e| e.to_string())?,
+                    locator: serde_json::from_value(locator).map_err(|e| e.to_string())?,
+                    checked: args["checked"]
+                        .as_bool()
+                        .ok_or("check requires checked: boolean")?,
+                    channel_pref: map
+                        .get("channel_pref")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default(),
                 }
             }
             "click" | "type_text" | "set_value" | "paste" | "press_key" | "scroll"
@@ -2903,6 +3071,33 @@ fn build_locator_from_flat(map: &serde_json::Map<String, Value>) -> Option<Value
         }));
     }
     None
+}
+
+/// Project only the display copy. Snapshot grounding and script tree bounds stay in screen points.
+fn project_tree(
+    tree: &UiTree,
+    area: Option<Rect>,
+    image: Option<Rect>,
+) -> std::borrow::Cow<'_, UiTree> {
+    let Some(area) = area else {
+        return std::borrow::Cow::Borrowed(tree);
+    };
+    let sx = image.map_or(1., |i| i.width / area.width.max(1.));
+    let sy = image.map_or(1., |i| i.height / area.height.max(1.));
+    fn walk(nodes: &mut [anycu_core::UiNode], area: Rect, sx: f64, sy: f64) {
+        for node in nodes {
+            if let Some(b) = &mut node.bounds {
+                b.x = (b.x - area.x) * sx;
+                b.y = (b.y - area.y) * sy;
+                b.width *= sx;
+                b.height *= sy;
+            }
+            walk(&mut node.children, area, sx, sy);
+        }
+    }
+    let mut display = tree.clone();
+    walk(&mut display.roots, area, sx, sy);
+    std::borrow::Cow::Owned(display)
 }
 
 fn compute_view_bounds(base_bounds: Rect, crop: Option<Rect>) -> Rect {
