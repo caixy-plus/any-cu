@@ -1621,6 +1621,62 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
     assert!((to_pt.x - 300.0).abs() < 0.01);
     assert!((to_pt.y - 284.0).abs() < 0.01);
 
+    // Trimming two points on the left must not look like a window translation.
+    let DaemonResponse::Observed(trimmed) = engine
+        .dispatch(DaemonRequest::Observe {
+            target: target.clone(),
+            mode: ObservationMode::Image,
+            view: Default::default(),
+            filter: None,
+            rect: Some(Rect {
+                x: 2.,
+                y: 0.,
+                width: 1510.,
+                height: 891.,
+            }),
+            disable_diff: true,
+            offset: 0,
+            limit: 120,
+            fast_jpeg: false,
+            include_ocr: None,
+            som: false,
+        })
+        .await
+    else {
+        panic!("missing near-full screenshot");
+    };
+    let screenshot_id = trimmed.screenshot_id.unwrap();
+    for request in [
+        ActionRequest::Click {
+            target: target.clone(),
+            locator: TargetLocator::Coords {
+                x: 0.,
+                y: 0.,
+                screenshot_id: screenshot_id.clone(),
+            },
+            button: Default::default(),
+            count: 1,
+            hold_ms: 35,
+            channel_pref: Default::default(),
+        },
+        ActionRequest::Drag {
+            target: target.clone(),
+            from: Point { x: 0., y: 0. },
+            to: Point { x: 600., y: 500. },
+            screenshot_id,
+            steps: 10,
+        },
+    ] {
+        let response = engine
+            .dispatch(DaemonRequest::ExecuteAction { request })
+            .await;
+        assert!(matches!(response, DaemonResponse::Action(r) if r.ok));
+    }
+    let calls = backend.recorded.lock().unwrap().clone();
+    assert_eq!(calls[3].rect.unwrap().x, 2.);
+    let (start, end) = calls[4].drag.unwrap();
+    assert_eq!((start.x, end.x), (2., 757.));
+
     // 3) Ungrounded scroll with x/y missing screenshot_id inside run_script must fail receipt with error.
     let script_resp = engine
         .dispatch(DaemonRequest::RunScript {

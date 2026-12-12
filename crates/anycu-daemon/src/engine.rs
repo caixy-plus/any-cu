@@ -1626,6 +1626,7 @@ impl AnyCuEngine {
                 scale_factor,
                 rect,
                 screenshot_view_bounds,
+                base_bounds,
                 captured_regions,
             )
         });
@@ -2391,8 +2392,8 @@ impl AnyCuEngine {
                 TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
                 _ => None,
             };
-            *from = rebase_point_for_window_move(start, rec.view_bounds, live);
-            *to = rebase_point_for_window_move(end, rec.view_bounds, live);
+            *from = rebase_point_for_window_move(start, rec.window_bounds, live);
+            *to = rebase_point_for_window_move(end, rec.window_bounds, live);
             return Ok((key, None, None));
         }
 
@@ -2444,7 +2445,7 @@ impl AnyCuEngine {
                 } else {
                     None
                 };
-                let pt = rebase_point_for_window_move(raw_pt, rec.view_bounds, live_wb);
+                let pt = rebase_point_for_window_move(raw_pt, rec.window_bounds, live_wb);
                 Ok((
                     key,
                     Some(Rect {

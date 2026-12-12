@@ -110,6 +110,8 @@ pub struct ScreenshotRecord {
     pub scale_factor: f64,
     pub crop: Option<Rect>,
     pub view_bounds: Option<Rect>,
+    /// Only the whole window can be compared with live bounds to infer movement.
+    pub window_bounds: Option<Rect>,
     pub regions: Vec<CapturedRegion>,
     pub created_at: Instant,
 }
@@ -289,6 +291,7 @@ impl SnapshotStore {
             scale_factor,
             crop,
             view_bounds,
+            if crop.is_none() { view_bounds } else { None },
             Vec::new(),
         )
     }
@@ -302,6 +305,7 @@ impl SnapshotStore {
         scale_factor: f64,
         crop: Option<Rect>,
         view_bounds: Option<Rect>,
+        window_bounds: Option<Rect>,
         regions: Vec<CapturedRegion>,
     ) -> ScreenshotId {
         let now = Instant::now();
@@ -319,6 +323,7 @@ impl SnapshotStore {
                 scale_factor,
                 crop,
                 view_bounds,
+                window_bounds,
                 regions,
                 created_at: now,
             },
@@ -451,6 +456,7 @@ mod tests {
             0.5,
             Some(rect),
             Some(rect),
+            None,
             vec![region],
         );
         let next = store.insert_screenshot(target_a(), 40, 20, 0.5, None);
