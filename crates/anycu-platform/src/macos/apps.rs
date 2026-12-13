@@ -130,10 +130,20 @@ pub(super) fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bo
     if window_id != 0 && record.as_ref().is_none_or(|r| r.owner_pid != pid) {
         return false;
     }
+    if let Some(rec) = &record
+        && !rec.is_on_screen
+        && !rec.is_available_popup()
+    {
+        return false;
+    }
+    matches_app_id(app_id, pid, record.as_ref())
+}
+
+fn matches_app_id(app_id: &str, pid: i32, record: Option<&CgWindowRecord>) -> bool {
     let actual = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .and_then(|app| app.bundleIdentifier().or_else(|| app.localizedName()))
         .map(|s| s.to_string())
-        .or_else(|| record.map(|r| r.owner_name))
+        .or_else(|| record.map(|r| r.owner_name.clone()))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| format!("pid:{pid}"));
     actual == app_id
@@ -143,18 +153,29 @@ pub fn is_window_on_screen_by_id(window_id: u64) -> Option<bool> {
     window_record_by_id(window_id).map(|rec| rec.is_on_screen)
 }
 
+pub(super) fn is_minimized(window_id: u64) -> bool {
+    window_record_by_id(window_id).is_some_and(|rec| !rec.is_on_screen && !rec.is_available_popup())
+}
+
 fn window_record_by_id(window_id: u64) -> Option<CgWindowRecord> {
-    let wid = u32::try_from(window_id).ok()?;
-    let arr = copy_window_info(kCGWindowListOptionIncludingWindow, wid)?;
-    for item in arr.iter() {
-        let dict_ref = (*item) as CFDictionaryRef;
-        if let Some(rec) = parse_cg_window_record(dict_ref)
-            && rec.window_id == window_id
-        {
-            return Some(rec);
+    let wid = u32::try_from(window_id).ok().filter(|wid| *wid != 0)?;
+    if let Some(arr) = copy_window_info(kCGWindowListOptionIncludingWindow, wid) {
+        for item in arr.iter() {
+            let dict_ref = (*item) as CFDictionaryRef;
+            if let Some(rec) = parse_cg_window_record(dict_ref)
+                && rec.window_id == window_id
+            {
+                return Some(rec);
+            }
         }
     }
-    None
+    // IncludingWindow omits inactive Qt panels even when ScreenCaptureKit
+    // can capture them. Resolve geometry only; recheck shareability at dispatch.
+    let windows = cg_windows_all();
+    windows
+        .iter()
+        .find(|w| w.window_id == window_id && w.is_menu_panel() && w.has_parent(&windows))
+        .cloned()
 }
 
 fn rects_intersect(a: Rect, b: Rect) -> bool {
@@ -288,6 +309,75 @@ fn is_supported_window_layer(layer: i32, width: f64, height: f64) -> bool {
         || (layer == 3 && width >= 120.0 && height >= 120.0)
 }
 
+impl CgWindowRecord {
+    fn is_menu_panel(&self) -> bool {
+        self.layer == 3
+            && self.title.is_empty()
+            && self.alpha > 0.01
+            && (120.0..=400.0).contains(&self.bounds.width)
+            && (120.0..=400.0).contains(&self.bounds.height)
+    }
+
+    fn has_parent(&self, windows: &[Self]) -> bool {
+        windows.iter().any(|parent| {
+            parent.owner_pid == self.owner_pid
+                && parent.layer == 0
+                && parent.is_on_screen
+                && parent.alpha > 0.01
+                && parent.bounds.width > self.bounds.width
+                && parent.bounds.height > self.bounds.height
+                && rects_intersect(parent.bounds, self.bounds)
+        })
+    }
+
+    fn is_live_popup(&self, windows: &[Self], panels: &HashMap<u64, (i32, Rect)>) -> bool {
+        self.is_menu_panel()
+            && self.has_parent(windows)
+            && panels.get(&self.window_id) == Some(&(self.owner_pid, self.bounds))
+    }
+
+    fn is_available_popup(&self) -> bool {
+        self.is_menu_panel() && self.is_live_popup(&cg_windows_all(), &shareable_panels())
+    }
+
+    fn is_listable(&self) -> bool {
+        // Qt keeps dismissed menu surfaces in the all-windows list for a while.
+        // Don't discard real minimized documents or panels along with them.
+        let small_popup =
+            self.title.is_empty() && self.bounds.width <= 400.0 && self.bounds.height <= 400.0;
+        is_supported_window_layer(self.layer, self.bounds.width, self.bounds.height)
+            && (!small_popup || (self.is_on_screen && self.alpha > 0.01))
+    }
+}
+
+// Deliberately bypass the content cache: a dismissed menu can retain its
+// CGWindow record, and its previous frame must not authorize another click.
+fn shareable_panels() -> HashMap<u64, (i32, Rect)> {
+    if super::capture::is_screen_locked() || !super::permissions::has_screen_recording_permission()
+    {
+        return HashMap::new();
+    }
+    let Ok(content) = super::capture::fetch_shareable_content(false) else {
+        return HashMap::new();
+    };
+    content
+        .windows()
+        .iter()
+        .filter(|w| w.window_layer() == 3)
+        .filter_map(|w| {
+            let pid = w.owning_application()?.process_id();
+            let frame = w.frame();
+            let bounds = Rect {
+                x: frame.origin.x,
+                y: frame.origin.y,
+                width: frame.size.width,
+                height: frame.size.height,
+            };
+            Some((u64::from(w.window_id()), (pid, bounds)))
+        })
+        .collect()
+}
+
 pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
     let own_pid = std::process::id() as i32;
     let ws = NSWorkspace::sharedWorkspace();
@@ -324,12 +414,17 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
 
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
-    for rec in cg_windows_all() {
-        if rec.owner_pid <= 0
-            || rec.owner_pid == own_pid
-            || !is_supported_window_layer(rec.layer, rec.bounds.width, rec.bounds.height)
-            || seen_ids.contains(&rec.window_id)
-        {
+    let windows = cg_windows_all();
+    let mut panels = None;
+    for rec in &windows {
+        if rec.owner_pid <= 0 || rec.owner_pid == own_pid || seen_ids.contains(&rec.window_id) {
+            continue;
+        }
+        let popup = rec.is_menu_panel()
+            && rec.has_parent(&windows)
+            && (rec.is_on_screen
+                || rec.is_live_popup(&windows, panels.get_or_insert_with(shareable_panels)));
+        if !popup && !rec.is_listable() {
             continue;
         }
         let (bundle_id, app_name) = pid_to_bundle
@@ -358,10 +453,14 @@ pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, Platfor
                 pid: rec.owner_pid as u32,
                 window_id: rec.window_id,
             },
+            title: if popup {
+                format!("{app_name} · popup")
+            } else {
+                rec.title.clone()
+            },
             app_name,
-            title: rec.title,
             bounds: rec.bounds,
-            is_minimized: !rec.is_on_screen,
+            is_minimized: !rec.is_on_screen && !popup,
             is_focused: rec.owner_pid == front_pid,
         });
     }
@@ -600,6 +699,8 @@ pub fn launch_app_background(app_id: &str) -> Result<(), PlatformError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{
         CgWindowRecord, is_same_app_overlay_candidate, is_supported_window_layer,
         matches_running_app_target, pid_has_onscreen_normal_window,
@@ -668,6 +769,53 @@ mod tests {
     }
 
     #[test]
+    fn inactive_popup_needs_a_live_parent_and_matching_shareable_window() {
+        let main = CgWindowRecord {
+            window_id: 2372,
+            owner_pid: 42,
+            layer: 0,
+            alpha: 1.0,
+            title: "微信".into(),
+            owner_name: "WeChat".into(),
+            is_on_screen: true,
+            bounds: Rect {
+                x: 0.,
+                y: 34.,
+                width: 1512.,
+                height: 891.,
+            },
+        };
+        let menu = CgWindowRecord {
+            window_id: 2402,
+            layer: 3,
+            title: String::new(),
+            is_on_screen: false,
+            bounds: Rect {
+                x: 218.,
+                y: 56.,
+                width: 164.,
+                height: 164.,
+            },
+            ..main.clone()
+        };
+        let mut windows = [main, menu.clone()];
+        let mut shareable = HashMap::from([(2402, (42, menu.bounds))]);
+        assert!(menu.is_live_popup(&windows, &shareable));
+        windows[0].is_on_screen = false;
+        assert!(!menu.is_live_popup(&windows, &shareable));
+        windows[0].is_on_screen = true;
+        windows[0].owner_pid = 24;
+        assert!(!menu.is_live_popup(&windows, &shareable));
+        windows[0].owner_pid = 42;
+        shareable.insert(2402, (24, menu.bounds));
+        assert!(!menu.is_live_popup(&windows, &shareable));
+        shareable.insert(2402, (42, windows[0].bounds));
+        assert!(!menu.is_live_popup(&windows, &shareable));
+        shareable.clear();
+        assert!(!menu.is_live_popup(&windows, &shareable));
+    }
+
+    #[test]
     fn same_app_overlay_filter_accepts_popovers_and_excludes_sibling_or_foreign_windows() {
         let main = CgWindowRecord {
             window_id: 100,
@@ -702,6 +850,27 @@ mod tests {
             },
         };
         assert!(is_same_app_overlay_candidate(&main, &same_layer_popover));
+        let menu = CgWindowRecord {
+            bounds: Rect {
+                width: 164.,
+                height: 164.,
+                ..same_layer_popover.bounds
+            },
+            ..same_layer_popover.clone()
+        };
+        assert!(menu.is_listable());
+        assert!(
+            !CgWindowRecord {
+                is_on_screen: false,
+                ..menu
+            }
+            .is_listable()
+        );
+        let minimized = CgWindowRecord {
+            is_on_screen: false,
+            ..main.clone()
+        };
+        assert!(minimized.is_listable());
 
         // Floating panel (higher layer <= 105) -> accepted even with title.
         let higher_layer_panel = CgWindowRecord {

@@ -254,16 +254,15 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
         })
         .collect();
 
-    if valid_windows.is_empty() {
+    // An independent popup may have no AXWindow. Let OCR describe it rather
+    // than handing out actionable refs belonging to a different window.
+    let Some(chosen_pos) = choose_valid_window_pos(&valid_windows, window_id) else {
         return Ok(UiTree {
             title: String::new(),
             url: None,
             roots: Vec::new(),
         });
-    }
-
-    // Match window index via CGWindowID if possible; default to first valid window.
-    let chosen_pos = choose_valid_window_pos(&valid_windows, window_id);
+    };
     let (orig_idx, win) = &valid_windows[chosen_pos];
     let title = copy_string_attr(win.0, "AXTitle").unwrap_or_default();
 
@@ -307,18 +306,18 @@ fn copy_children_by_attr(elem: AXUIElementRef, attr: &str) -> Vec<OwnedAxElement
     out
 }
 
-fn choose_valid_window_pos(windows: &[(usize, OwnedAxElement)], window_id: u64) -> usize {
+fn choose_valid_window_pos(windows: &[(usize, OwnedAxElement)], window_id: u64) -> Option<usize> {
     if let Ok(target_wid) = u32::try_from(window_id) {
         for (pos, (_, w)) in windows.iter().enumerate() {
             let mut wid: u32 = 0;
             // SAFETY: `_AXUIElementGetWindow` is an ApplicationServices SPI taking a valid AXUIElementRef.
             let err = unsafe { _AXUIElementGetWindow(w.0, &mut wid) };
             if err == kAXErrorSuccess && wid == target_wid {
-                return pos;
+                return Some(pos);
             }
         }
     }
-    0
+    None
 }
 
 fn child_node_cap(
@@ -1403,13 +1402,10 @@ fn find_ax_window_element(pid: u32, window_id: u64) -> Result<OwnedAxElement, Pl
         })
         .collect();
 
-    if valid_windows.is_empty() {
-        return Err(PlatformError::NotFound(format!(
-            "AX window {window_id} for pid {pid}"
-        )));
-    }
-    let pos = choose_valid_window_pos(&valid_windows, window_id);
-    Ok(valid_windows.into_iter().nth(pos).unwrap().1)
+    choose_valid_window_pos(&valid_windows, window_id)
+        .and_then(|pos| valid_windows.into_iter().nth(pos))
+        .map(|(_, win)| win)
+        .ok_or_else(|| PlatformError::NotFound(format!("AX window {window_id} for pid {pid}")))
 }
 
 pub fn is_window_fullscreen(pid: u32, window_id: u64) -> bool {

@@ -143,9 +143,8 @@ pub fn recognize_window_text_nodes(
             PlatformError::Internal("failed to init VNRecognizeTextRequest".into())
         })?;
 
-        // Fast (1) for small ROI crops (<400x400), Accurate (0) for full windows.
-        let level: isize = if width < 400 && height < 400 { 1 } else { 0 };
-        let _: () = unsafe { msg_send![&*req, setRecognitionLevel: level] };
+        // Vision's fast recognizer misreads Chinese even on small, sharp menu crops.
+        let _: () = unsafe { msg_send![&*req, setRecognitionLevel: 0isize] };
         // Disable language-model post-processing to shave ~35% latency.
         let _: () = unsafe { msg_send![&*req, setUsesLanguageCorrection: false] };
         let zh = NSString::from_str("zh-Hans");
@@ -385,5 +384,19 @@ mod tests {
         assert!(r_cn.y >= win_bounds.y && r_en.y + r_en.height <= win_bounds.y + win_bounds.height);
         assert_eq!(file_helper.role, "AXOcrText");
         assert_eq!(file_helper.backend_key.as_deref(), Some("ocr"));
+
+        // A small Qt menu uses the same Chinese glyphs as a full window.
+        let menu: Vec<u8> = rgba
+            .chunks_exact(w * 4)
+            .take(164)
+            .flat_map(|row| row[..328 * 4].iter().copied())
+            .collect();
+        let items = recognize_window_text_nodes(&menu, 328, 164, win_bounds).unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.name.as_deref().is_some_and(|s| s.contains("文件传输"))),
+            "small popup OCR lost Chinese labels: {items:?}"
+        );
     }
 }

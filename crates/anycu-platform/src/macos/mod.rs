@@ -94,7 +94,7 @@ impl DesktopBackend for MacOsBackend {
     ) -> Result<DesktopObserveData, PlatformError> {
         tokio::task::spawn_blocking(move || {
             let locked = capture::is_screen_locked();
-            let mut window_minimized = apps::is_window_on_screen_by_id(window_id) == Some(false);
+            let mut window_minimized = apps::is_minimized(window_id);
             let want_ocr_from_mode = !locked
                 && match (mode, options.include_ocr) {
                     (ObservationMode::Tree, Some(true)) => true,
@@ -198,8 +198,7 @@ impl DesktopBackend for MacOsBackend {
                                     if !ax_tree.roots.is_empty()
                                         || apps::window_bounds_by_id(window_id).is_some() =>
                                 {
-                                    window_minimized =
-                                        apps::is_window_on_screen_by_id(window_id) == Some(false);
+                                    window_minimized = apps::is_minimized(window_id);
                                     (Some(ax_tree), None, None, None, 0, 0, false)
                                 }
                                 Err(e) => return Err(e),
