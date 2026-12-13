@@ -31,7 +31,18 @@ Agent 可直接在后台完成 观测 → 锚定 → 执行 → 稳定就绪 全
 3. **后台窗口消息 (`bg_msg`)**：macOS `CGEventPostToPid`、Windows `PostMessageW`、Linux X11 `XSendEvent`。
 4. **隔离工作台 (`isolated`)**：锁屏可持续运行——Windows 双模工作台（官方 `Child Sessions` PiP 优先，未开启策略或家庭版自动回退 `CreateDesktopW` + `SetThreadDesktop` 专属无窗线程）、Linux `weston --backend=headless` / `Xvfb`、macOS 后台隔离会话路由。
 
+### macOS 后台窗口模式
+在菜单栏 anyCu → **后台窗口模式** 切换，选择会保留，画中画单独开关。
+
+- **原位后台（默认）**：观察和操作都保留窗口位置。
+- **智能收边**：只收起适合移动的后台普通窗口。微信、前台应用、弹窗和有浮层的窗口留在原位。
+- **强制收边**：沿用原有收边和空闲恢复策略，全屏等不适合移动的窗口除外。
+
+动作执行中切换模式时，菜单会提示等操作结束后重选。窗口恢复失败时，anyCu 会保留原位置。检查辅助功能权限后，重新选择当前模式即可重试。
+
 ### 动作验证与等待
+- **macOS 输入**：`type_text` 和 `set_value` 仅在读回目标输入框的值后才标记 `verified:true`。后台按键和粘贴只确认投递；请重新观察输入框后再决定是否重试。系统安全输入持续开启时会返回 `secure_input_active`。
+- **macOS 自动提交**：通过 AX 写入后，仅当目标输入框持有焦点才发送回车。失败回执中的 `data.delivered:true` 表示写入已获响应，`data.delivery_unknown:true` 表示未收到响应。若同时返回 `data.value_verified:true` 和 `data.submitted:false`，内容已读回，但未发送回车。可用 `observe_after:true` 重新观察，避免重复输入。
 - **macOS**：`anycu.check({target, role:"checkbox", name, checked:true})` 会先读取状态，已开启就不再点击。MCP 使用 `click` 的 `checked` 参数。重试前查看 `verified` 和 `data.pending`。可加 `observe_after:true, settle:"stable", timeout_ms:1500` 等待界面稳定。
 - **Windows**：打开菜单后重新观察主窗口。坐标点击、滚动和拖动会按该次截图记录的弹窗区域分发，本地隔离桌面同样适用。请使用图内坐标，避开弹窗透明边角；弹窗变化后需重新截图。
 - **浏览器**：`browser_tab` 的 `open`、`attach` 直接返回 `target`。`goto`、`reload` 可传 `wait_for_settle:true` 等待网络和 DOM 稳定，查看 `data.settled` 和 `data.timed_out` 判断结果。需要特定元素时用 `wait_for`。

@@ -31,7 +31,18 @@ Every change is gated by workspace invariant suites ([invariants.rs](crates/anyc
 3. **Targeted Window Messages (`bg_msg`)**: Cursor-safe `CGEventPostToPid` (macOS), `PostMessageW` (Windows), and `XSendEvent` (Linux X11).
 4. **Isolated Workspace (`isolated`)**: Off-screen/headless execution (`CreateDesktopW` + dedicated `SetThreadDesktop` worker / Windows `Child Sessions` PiP routing, Linux `weston --backend=headless` / `Xvfb`, macOS background session routing) that continues uninterrupted during lock screens.
 
+### macOS window placement
+Choose **后台窗口模式** from the anyCu menu bar icon. The selection persists independently of the PiP preview.
+
+- **原位后台 (default)**: Leave windows in place during observation and actions.
+- **智能收边 (smart)**: Tuck eligible background windows. Leave WeChat, foreground apps, popups and windows with overlays in place.
+- **强制收边 (forced)**: Use the previous edge placement and idle restoration policy, retaining safeguards such as the full-screen exclusion.
+
+If an action is in progress, the menu asks you to retry the mode change when it finishes. If window restoration fails, anyCu keeps the original coordinates. Check Accessibility permission, then select the same mode again to retry.
+
 ### Verified actions
+- **macOS text**: `type_text` and `set_value` report `verified:true` only after reading the target field back. Key and paste delivery alone do not verify the value. Observe the field before retrying. Persistent Secure Event Input returns `secure_input_active` for keyboard actions.
+- **macOS submission**: After an AX write, anyCu sends Return only if the written field has focus. On failure, `data.delivered:true` means the write was acknowledged, while `data.delivery_unknown:true` means no reply was received. If `data.value_verified:true` and `data.submitted:false`, the text was verified but Return was withheld. Use `observe_after:true` before retrying.
 - **macOS**: `anycu.check({target, role:"checkbox", name, checked:true})` sets a known state without toggling it twice. For MCP use `click` with `checked`. Inspect `verified` and `data.pending` before retrying. Add `observe_after:true, settle:"stable", timeout_ms:1500` to also wait for UI changes.
 - **Windows**: After opening a menu, observe the owner window again. Clicks, scrolling and drags use popup regions from that screenshot, including in local isolated desktops. Use pixels inside the image and avoid transparent popup edges. If the popup changes, take a fresh screenshot.
 - **Browser**: `browser_tab` returns `target` directly on `open` and `attach`. For `goto` and `reload`, `wait_for_settle:true` waits for network and DOM quiet. Check `data.settled` and `data.timed_out`; use `wait_for` for a specific element.

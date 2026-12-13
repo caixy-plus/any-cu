@@ -22,6 +22,10 @@ anyCu is a cross-platform (Windows / macOS / Linux) Rust + Tauri zero-hijack Com
 - `crates/anycu-ui`: Tauri v2 + React non-activating floating HUD, system tray, and macOS `klip`-style drag-to-grant permission guide.
 - `apps/anycu`: Unified binary (`anycu`, `anycu mcp`, `anycu daemon`, `anycu doctor`, `anycu install-mcp`).
 
+## Desktop Interaction
+
+- Keep windows in place by default on observation and action. macOS smart/forced tucking is opt-in and independent of PiP. A successful text dispatch alone is not proof of the new field value.
+
 ## Build & Verification Commands
 
 - Check all targets: `cargo check --workspace --all-targets`
