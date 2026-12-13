@@ -155,7 +155,10 @@ impl PermissionReminderTracker {
     }
 
     pub fn should_notify(&mut self, kind: PermissionKind) -> bool {
-        let now = Instant::now();
+        self.should_notify_at(kind, Instant::now())
+    }
+
+    fn should_notify_at(&mut self, kind: PermissionKind, now: Instant) -> bool {
         if let Some(prev) = self.last_notified.get(&kind)
             && now.saturating_duration_since(*prev) < self.cooldown
         {
@@ -204,11 +207,16 @@ mod tests {
 
     #[test]
     fn reminder_tracker_deduplicates_within_cooldown() {
-        let mut tracker = PermissionReminderTracker::new(Duration::from_millis(50));
-        assert!(tracker.should_notify(PermissionKind::Accessibility));
-        assert!(!tracker.should_notify(PermissionKind::Accessibility));
-        assert!(tracker.should_notify(PermissionKind::ScreenRecording));
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(tracker.should_notify(PermissionKind::Accessibility));
+        let cooldown = Duration::from_millis(50);
+        let mut tracker = PermissionReminderTracker::new(cooldown);
+        let start = Instant::now();
+        let deadline = start + cooldown;
+        let kind = PermissionKind::Accessibility;
+        assert!(tracker.should_notify_at(kind, start));
+        assert!(!tracker.should_notify_at(kind, start));
+        assert!(tracker.should_notify_at(PermissionKind::ScreenRecording, start));
+        assert!(!tracker.should_notify_at(kind, deadline - Duration::from_nanos(1)));
+        assert!(tracker.should_notify_at(kind, deadline));
+        assert!(!tracker.should_notify_at(kind, deadline));
     }
 }
