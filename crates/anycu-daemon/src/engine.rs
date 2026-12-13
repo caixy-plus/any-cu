@@ -1860,25 +1860,12 @@ impl AnyCuEngine {
                 self.0.set_desktop_action_in_flight(false);
             }
         }
-        let _in_flight_guard = if let TargetId::DesktopWindow {
-            app_id,
-            pid,
-            window_id,
-        } = &target
+        let in_flight = if let TargetId::DesktopWindow { window_id, .. } = &target
             && *window_id > 0
             && !self.desktop.is_screen_locked()
         {
             self.desktop.set_desktop_action_in_flight(true);
-            let guard = InFlightDesktopGuard(self.desktop.as_ref());
-            let desktop = Arc::clone(&self.desktop);
-            let pid = *pid;
-            let window_id = *window_id;
-            let app_id = app_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                desktop.tuck_desktop_window(pid, window_id, &app_id);
-            })
-            .await;
-            Some(guard)
+            Some(InFlightDesktopGuard(self.desktop.as_ref()))
         } else {
             None
         };
@@ -1887,7 +1874,27 @@ impl AnyCuEngine {
         let mut req = req;
         let locator_kind = action_locator_kind(&req);
         let grounded = async {
-            if let Some(toggle) = self.ground_toggle(&req, checked).await? {
+            let toggle = self.ground_toggle(&req, checked).await?;
+            if in_flight.is_some()
+                && self.desktop.is_window_tuck_enabled()
+                && let TargetId::DesktopWindow {
+                    app_id,
+                    pid,
+                    window_id,
+                } = target.clone()
+            {
+                // Reject invalid locators before moving a window. Ground again after
+                // placement for fresh geometry and TTL; drag rewrites both endpoints.
+                if toggle.is_none() {
+                    self.ground_action(&target, &mut req.clone()).await?;
+                }
+                let desktop = Arc::clone(&self.desktop);
+                let _ = tokio::task::spawn_blocking(move || {
+                    desktop.tuck_desktop_window(pid, window_id, &app_id);
+                })
+                .await;
+            }
+            if let Some(toggle) = toggle {
                 let node = &toggle.node;
                 return Ok((
                     (

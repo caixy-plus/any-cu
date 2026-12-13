@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Electron {
     calls: Mutex<Vec<ActionChannelPreference>>,
     reads: AtomicUsize,
+    placement: Mutex<Option<bool>>,
     tiny: bool,
     delayed: bool,
     duplicate: bool,
@@ -29,12 +30,21 @@ impl DesktopBackend for Electron {
         Ok(())
     }
     fn window_bounds(&self, _: u64) -> Option<Rect> {
+        let original = *self.placement.lock().unwrap() == Some(false);
         Some(Rect {
-            x: 1510.,
-            y: 893.,
+            x: if original { 0. } else { 1510. },
+            y: if original { 34. } else { 893. },
             width: 1512.,
             height: 891.,
         })
+    }
+    fn is_window_tuck_enabled(&self) -> bool {
+        self.placement.lock().unwrap().is_some()
+    }
+    fn tuck_desktop_window(&self, _: u32, _: u64, _: &str) {
+        if let Some(tucked) = self.placement.lock().unwrap().as_mut() {
+            *tucked = true;
+        }
     }
     async fn observe_window(
         &self,
@@ -149,6 +159,69 @@ fn setup(backend: &Arc<Electron>) -> (Arc<AnyCuEngine>, TargetId) {
             window_id: 900,
         },
     )
+}
+
+#[tokio::test]
+async fn stale_locators_cannot_move_a_window_but_valid_pixels_follow_the_move() {
+    let backend = Arc::new(Electron::default());
+    let (engine, target) = setup(&backend);
+    let click = |locator| DaemonRequest::ExecuteAction {
+        request: ActionRequest::Click {
+            target: target.clone(),
+            locator,
+            button: Default::default(),
+            count: 1,
+            hold_ms: 35,
+            channel_pref: ActionChannelPreference::BgMsg,
+        },
+    };
+    *backend.placement.lock().unwrap() = Some(false);
+    let original = backend.window_bounds(900);
+    for locator in [
+        TargetLocator::Coords {
+            x: 12.,
+            y: 10.,
+            screenshot_id: anycu_core::ScreenshotId("expired".into()),
+        },
+        TargetLocator::Ref {
+            snapshot_id: anycu_core::SnapshotId("expired".into()),
+            ref_id: "e44".into(),
+        },
+    ] {
+        assert!(matches!(
+            engine.dispatch(click(locator)).await,
+            DaemonResponse::Error {
+                code: ActionErrorCode::StaleScreenshot | ActionErrorCode::StaleSnapshot,
+                ..
+            }
+        ));
+        assert_eq!(backend.window_bounds(900), original);
+    }
+    assert!(backend.calls.lock().unwrap().is_empty());
+
+    let DaemonResponse::Observed(obs) = engine
+        .dispatch(
+            serde_json::from_value(json!({
+                "req":"observe","target":target,"mode":"full",
+                "rect":{"x":1040,"y":350,"width":55,"height":40}
+            }))
+            .unwrap(),
+        )
+        .await
+    else {
+        panic!("expected cropped screenshot");
+    };
+    // Restore before delivery. The backend asserts the absolute click center after tucking.
+    *backend.placement.lock().unwrap() = Some(false);
+    let result = engine
+        .dispatch(click(TargetLocator::Coords {
+            screenshot_id: obs.screenshot_id.unwrap(),
+            x: 40.,
+            y: 34.,
+        }))
+        .await;
+    assert!(matches!(result, DaemonResponse::Action(r) if r.ok));
+    assert_eq!(backend.window_bounds(900).unwrap().x, 1510.);
 }
 
 #[tokio::test]
