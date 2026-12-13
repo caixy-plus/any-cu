@@ -272,10 +272,8 @@ pub fn hide_pip_preview(app: &AppHandle<Wry>, state: &AppUiState) {
 pub fn toggle_pip_enabled_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool {
     let next = !state.pip_enabled.load(Ordering::Acquire);
     state.pip_enabled.store(next, Ordering::Release);
-    state.engine.set_window_tuck_enabled(next);
     if !next {
         hide_pip_preview(app, state);
-        state.engine.restore_tucked_windows();
     }
     if let Some(tray) = state
         .tray

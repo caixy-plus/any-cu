@@ -1408,6 +1408,14 @@ fn find_ax_window_element(pid: u32, window_id: u64) -> Result<OwnedAxElement, Pl
         .ok_or_else(|| PlatformError::NotFound(format!("AX window {window_id} for pid {pid}")))
 }
 
+pub(super) fn is_standard_window(pid: u32, window_id: u64) -> bool {
+    find_ax_window_element(pid, window_id).is_ok_and(|win| {
+        copy_string_attr(win.0, "AXSubrole").as_deref() == Some("AXStandardWindow")
+            && copy_bool_attr(win.0, "AXModal") != Some(true)
+            && copy_bool_attr(win.0, "AXMinimized") != Some(true)
+    })
+}
+
 pub fn is_window_fullscreen(pid: u32, window_id: u64) -> bool {
     let Ok(win) = find_ax_window_element(pid, window_id) else {
         return false;

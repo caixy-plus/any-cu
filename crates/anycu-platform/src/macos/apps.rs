@@ -122,6 +122,14 @@ pub fn window_bounds_by_id(window_id: u64) -> Option<Rect> {
     window_record_by_id(window_id).map(|rec| rec.bounds)
 }
 
+// A document may be minimized or on another Space when its lease expires.
+// Verify ownership independently of whether it accepts input right now.
+pub(super) fn owned_window_bounds(app_id: &str, pid: u32, window_id: u64) -> Option<Rect> {
+    let rec = window_record_by_id(window_id)?;
+    let pid = i32::try_from(pid).ok()?;
+    (rec.owner_pid == pid && matches_app_id(app_id, pid, Some(&rec))).then_some(rec.bounds)
+}
+
 pub(super) fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -348,6 +356,18 @@ impl CgWindowRecord {
         is_supported_window_layer(self.layer, self.bounds.width, self.bounds.height)
             && (!small_popup || (self.is_on_screen && self.alpha > 0.01))
     }
+
+    fn smart_tuck_candidate(&self, app_id: &str, front_pid: Option<i32>) -> bool {
+        front_pid.is_some_and(|pid| pid != self.owner_pid)
+            && self.is_on_screen
+            && self.layer == 0
+            && self.alpha > 0.01
+            && self.bounds.width >= 480.0
+            && self.bounds.height >= 320.0
+            && !self.title.is_empty()
+            // WeChat anchors search results and its + menu in separate Qt windows.
+            && !app_id.eq_ignore_ascii_case("com.tencent.xinWeChat")
+    }
 }
 
 // Deliberately bypass the content cache: a dismissed menu can retain its
@@ -376,6 +396,16 @@ fn shareable_panels() -> HashMap<u64, (i32, Rect)> {
             Some((u64::from(w.window_id()), (pid, bounds)))
         })
         .collect()
+}
+
+pub(super) fn can_tuck_in_background(app_id: &str, pid: u32, window_id: u64) -> bool {
+    let front_pid = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier());
+    window_record_by_id(window_id)
+        .is_some_and(|w| w.owner_pid == pid as i32 && w.smart_tuck_candidate(app_id, front_pid))
+        && child_overlay_windows_above(window_id).is_some_and(|(_, overlays)| overlays.is_empty())
+        && super::ax::is_standard_window(pid, window_id)
 }
 
 pub fn list_windows(app_filter: Option<&str>) -> Result<Vec<WindowInfo>, PlatformError> {
@@ -850,6 +880,11 @@ mod tests {
             },
         };
         assert!(is_same_app_overlay_candidate(&main, &same_layer_popover));
+        assert!(main.smart_tuck_candidate("com.apple.TextEdit", Some(7)));
+        assert!(!main.smart_tuck_candidate("com.tencent.xinWeChat", Some(7)));
+        assert!(!main.smart_tuck_candidate("com.apple.TextEdit", Some(42)));
+        assert!(!main.smart_tuck_candidate("com.apple.TextEdit", None));
+        assert!(!same_layer_popover.smart_tuck_candidate("com.apple.TextEdit", Some(7)));
         let menu = CgWindowRecord {
             bounds: Rect {
                 width: 164.,
@@ -871,6 +906,7 @@ mod tests {
             ..main.clone()
         };
         assert!(minimized.is_listable());
+        assert!(!minimized.smart_tuck_candidate("com.apple.TextEdit", Some(7)));
 
         // Floating panel (higher layer <= 105) -> accepted even with title.
         let higher_layer_panel = CgWindowRecord {

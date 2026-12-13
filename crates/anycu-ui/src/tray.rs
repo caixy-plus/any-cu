@@ -1,5 +1,9 @@
 use anycu_core::{DaemonRequest, HudStateKind, SystemPermissionsReport};
+#[cfg(target_os = "macos")]
+use anycu_platform::macos::window_tuck::{WindowMode, global_window_tucker};
 use tauri::image::Image;
+#[cfg(target_os = "macos")]
+use tauri::menu::{CheckMenuItem, Submenu};
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, Wry};
@@ -159,6 +163,29 @@ pub fn init_tray(
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
 
     let mut menu_builder = MenuBuilder::new(app).item(&item_open_dashboard);
+    #[cfg(target_os = "macos")]
+    let (placement_menu, placement_items) = {
+        let current = global_window_tucker().mode();
+        let item = |id: &str, title: &str, mode| {
+            CheckMenuItem::with_id(app, id, title, true, current == mode, None::<&str>)
+                .map(|item| (item, mode))
+                .map_err(|e| e.to_string())
+        };
+        let items = [
+            item("window_in_place", "原位后台（推荐）", WindowMode::InPlace)?,
+            item("window_smart", "智能收边", WindowMode::Smart)?,
+            item("window_forced", "强制收边", WindowMode::Forced)?,
+        ];
+        let submenu = Submenu::with_items(
+            app,
+            "后台窗口模式",
+            true,
+            &[&items[0].0, &items[1].0, &items[2].0],
+        )
+        .map_err(|e| e.to_string())?;
+        menu_builder = menu_builder.item(&submenu);
+        (submenu, items)
+    };
     if let Some(toggle_hud) = &item_toggle_hud {
         menu_builder = menu_builder.item(toggle_hud);
     }
@@ -189,7 +216,34 @@ pub fn init_tray(
         .menu(&menu)
         .tooltip("anyCu — 零抢占 Computer Use")
         .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| {
+        .on_menu_event(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if let Some((_, mode)) = placement_items
+                .iter()
+                .find(|(item, _)| item.id() == event.id())
+            {
+                let tucker = global_window_tucker();
+                let title = match tucker.set_mode(*mode) {
+                    Ok(()) => "后台窗口模式",
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        "后台窗口模式（操作中，请稍后重选）"
+                    }
+                    Err(err) => {
+                        tracing::warn!("Window placement change: {err}");
+                        if tucker.mode() == *mode {
+                            "后台窗口模式（部分窗口未恢复，重选以重试）"
+                        } else {
+                            "后台窗口模式（保存失败）"
+                        }
+                    }
+                };
+                let _ = placement_menu.set_text(title);
+                let current = tucker.mode();
+                for (item, mode) in &placement_items {
+                    let _ = item.set_checked(*mode == current);
+                }
+                return;
+            }
             let state = app.state::<commands::AppUiState>();
             match event.id().as_ref() {
                 "open_dashboard" => commands::open_or_focus_dashboard(app, None),
