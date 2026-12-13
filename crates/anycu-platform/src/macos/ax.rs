@@ -9,7 +9,7 @@ use accessibility_sys::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueCreate,
     AXValueGetValue, AXValueRef, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
-use anycu_core::{PermissionKind, Rect, UiNode, UiTree};
+use anycu_core::{PermissionKind, Point, Rect, UiNode, UiTree};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -623,7 +623,7 @@ fn build_ax_node(
     }
 
     let mut node = node_from_attrs(attrs, path, ref_id, actions, children);
-    if node.is_toggle() {
+    if node.is_toggle() || is_editable_ax_role(&node.role) {
         // A recycled AXChildren index alone is not an element identity.
         // SAFETY: build_ax_node owns the AX element for the whole traversal.
         let hash = unsafe { core_foundation::base::CFHash(elem.cast()) };
@@ -1002,11 +1002,6 @@ fn is_editable_ax_role(role: &str) -> bool {
     )
 }
 
-fn is_editable_element(elem: AXUIElementRef) -> bool {
-    let role = copy_string_attr(elem, "AXRole").unwrap_or_default();
-    is_editable_ax_role(&role) || copy_bool_attr(elem, "AXEditable") == Some(true)
-}
-
 fn compose_ax_text(existing: Option<&str>, incoming: &str, append: bool) -> String {
     if !append {
         return incoming.to_string();
@@ -1017,80 +1012,50 @@ fn compose_ax_text(existing: Option<&str>, incoming: &str, append: bool) -> Stri
     }
 }
 
-fn find_editable_descendant(
-    root: AXUIElementRef,
-    depth: usize,
-    max_depth: usize,
-    budget: &mut usize,
-) -> Option<OwnedAxElement> {
-    if depth >= max_depth || *budget == 0 {
-        return None;
-    }
-    for child in copy_children(root) {
-        if *budget == 0 {
-            return None;
-        }
-        *budget -= 1;
-        if is_editable_element(child.0) {
-            return Some(child);
-        }
-        if let Some(found) = find_editable_descendant(child.0, depth + 1, max_depth, budget) {
-            return Some(found);
-        }
-    }
-    None
+fn matches_text_target(
+    window_id: u64,
+    actual: Option<u64>,
+    point: Option<Point>,
+    bounds: Option<Rect>,
+) -> bool {
+    window_id != 0
+        && actual == Some(window_id)
+        && point.is_none_or(|pt| bounds.is_some_and(|rect| rect.contains(pt)))
 }
 
-fn resolve_editable_target(anchor: AXUIElementRef) -> Option<OwnedAxElement> {
-    if is_editable_element(anchor) {
-        return unsafe { OwnedAxElement::from_borrowed(anchor) };
-    }
-    let mut desc_budget = 64usize;
-    if let Some(found) = find_editable_descendant(anchor, 0, 6, &mut desc_budget) {
-        return Some(found);
-    }
-
-    let mut cur = copy_single_element_attr(anchor, "AXParent");
-    for _ in 0..4 {
-        let Some(parent) = cur else {
-            break;
-        };
-        if is_editable_element(parent.0) {
-            return Some(parent);
-        }
-        let mut sibling_budget = 24usize;
-        if let Some(found) = find_editable_descendant(parent.0, 0, 3, &mut sibling_budget) {
-            return Some(found);
-        }
-        cur = copy_single_element_attr(parent.0, "AXParent");
-    }
-    None
-}
-
-fn write_ax_value_on_element(
-    elem: AXUIElementRef,
-    value: &str,
+fn write_and_verify(
+    incoming: &str,
     append: bool,
+    mut read: impl FnMut() -> Option<String>,
+    write: impl FnOnce(&str) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
-    let focus_attr = CFString::new("AXFocused");
-    let focus_val = CFBoolean::true_value();
-    unsafe {
-        let _ = AXUIElementSetAttributeValue(
-            elem,
-            focus_attr.as_concrete_TypeRef(),
-            focus_val.as_CFTypeRef(),
-        );
+    let before = read();
+    if append && before.is_none() {
+        return Err(PlatformError::BackgroundDeliveryUnsupported(
+            "cannot append to an unreadable AXValue".into(),
+        ));
     }
+    let expected = compose_ax_text(before.as_deref(), incoming, append);
+    if before.as_deref() == Some(&expected) {
+        return Ok(());
+    }
+    write(&expected)?;
+    // Some frameworks acknowledge before updating their AX cache. Retry reads
+    // only: a late append or a lost reply must never cause a second delivery.
+    for delay in [0, 20, 40, 80, 120] {
+        std::thread::sleep(Duration::from_millis(delay));
+        if read().as_deref() == Some(&expected) {
+            return Ok(());
+        }
+    }
+    Err(PlatformError::ObservationChanged(
+        "AX write unconfirmed: value did not match; observe before retrying".into(),
+    ))
+}
 
-    let existing = if append {
-        copy_string_attr(elem, "AXValue")
-    } else {
-        None
-    };
-    let final_value = compose_ax_text(existing.as_deref(), value, append);
-
+fn write_ax_value_on_element(elem: AXUIElementRef, value: &str) -> Result<(), PlatformError> {
     let attr = CFString::new("AXValue");
-    let val = CFString::new(&final_value);
+    let val = CFString::new(value);
     let err = unsafe {
         AXUIElementSetAttributeValue(
             elem,
@@ -1098,8 +1063,14 @@ fn write_ax_value_on_element(
             val.as_concrete_TypeRef() as *const c_void,
         )
     };
+    ax_write_status(err)
+}
+
+fn ax_write_status(err: AXError) -> Result<(), PlatformError> {
     if err == kAXErrorSuccess {
         Ok(())
+    } else if err == accessibility_sys::kAXErrorCannotComplete {
+        Err(PlatformError::TextDeliveryUnknown)
     } else {
         Err(PlatformError::BackgroundDeliveryUnsupported(format!(
             "AXSetAttributeValue(AXValue) returned AXError {err}"
@@ -1136,56 +1107,131 @@ pub fn perform_ax_press_by_path(pid: u32, path: &str) -> Result<(), PlatformErro
     }
 }
 
-pub fn perform_ax_write_text_by_path(
-    pid: u32,
-    path: &str,
-    value: &str,
-    append: bool,
+fn submit_verified_text(
+    field: &OwnedAxElement,
+    focused: Option<&OwnedAxElement>,
+    send: impl FnOnce() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
-        return Err(PlatformError::PermissionRequired(
-            PermissionKind::Accessibility,
-        ));
-    }
-    let elem = resolve_element_by_path(pid, path)?;
-    let target = resolve_editable_target(elem.0).unwrap_or(elem);
-    write_ax_value_on_element(target.0, value, append)
+    // SAFETY: both AX handles stay retained for the duration of CFEqual.
+    let same = focused.is_some_and(|active| unsafe {
+        core_foundation::base::CFEqual(field.0.cast(), active.0.cast()) != 0
+    });
+    let result = if same {
+        send()
+    } else {
+        Err(PlatformError::BackgroundDeliveryUnsupported(
+            "cannot confirm focus on the written field".into(),
+        ))
+    };
+    result.map_err(|cause| PlatformError::TextNotSubmitted(Box::new(cause)))
 }
 
-pub fn perform_ax_set_value_by_path(
-    pid: u32,
-    path: &str,
-    value: &str,
-) -> Result<(), PlatformError> {
-    perform_ax_write_text_by_path(pid, path, value, false)
-}
-
-pub fn perform_ax_hit_test_write_text(
-    pid: u32,
-    x: f64,
-    y: f64,
-    value: &str,
-    append: bool,
-) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
-        return Err(PlatformError::PermissionRequired(
-            PermissionKind::Accessibility,
-        ));
-    }
-    let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
-        .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
+fn focused_field_in_window(pid: u32, window_id: u64) -> Option<OwnedAxElement> {
+    // SAFETY: the created application is retained until the focus query completes.
+    let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }?;
     configure_ax_app(pid, app.0);
+    let focused = copy_single_element_attr(app.0, "AXFocusedUIElement")?;
+    let mut wid = 0;
+    // SAFETY: focused is retained and wid points to a writable window ID.
+    let status = unsafe { _AXUIElementGetWindow(focused.0, &mut wid) };
+    (status == kAXErrorSuccess && u64::from(wid) == window_id).then_some(focused)
+}
 
-    let mut hit: AXUIElementRef = std::ptr::null_mut();
-    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };
-    if err != kAXErrorSuccess || hit.is_null() {
-        return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
-            "AXCopyElementAtPosition returned AXError {err}"
-        )));
+/// `Ok(false)` means no write was attempted. Never fall back after an AX write.
+pub(super) fn try_write_text(
+    pid: u32,
+    window_id: u64,
+    path: Option<&str>,
+    point: Option<Point>,
+    value: &str,
+    append: bool,
+    submit: bool,
+) -> Result<bool, PlatformError> {
+    if !has_accessibility_permission() {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
     }
-    let hit_elem = unsafe { OwnedAxElement::from_create(hit) }.unwrap();
-    let target = resolve_editable_target(hit_elem.0).unwrap_or(hit_elem);
-    write_ax_value_on_element(target.0, value, append)
+    let mut elem = if let Some(path) = path {
+        resolve_element_by_path(pid, path)?
+    } else if let Some(pt) = point {
+        let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
+            .ok_or_else(|| PlatformError::NotFound(format!("AX app pid {pid}")))?;
+        configure_ax_app(pid, app.0);
+        let mut hit = std::ptr::null_mut();
+        // SAFETY: app is retained and successful Copy returns an owned element.
+        let err =
+            unsafe { AXUIElementCopyElementAtPosition(app.0, pt.x as f32, pt.y as f32, &mut hit) };
+        if err != kAXErrorSuccess || hit.is_null() {
+            return Ok(false);
+        }
+        OwnedAxElement(hit)
+    } else {
+        return Ok(false);
+    };
+
+    // A glyph or placeholder may be nested in the field. Never search arbitrary
+    // siblings/descendants or set AXValue on the window itself (Qt accepts it).
+    for _ in 0..5 {
+        let role = copy_string_attr(elem.0, "AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXApplication" | "AXWindow" | "AXMenuBar") {
+            break;
+        }
+        let editable = copy_bool_attr(elem.0, "AXEditable");
+        if is_editable_ax_role(&role) || editable == Some(true) {
+            let mut wid = 0;
+            // SAFETY: elem is retained, wid is writable for this call.
+            let actual = (unsafe { _AXUIElementGetWindow(elem.0, &mut wid) } == kAXErrorSuccess)
+                .then_some(u64::from(wid));
+            if !matches_text_target(window_id, actual, point, copy_rect_attr(elem.0)) {
+                return Err(PlatformError::NotFound("AX text target changed".into()));
+            }
+            if editable == Some(false)
+                || copy_bool_attr(elem.0, "AXEnabled") == Some(false)
+                || copy_string_attr(elem.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
+            {
+                return Err(PlatformError::BackgroundDeliveryUnsupported(
+                    "AX field is read-only, disabled or protected".into(),
+                ));
+            }
+            let attr = CFString::new("AXValue");
+            let mut writable = 0;
+            // SAFETY: elem and attr are retained and writable is a Boolean out parameter.
+            let err = unsafe {
+                accessibility_sys::AXUIElementIsAttributeSettable(
+                    elem.0,
+                    attr.as_concrete_TypeRef(),
+                    &mut writable,
+                )
+            };
+            if err != kAXErrorSuccess || writable == 0 {
+                return Ok(false);
+            }
+            write_and_verify(
+                value,
+                append,
+                || copy_string_attr(elem.0, "AXValue"),
+                |text| write_ax_value_on_element(elem.0, text),
+            )?;
+            if submit {
+                let focused = focused_field_in_window(pid, window_id);
+                submit_verified_text(&elem, focused.as_ref(), || {
+                    super::input::post_key_sequence_to_pid(pid, window_id, "return")
+                })?;
+            }
+            return Ok(true);
+        }
+        let Some(parent) = copy_single_element_attr(elem.0, "AXParent") else {
+            break;
+        };
+        elem = parent;
+    }
+    if path.is_some() {
+        return Err(PlatformError::BackgroundDeliveryUnsupported(
+            "AX ref is not an editable field".into(),
+        ));
+    }
+    Ok(false)
 }
 
 pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), PlatformError> {
@@ -1293,7 +1339,17 @@ pub fn perform_ax_select_by_path(pid: u32, path: &str, value: &str) -> Result<()
         }
     }
 
-    perform_ax_set_value_by_path(pid, path, value)
+    if matches!(role.as_str(), "AXPopUpButton" | "AXMenuButton") || is_editable_ax_role(&role) {
+        return write_and_verify(
+            value,
+            false,
+            || copy_string_attr(elem.0, "AXValue"),
+            |text| write_ax_value_on_element(elem.0, text),
+        );
+    }
+    Err(PlatformError::BackgroundDeliveryUnsupported(
+        "not a selectable AX control".into(),
+    ))
 }
 
 pub fn probe_ax_live() -> Result<(String, usize), PlatformError> {
@@ -1561,6 +1617,98 @@ mod tests {
         assert_eq!(compose_ax_text(Some("hi "), "world", true), "hi world");
         assert_eq!(compose_ax_text(Some(""), "world", true), "world");
         assert_eq!(compose_ax_text(None, "world", true), "world");
+    }
+
+    #[test]
+    fn text_target_must_match_the_window_and_hit_point() {
+        let rect = Rect {
+            x: 10.,
+            y: 10.,
+            width: 150.,
+            height: 26.,
+        };
+        let hit = Some(rect.center());
+        assert!(matches_text_target(21, Some(21), hit, Some(rect)));
+        assert!(!matches_text_target(21, Some(22), hit, Some(rect)));
+        assert!(!matches_text_target(21, None, None, Some(rect)));
+        assert!(!matches_text_target(21, Some(21), hit, None));
+        let sibling = Rect { y: 80., ..rect };
+        assert!(!matches_text_target(21, Some(21), hit, Some(sibling)));
+    }
+
+    #[test]
+    fn missing_ax_write_reply_does_not_imply_non_delivery() {
+        let result = write_and_verify(
+            "x",
+            true,
+            || Some("before".into()),
+            |_| ax_write_status(accessibility_sys::kAXErrorCannotComplete),
+        );
+        assert!(matches!(result, Err(PlatformError::TextDeliveryUnknown)));
+        assert!(matches!(
+            ax_write_status(accessibility_sys::kAXErrorAttributeUnsupported),
+            Err(PlatformError::BackgroundDeliveryUnsupported(_))
+        ));
+    }
+
+    #[test]
+    fn return_requires_the_exact_verified_ax_element_to_still_have_focus() {
+        // Distinct, retained AX identities; no system focus or events are changed.
+        let pid = std::process::id() as i32;
+        let field =
+            unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid)) }.unwrap();
+        let other = unsafe {
+            OwnedAxElement::from_create(accessibility_sys::AXUIElementCreateSystemWide())
+        }
+        .unwrap();
+        let mut sent = 0;
+        for focused in [None, Some(&other)] {
+            let outcome = submit_verified_text(&field, focused, || {
+                sent += 1;
+                Ok(())
+            });
+            assert!(outcome.is_err());
+        }
+        assert_eq!(sent, 0);
+        submit_verified_text(&field, Some(&field), || {
+            sent += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn ax_ack_requires_exact_readback_and_never_replays_a_delayed_append() {
+        let mut values = ["old", "old", "old123"].into_iter();
+        let mut writes = Vec::new();
+        let result = write_and_verify(
+            "123",
+            true,
+            || values.next().map(str::to_owned),
+            |s| {
+                writes.push(s.to_owned());
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(writes, ["old123"]);
+        for value in [Some(""), Some("before"), Some("1234"), None] {
+            let result = write_and_verify("123", false, || value.map(str::to_owned), |_| Ok(()));
+            assert!(
+                result.is_err(),
+                "mismatched or unreadable AXValue: {value:?}"
+            );
+        }
+        assert!(
+            write_and_verify(
+                "123",
+                true,
+                || None,
+                |_| panic!("append cannot replace an unknown value"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

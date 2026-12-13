@@ -38,6 +38,12 @@ pub enum PlatformError {
     BackgroundDeliveryUnsupported(String),
     #[error("observation changed: {0}")]
     ObservationChanged(String),
+    #[cfg(target_os = "macos")]
+    #[error("AX value verified but Return was not sent: {0}")]
+    TextNotSubmitted(#[source] Box<PlatformError>),
+    #[cfg(target_os = "macos")]
+    #[error("AX write reply unavailable; observe the field before retrying")]
+    TextDeliveryUnknown,
     #[error("platform error: {0}")]
     Internal(String),
 }

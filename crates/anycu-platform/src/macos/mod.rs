@@ -20,7 +20,7 @@ use anycu_core::{
     patch_signature_8x8,
 };
 use async_trait::async_trait;
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::NSWorkspace;
 use screencapturekit::prelude::*;
 
 use crate::{
@@ -410,7 +410,13 @@ impl DesktopBackend for MacOsBackend {
                 let mut r = ActionReceipt::success(
                     channel,
                     elapsed,
-                    !matches!(req, ActionRequest::Click { .. }),
+                    match req {
+                        ActionRequest::TypeText { .. } | ActionRequest::SetValue { .. } => {
+                            channel == ChannelKind::Ax
+                        }
+                        ActionRequest::Click { .. } | ActionRequest::Paste { .. } => false,
+                        _ => true,
+                    },
                 );
                 r.delivery_note = note;
                 r
@@ -435,6 +441,42 @@ impl DesktopBackend for MacOsBackend {
                 r.suggested_action = Some("launch_in_isolated_workspace".into());
                 r
             }
+            Ok(Err(err @ PlatformError::TextDeliveryUnknown)) => {
+                let mut receipt = ActionReceipt::failure(
+                    ChannelKind::Ax,
+                    elapsed,
+                    ActionErrorCode::BackgroundDeliveryUnsupported,
+                    err.to_string(),
+                );
+                receipt.data = Some(serde_json::json!({
+                    "delivery_unknown": true,
+                    "value_verified": false,
+                    "submitted": false,
+                }));
+                receipt.suggested_action = Some("re_observe".into());
+                receipt
+            }
+            Ok(Err(PlatformError::ObservationChanged(msg))) => incomplete_ax_write(
+                elapsed,
+                ActionErrorCode::BackgroundDeliveryUnsupported,
+                msg,
+                false,
+            ),
+            Ok(Err(PlatformError::TextNotSubmitted(cause))) => {
+                let code = match *cause {
+                    PlatformError::SecureInputActive(_) => ActionErrorCode::SecureInputActive,
+                    PlatformError::ScreenLocked => ActionErrorCode::ScreenLocked,
+                    _ => ActionErrorCode::BackgroundDeliveryUnsupported,
+                };
+                incomplete_ax_write(
+                    elapsed,
+                    code,
+                    format!(
+                        "AX value verified, Return not sent: {cause}; re-observe before retrying"
+                    ),
+                    true,
+                )
+            }
             Ok(Err(PlatformError::ScreenLocked)) => ActionReceipt::failure(
                 ChannelKind::BgMsg,
                 elapsed,
@@ -445,7 +487,9 @@ impl DesktopBackend for MacOsBackend {
                 ChannelKind::BgMsg,
                 elapsed,
                 ActionErrorCode::SecureInputActive,
-                format!("检测到安全输入模式/密码框占用 (pid {sec_pid})，后台键盘事件已被系统阻断"),
+                format!(
+                    "安全输入仍开启 (pid {sec_pid})，已停止后台按键。退出受保护的输入框后请重新观察。"
+                ),
             ),
             Ok(Err(PlatformError::NotFound(msg))) => ActionReceipt::failure(
                 ChannelKind::Ax,
@@ -828,17 +872,6 @@ fn append_ocr_group(tree: &mut UiTree, mut ocr_nodes: Vec<UiNode>) {
     }
 }
 
-fn non_loginwindow_secure_input_pid() -> Option<i32> {
-    let pid = capture::secure_event_input_pid()?;
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        && let Some(bid) = app.bundleIdentifier()
-        && bid.to_string().eq_ignore_ascii_case("com.apple.loginwindow")
-    {
-        return None;
-    }
-    Some(pid)
-}
-
 fn parse_paste_file_paths(raw: &str) -> Vec<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[')
@@ -882,13 +915,33 @@ fn resolve_locator_point(
     }
 }
 
+fn incomplete_ax_write(
+    elapsed: u64,
+    code: ActionErrorCode,
+    message: String,
+    value_verified: bool,
+) -> ActionReceipt {
+    let mut r = ActionReceipt::failure(ChannelKind::Ax, elapsed, code, message);
+    r.suggested_action = Some("re_observe".into());
+    r.data = Some(serde_json::json!({
+        "delivered": true,
+        "value_verified": value_verified,
+        "submitted": false,
+    }));
+    r
+}
+
 fn execute_sync(
     req: &ActionRequest,
     backend_key: Option<&str>,
     resolved_rect: Option<Rect>,
 ) -> Result<(ChannelKind, Option<String>), PlatformError> {
     let locked = capture::is_screen_locked();
-    if let Some(TargetId::DesktopWindow { window_id, .. }) = match req {
+    if let Some(TargetId::DesktopWindow {
+        app_id,
+        pid,
+        window_id,
+    }) = match req {
         ActionRequest::Click { target, .. }
         | ActionRequest::TypeText { target, .. }
         | ActionRequest::SetValue { target, .. }
@@ -899,6 +952,16 @@ fn execute_sync(
         | ActionRequest::Select { target, .. } => Some(target),
         _ => None,
     } {
+        if matches!(
+            req,
+            ActionRequest::TypeText { .. }
+                | ActionRequest::SetValue { .. }
+                | ActionRequest::Paste { .. }
+                | ActionRequest::PressKey { .. }
+        ) && !apps::matches_window_owner(app_id, *pid, *window_id)
+        {
+            return Err(PlatformError::NotFound("text target window changed".into()));
+        }
         burst_stream::global_burst_pool().touch_lease(*window_id);
     }
 
@@ -974,37 +1037,18 @@ fn execute_sync(
         } => {
             let ax_path = backend_key.filter(|k| *k != "ocr");
             let pt = resolve_locator_point(resolved_rect, Some(locator));
-            let mut note = match (ax_path, pt) {
-                (Some(path), fallback_pt) => match ax::perform_ax_set_value_by_path(*pid, path, value) {
-                    Ok(()) => "delivered via AXSetValue".to_string(),
-                    Err(err) => {
-                        if let Some(p) = fallback_pt
-                            && ax::perform_ax_hit_test_write_text(*pid, p.x, p.y, value, false).is_ok()
-                        {
-                            "delivered via AX hit-test AXSetValue".to_string()
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                },
-                (None, Some(p)) => {
-                    ax::perform_ax_hit_test_write_text(*pid, p.x, p.y, value, false)?;
-                    "delivered via AX hit-test AXSetValue".to_string()
-                }
-                (None, None) => {
-                    return Err(PlatformError::NotFound(
-                        "set_value requires an observed AX ref or grounded coordinates".into(),
-                    ));
-                }
-            };
             if *autosubmit {
-                if locked {
-                    note = format!("{note} (autosubmit key skipped while screen locked)");
-                } else {
-                    input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
-                }
+                input::wait_for_keyboard()?;
             }
-            Ok((ChannelKind::Ax, Some(note)))
+            if !ax::try_write_text(*pid, *window_id, ax_path, pt, value, false, *autosubmit)? {
+                return Err(PlatformError::BackgroundDeliveryUnsupported(
+                    "set_value requires a writable AX text field".into(),
+                ));
+            }
+            Ok((
+                ChannelKind::Ax,
+                Some("verified via AXValue readback".into()),
+            ))
         }
         ActionRequest::Select {
             target: TargetId::DesktopWindow { pid, .. },
@@ -1042,40 +1086,21 @@ fn execute_sync(
             clear,
             submit,
         } => {
-            let secure_pid = if !locked {
-                non_loginwindow_secure_input_pid()
-            } else {
-                None
-            };
-            let append = !*clear;
-            let prefer_ax = *clear || locked || secure_pid.is_some() || !text.is_ascii();
-            if prefer_ax {
-                let ax_note = if let Some(path) = backend_key.filter(|k| *k != "ocr")
-                    && ax::perform_ax_write_text_by_path(*pid, path, text, append).is_ok()
-                {
-                    Some("delivered via AXSetValue")
-                } else if let Some(pt) = resolve_locator_point(resolved_rect, locator.as_ref())
-                    && ax::perform_ax_hit_test_write_text(*pid, pt.x, pt.y, text, append).is_ok()
-                {
-                    Some("delivered via AX hit-test AXSetValue")
-                } else {
-                    None
-                };
-                if let Some(note) = ax_note {
-                    if *submit && !locked && secure_pid.is_none() {
-                        input::post_key_sequence_to_pid(*pid, *window_id, "return")?;
-                    }
-                    return Ok((ChannelKind::Ax, Some(note.into())));
-                }
-            }
-            if locked {
-                return Err(PlatformError::ScreenLocked);
-            }
-            if let Some(spid) = secure_pid {
-                return Err(PlatformError::SecureInputActive(spid));
-            }
-            let main_bounds = apps::window_bounds_by_id(*window_id);
             let pt = resolve_locator_point(resolved_rect, locator.as_ref());
+            let path = backend_key.filter(|k| *k != "ocr");
+            if *submit {
+                input::wait_for_keyboard()?;
+            }
+            if (path.is_some() || pt.is_some())
+                && ax::try_write_text(*pid, *window_id, path, pt, text, !*clear, *submit)?
+            {
+                return Ok((
+                    ChannelKind::Ax,
+                    Some("verified via AXValue readback".into()),
+                ));
+            }
+            input::wait_for_keyboard()?;
+            let main_bounds = apps::window_bounds_by_id(*window_id);
             let (ev_wid, ev_bounds) = pt
                 .map(|p| resolve_event_window(*pid, *window_id, main_bounds, p))
                 .unwrap_or((*window_id, main_bounds));
@@ -1099,7 +1124,10 @@ fn execute_sync(
             if *submit {
                 input::post_key_sequence_to_pid(*pid, ev_wid, "return")?;
             }
-            Ok((ChannelKind::BgMsg, Some("delivered via CGEventPostToPid".into())))
+            Ok((
+                ChannelKind::BgMsg,
+                Some("keys posted; observe the field before retrying".into()),
+            ))
         }
         ActionRequest::Paste {
             target: TargetId::DesktopWindow { pid, window_id, .. },
@@ -1107,12 +1135,7 @@ fn execute_sync(
             text,
             format,
         } => {
-            if locked {
-                return Err(PlatformError::ScreenLocked);
-            }
-            if let Some(spid) = non_loginwindow_secure_input_pid() {
-                return Err(PlatformError::SecureInputActive(spid));
-            }
+            input::wait_for_keyboard()?;
             let main_bounds = apps::window_bounds_by_id(*window_id);
             let pt = resolve_locator_point(resolved_rect, locator.as_ref());
             let (ev_wid, ev_bounds) = pt
@@ -1130,6 +1153,7 @@ fn execute_sync(
                 )?;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            input::check_keyboard()?;
             let restored = if *format == PasteFormat::Files {
                 let paths = parse_paste_file_paths(text);
                 clipboard::clipboard_safe_paste_files_to_pid(*pid, ev_wid, &paths)?
@@ -1139,9 +1163,9 @@ fn execute_sync(
             Ok((
                 ChannelKind::BgMsg,
                 Some(if restored {
-                    "clipboard-guarded paste completed & restored".into()
+                    "paste posted; clipboard restored; observe to confirm".into()
                 } else {
-                    "paste completed (user updated clipboard during paste; kept user copy)".into()
+                    "paste posted; kept newer clipboard contents; observe to confirm".into()
                 }),
             ))
         }
@@ -1149,12 +1173,7 @@ fn execute_sync(
             target: TargetId::DesktopWindow { pid, window_id, .. },
             keys,
         } => {
-            if locked {
-                return Err(PlatformError::ScreenLocked);
-            }
-            if let Some(spid) = non_loginwindow_secure_input_pid() {
-                return Err(PlatformError::SecureInputActive(spid));
-            }
+            input::wait_for_keyboard()?;
             let is_background = NSWorkspace::sharedWorkspace()
                 .frontmostApplication()
                 .is_none_or(|app| app.processIdentifier() != (*pid as i32));
@@ -1199,6 +1218,24 @@ fn execute_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_write_failures_allow_observation_and_distinguish_unconfirmed_values() {
+        for value_verified in [false, true] {
+            let receipt = incomplete_ax_write(
+                12,
+                ActionErrorCode::BackgroundDeliveryUnsupported,
+                "observe before retrying".into(),
+                value_verified,
+            );
+            assert!(!receipt.ok && !receipt.verified);
+            assert_eq!(receipt.suggested_action.as_deref(), Some("re_observe"));
+            let data = receipt.data.unwrap();
+            assert_eq!(data["delivered"], true);
+            assert_eq!(data["value_verified"], value_verified);
+            assert_eq!(data["submitted"], false);
+        }
+    }
 
     fn mk_btn(ref_id: &str, name: &str, x: f64, y: f64) -> UiNode {
         UiNode {

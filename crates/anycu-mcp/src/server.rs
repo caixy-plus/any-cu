@@ -99,7 +99,9 @@ impl AnyCuMcpServer {
         wait: WaitOptions,
     ) -> Result<CallToolResult, McpError> {
         if observe_after != Some(true)
-            || !matches!(&resp, DaemonResponse::Action(r) if r.ok || r.data.as_ref().is_some_and(|d| d["delivered"] == true))
+            || !matches!(&resp, DaemonResponse::Action(r) if r.ok || r.data.as_ref().is_some_and(
+                |d| d["delivered"] == true || d["delivery_unknown"] == true
+            ))
         {
             return json_result(&resp);
         }
@@ -1396,6 +1398,28 @@ mod tests {
         let stable: serde_json::Value =
             serde_json::from_str(&stable.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(stable["after_observe"]["settle"]["settled"], true);
+
+        let mut uncertain = anycu_core::ActionReceipt::failure(
+            anycu_core::ChannelKind::Ax,
+            20,
+            anycu_core::ActionErrorCode::BackgroundDeliveryUnsupported,
+            "AX reply lost",
+        );
+        uncertain.data = Some(serde_json::json!({"delivery_unknown": true}));
+        let observed = server
+            .finish_action_response(
+                target.clone(),
+                super::DaemonResponse::Action(uncertain),
+                Some(true),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let observed: serde_json::Value =
+            serde_json::from_str(&observed.content[0].as_text().unwrap().text).unwrap();
+        assert!(observed["after_observe"]["snapshot_id"].is_string());
+        assert_eq!(observed["ok"], false);
+        assert_ne!(observed["data"]["delivered"], true);
 
         let click_with_obs = server
             .click(Parameters(super::ClickParams {

@@ -11,6 +11,51 @@ use core_graphics::geometry::CGPoint;
 
 use crate::PlatformError;
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+fn keyboard_status() -> Result<Option<i32>, PlatformError> {
+    if super::capture::is_screen_locked() {
+        return Err(PlatformError::ScreenLocked);
+    }
+    // The session dictionary can have a stale owner, or none during a handoff.
+    // SAFETY: Carbon's read-only status query takes no arguments.
+    if unsafe { IsSecureEventInputEnabled() } != 0 {
+        return Ok(Some(super::capture::secure_event_input_pid().unwrap_or(0)));
+    }
+    Ok(None)
+}
+
+fn wait_for_keyboard_with(
+    mut check: impl FnMut() -> Result<Option<i32>, PlatformError>,
+    interval: Duration,
+) -> Result<(), PlatformError> {
+    for _ in 0..12 {
+        if check()?.is_none() {
+            return Ok(());
+        }
+        thread::sleep(interval);
+    }
+    match check()? {
+        None => Ok(()),
+        Some(pid) => Err(PlatformError::SecureInputActive(pid)),
+    }
+}
+
+/// Only wait before delivery. Never replay a partially delivered sequence.
+pub(super) fn wait_for_keyboard() -> Result<(), PlatformError> {
+    wait_for_keyboard_with(keyboard_status, Duration::from_millis(50))
+}
+
+pub(super) fn check_keyboard() -> Result<(), PlatformError> {
+    match keyboard_status()? {
+        Some(pid) => Err(PlatformError::SecureInputActive(pid)),
+        None => Ok(()),
+    }
+}
+
 const FIELD_MOUSE_CLICK_STATE: u32 = 1;
 const FIELD_EVENT_WINDOW_ID: u32 = 51;
 const FIELD_WINDOW_UNDER_CURSOR: u32 = 91;
@@ -146,7 +191,30 @@ pub fn post_key_sequence_to_pid(
     window_id: u64,
     keys: &str,
 ) -> Result<(), PlatformError> {
+    post_key_sequence_with(window_id, keys, check_keyboard, |event| {
+        event.post_to_pid(pid as libc::pid_t);
+    })
+}
+
+fn post_key_sequence_with(
+    window_id: u64,
+    keys: &str,
+    mut check: impl FnMut() -> Result<(), PlatformError>,
+    mut post: impl FnMut(&CGEvent),
+) -> Result<(), PlatformError> {
     let source = make_source()?;
+    let event = |code, down, flags, modifier| {
+        let key = CGEvent::new_keyboard_event(source.clone(), code, down)
+            .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
+        if modifier {
+            key.set_type(CGEventType::FlagsChanged);
+        }
+        key.set_flags(flags);
+        if window_id != 0 {
+            key.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
+        }
+        Ok::<_, PlatformError>(key)
+    };
     for token in keys.split_whitespace() {
         let parts: Vec<&str> = token.split('+').collect();
         let main_key = parts.last().copied().unwrap_or("");
@@ -172,50 +240,33 @@ pub fn post_key_sequence_to_pid(
             PlatformError::Internal(format!("unsupported macOS key token `{main_key}`"))
         })?;
 
-        let mut active_flags = CGEventFlags::empty();
-        for &(mod_vk, mod_flag) in &mod_steps {
-            active_flags |= mod_flag;
-            let mod_down = CGEvent::new_keyboard_event(source.clone(), mod_vk, true)
-                .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
-            mod_down.set_type(CGEventType::FlagsChanged);
-            mod_down.set_flags(active_flags);
-            if window_id != 0 {
-                mod_down.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
+        // Prepare each release before pressing. If protection switches on
+        // mid-chord, unwind only the modifiers that were actually sent.
+        let mut releases = Vec::with_capacity(mod_steps.len());
+        let send = (|| -> Result<(), PlatformError> {
+            let mut active = CGEventFlags::empty();
+            for (code, flag) in mod_steps {
+                let release = event(code, false, active, true)?;
+                active |= flag;
+                let press = event(code, true, active, true)?;
+                check()?;
+                post(&press);
+                releases.push(release);
+                thread::sleep(Duration::from_millis(8));
             }
-            mod_down.post_to_pid(pid as libc::pid_t);
+            let down = event(keycode, true, flags, false)?;
+            let up = event(keycode, false, flags, false)?;
+            check()?;
+            post(&down);
+            thread::sleep(Duration::from_millis(10));
+            post(&up);
+            Ok(())
+        })();
+        for release in releases.iter().rev() {
             thread::sleep(Duration::from_millis(8));
+            post(release);
         }
-
-        let down = CGEvent::new_keyboard_event(source.clone(), keycode, true)
-            .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
-        down.set_flags(flags);
-        if window_id != 0 {
-            down.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
-        }
-        down.post_to_pid(pid as libc::pid_t);
-
-        thread::sleep(Duration::from_millis(10));
-
-        let up = CGEvent::new_keyboard_event(source.clone(), keycode, false)
-            .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
-        up.set_flags(flags);
-        if window_id != 0 {
-            up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
-        }
-        up.post_to_pid(pid as libc::pid_t);
-
-        for &(mod_vk, mod_flag) in mod_steps.iter().rev() {
-            thread::sleep(Duration::from_millis(8));
-            active_flags.remove(mod_flag);
-            let mod_up = CGEvent::new_keyboard_event(source.clone(), mod_vk, false)
-                .map_err(|_| PlatformError::Internal("CGEvent::new_keyboard_event failed".into()))?;
-            mod_up.set_type(CGEventType::FlagsChanged);
-            mod_up.set_flags(active_flags);
-            if window_id != 0 {
-                mod_up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
-            }
-            mod_up.post_to_pid(pid as libc::pid_t);
-        }
+        send?;
         thread::sleep(Duration::from_millis(12));
     }
     Ok(())
@@ -237,14 +288,14 @@ pub fn post_unicode_text_to_pid(
         if window_id != 0 {
             down.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
         }
-        down.post_to_pid(pid as libc::pid_t);
-
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| PlatformError::Internal("new_keyboard_event failed".into()))?;
         up.set_string_from_utf16_unchecked(utf16);
         if window_id != 0 {
             up.set_integer_value_field(FIELD_EVENT_WINDOW_ID, window_id as i64);
         }
+        check_keyboard()?;
+        down.post_to_pid(pid as libc::pid_t);
         up.post_to_pid(pid as libc::pid_t);
         thread::sleep(Duration::from_millis(6));
     }
@@ -618,6 +669,52 @@ fn map_keycode(key: &str) -> Option<CGKeyCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_secure_input_waits_but_persistent_ownership_blocks_delivery() {
+        let mut owners = [Some(11), Some(12), None].into_iter();
+        assert!(wait_for_keyboard_with(|| Ok(owners.next().unwrap()), Duration::ZERO).is_ok());
+        assert!(matches!(
+            wait_for_keyboard_with(|| Ok(Some(12)), Duration::ZERO),
+            Err(PlatformError::SecureInputActive(12))
+        ));
+        assert!(matches!(
+            wait_for_keyboard_with(|| Err(PlatformError::ScreenLocked), Duration::ZERO),
+            Err(PlatformError::ScreenLocked)
+        ));
+    }
+
+    #[test]
+    fn secure_input_after_command_releases_command_without_pasting_or_replaying() {
+        let secured = std::cell::Cell::new(false);
+        let mut posted = Vec::new();
+        let result = post_key_sequence_with(
+            42,
+            "cmd+v return",
+            || {
+                if secured.get() {
+                    Err(PlatformError::SecureInputActive(77))
+                } else {
+                    Ok(())
+                }
+            },
+            |event| {
+                posted.push((event.get_type() as u32, event.get_flags()));
+                secured.set(true);
+            },
+        );
+        assert!(matches!(result, Err(PlatformError::SecureInputActive(77))));
+        assert_eq!(
+            posted,
+            [
+                (
+                    CGEventType::FlagsChanged as u32,
+                    CGEventFlags::CGEventFlagCommand,
+                ),
+                (CGEventType::FlagsChanged as u32, CGEventFlags::empty()),
+            ]
+        );
+    }
 
     #[test]
     fn patch_cgevent_window_local_bytes_validates_header_and_writes_local_xy() {

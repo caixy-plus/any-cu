@@ -200,7 +200,12 @@ pub fn clipboard_safe_paste_to_pid(
         .as_ref()
         .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
-    post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
+    if let Err(err) = post_key_sequence_to_pid(pid, window_id, "cmd+v") {
+        if pb.changeCount() == after_write_count {
+            restore_clipboard(&pb, backup);
+        }
+        return Err(err);
+    }
     settle_paste_with_early_exit(
         window_id,
         Duration::from_millis(45),
@@ -314,7 +319,12 @@ pub fn clipboard_safe_paste_files_to_pid(
         .as_ref()
         .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
-    post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
+    if let Err(err) = post_key_sequence_to_pid(pid, window_id, "cmd+v") {
+        if pb.changeCount() == after_write_count {
+            restore_clipboard(&pb, backup);
+        }
+        return Err(err);
+    }
     settle_paste_with_early_exit(
         window_id,
         Duration::from_millis(90),
