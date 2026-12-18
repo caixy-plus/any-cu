@@ -192,7 +192,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist/stage
-          cp "${{ matrix.bin }}" README.md README_ZH.md LICENSE dist/stage/
+          cp "${{ matrix.bin }}" README.md README.zh-CN.md LICENSE dist/stage/
           chmod +x dist/stage/anycu
           tar -czf "dist/anycu-${GITHUB_REF_NAME}-${{ matrix.platform }}.tar.gz" -C dist/stage .
 
@@ -201,7 +201,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item "${{ matrix.bin }}", "README.md", "README_ZH.md", "LICENSE" -Destination "dist/stage/"
+          Copy-Item "${{ matrix.bin }}", "README.md", "README.zh-CN.md", "LICENSE" -Destination "dist/stage/"
           Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/anycu-$($env:GITHUB_REF_NAME)-${{ matrix.platform }}.zip" -Force
 
       - name: Upload build artifact
