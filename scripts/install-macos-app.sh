@@ -5,19 +5,27 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DEST="${ANYCU_APP_DEST:-/Applications/anyCu.app}"
 BUILD_UI=false
+NOTARIZE=true
+if [[ "${ANYCU_SKIP_NOTARIZE:-}" == "1" ]]; then
+  NOTARIZE=false
+fi
 
 for arg in "$@"; do
   case "$arg" in
     --build-ui)
       BUILD_UI=true
       ;;
+    --no-notarize)
+      NOTARIZE=false
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/install-macos-app.sh [--build-ui]
+Usage: scripts/install-macos-app.sh [--build-ui] [--no-notarize]
 
-Builds the release `anycu` binary, packages and signs `/Applications/anyCu.app`
-(overridable via ANYCU_APP_DEST and ANYCU_CODESIGN_IDENTITY), stops any running
-background/GUI `anycu` daemon, and launches the installed bundle in background.
+Builds the release `anycu` binary, packages, Developer ID signs, Apple notarizes
+and staples `/Applications/anyCu.app` (overridable via ANYCU_APP_DEST,
+ANYCU_CODESIGN_IDENTITY, APPLE_KEYCHAIN_PROFILE, or --no-notarize), stops any
+running background/GUI `anycu` daemon, and launches the installed bundle.
 EOF
       exit 0
       ;;
@@ -114,7 +122,42 @@ fi
 
 if [[ -n "$SIGN_ID" ]]; then
   echo "[anycu] Signing bundle with: $SIGN_ID"
-  codesign --force --deep --options runtime --sign "$SIGN_ID" "$STAGED_APP"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$STAGED_APP"
+  if [[ "$NOTARIZE" == "true" ]]; then
+    NOTARY_CREDS=()
+    if [[ -r "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+      NOTARY_CREDS=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    else
+      PROFILE="${APPLE_KEYCHAIN_PROFILE:-apple-notary}"
+      NOTARY_CREDS=(--keychain-profile "$PROFILE")
+      if [[ -n "${APPLE_KEYCHAIN:-}" ]]; then
+        NOTARY_CREDS+=(--keychain "$APPLE_KEYCHAIN")
+      fi
+    fi
+
+    echo "[anycu] Submitting $APP_NAME for Apple notarization..."
+    NOTARY_ZIP="$STAGING_DIR/notarize.zip"
+    NOTARY_JSON="$STAGING_DIR/notary.json"
+    ditto -c -k --keepParent "$STAGED_APP" "$NOTARY_ZIP"
+    xcrun notarytool submit "$NOTARY_ZIP" "${NOTARY_CREDS[@]}" \
+      --wait --timeout 30m --output-format json > "$NOTARY_JSON"
+    NOTARY_STATUS="$(plutil -extract status raw "$NOTARY_JSON" 2>/dev/null || true)"
+    if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+      SUBMISSION_ID="$(plutil -extract id raw "$NOTARY_JSON" 2>/dev/null || true)"
+      echo "[anycu] Apple notarization failed: status=$NOTARY_STATUS id=$SUBMISSION_ID" >&2
+      if [[ -n "$SUBMISSION_ID" ]]; then
+        xcrun notarytool log "$SUBMISSION_ID" "${NOTARY_CREDS[@]}" >&2 || true
+      fi
+      exit 1
+    fi
+    echo "[anycu] Stapling & verifying Gatekeeper acceptance..."
+    xcrun stapler staple "$STAGED_APP"
+    xcrun stapler validate "$STAGED_APP"
+    codesign --verify --deep --strict "$STAGED_APP"
+    spctl --assess --type execute --verbose=4 "$STAGED_APP"
+  else
+    echo "[anycu] Skipping Apple notarization (--no-notarize / ANYCU_SKIP_NOTARIZE=1)"
+  fi
 else
   echo "[anycu] Warning: no Developer ID Application identity found; falling back to ad-hoc signing (-)"
   codesign --force --deep --sign - "$STAGED_APP"

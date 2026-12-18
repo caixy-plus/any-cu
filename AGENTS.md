@@ -19,7 +19,7 @@ anyCu is a cross-platform (Windows / macOS / Linux) Rust + Tauri zero-hijack Com
 - `crates/anycu-daemon`: 4-channel `ActionRouter`, per-target serial action locks, on-demand `PreviewHub`, local IPC server.
 - `crates/anycu-mcp`: Official `rmcp` server exposing self-teaching `instructions`, 15 atomic tools + `run_script`/`reset_script`, resources, and auto-launching stdio proxy.
   - `MCP_INSTRUCTIONS` in `crates/anycu-mcp/src/instructions.rs` must stay strictly `<= 1000` characters (enforced by `crates/anycu-mcp/tests/mcp_integration.rs`) to prevent MCP host truncation; place full references and non-exhaustive app quirks in `MCP_GUIDE_MARKDOWN` (`anycu://guide`).
-- `crates/anycu-ui`: Tauri v2 + React non-activating floating HUD, system tray, and macOS `klip`-style drag-to-grant permission guide.
+- `crates/anycu-ui`: Tauri v2 + React non-activating floating HUD, system tray, and macOS native permission guide.
 - `apps/anycu`: Unified binary (`anycu`, `anycu mcp`, `anycu daemon`, `anycu doctor`, `anycu install-mcp`).
 
 ## Desktop Interaction
@@ -34,4 +34,9 @@ anyCu is a cross-platform (Windows / macOS / Linux) Rust + Tauri zero-hijack Com
 - Diagnostics: `cargo run -p anycu -- doctor`
 - Local install & daemon reload (local-first, required after code changes and before remote release waits):
   - Always update the local install **first**—rebuild, update the installed app, and reload the daemon before handoff or waiting on remote GitHub CI/Release—so local MCP clients run the latest build immediately.
-  - On macOS, run `./scripts/install-macos-app.sh` (pass `--build-ui` when UI assets or version manifests changed) to sync `target/release/anycu`, package/sign the app bundle, and restart the background daemon.
+  - On macOS, run `./scripts/install-macos-app.sh` (pass `--build-ui` when UI
+    assets or version manifests changed) to sync `target/release/anycu`,
+    Developer ID sign (`--options runtime --timestamp`), Apple notarize
+    (`xcrun notarytool`), staple (`xcrun stapler`), verify (`spctl --assess`),
+    and restart the background daemon. Always notarize macOS local installs
+    and releases by default.

@@ -86,6 +86,107 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p anycu
 
+      - name: Sign, notarize and package macOS app DMG (when secrets configured)
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MAC_NOTARY_API_KEY: ${{ secrets.MAC_NOTARY_API_KEY }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MAC_CSC_LINK:-}" || -z "${MAC_CSC_KEY_PASSWORD:-}" || -z "${MAC_NOTARY_API_KEY:-}" || -z "${MAC_NOTARY_KEY_ID:-}" || -z "${MAC_NOTARY_ISSUER_ID:-}" ]]; then
+            echo "::notice::MAC_CSC_* / MAC_NOTARY_* secrets not configured; falling back to unsigned tarball for macos-arm64"
+            exit 0
+          fi
+          umask 077
+          stage="$(mktemp -d)"
+          keychain="$stage/anycu-build.keychain-db"
+          cleanup() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$stage"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$stage/identity.p12"
+          kc_pass="$(openssl rand -hex 32)"
+          keychains=()
+          while IFS= read -r existing; do
+            keychains+=("$existing")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"$//')
+          security create-keychain -p "$kc_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" "${keychains[@]}"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$stage/identity.p12" -P "$MAC_CSC_KEY_PASSWORD" -f pkcs12 -T /usr/bin/codesign -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::No Developer ID Application certificate found in MAC_CSC_LINK"
+            exit 1
+          fi
+
+          ver="${GITHUB_REF_NAME#v}"
+          app="$stage/anyCu.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "${{ matrix.bin }}" "$app/Contents/MacOS/anycu"
+          chmod +x "$app/Contents/MacOS/anycu"
+          cp crates/anycu-ui/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>anyCu</string>
+            <key>CFBundleDisplayName</key><string>anyCu</string>
+            <key>CFBundleIdentifier</key><string>com.anycu.app</string>
+            <key>CFBundleExecutable</key><string>anycu</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${ver}</string>
+            <key>CFBundleVersion</key><string>${ver}</string>
+            <key>LSMinimumSystemVersion</key><string>12.3</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSAccessibilityUsageDescription</key><string>anyCu uses macOS Accessibility APIs to inspect UI trees and dispatch zero-hijack background actions without moving your physical mouse or stealing window focus.</string>
+            <key>NSScreenCaptureUsageDescription</key><string>anyCu uses ScreenCaptureKit to capture occlusion-safe window screenshots and run local OCR without bringing background windows to the foreground.</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$app"
+          printf '%s\n' "$MAC_NOTARY_API_KEY" > "$stage/notary.p8"
+          creds=(--key "$stage/notary.p8" --key-id "$MAC_NOTARY_KEY_ID" --issuer "$MAC_NOTARY_ISSUER_ID")
+          ditto -c -k --keepParent "$app" "$stage/app.zip"
+          xcrun notarytool submit "$stage/app.zip" "${creds[@]}" --wait --timeout 30m --output-format json > "$stage/app-notary.json"
+          if [[ "$(plutil -extract status raw "$stage/app-notary.json")" != "Accepted" ]]; then
+            sub_id="$(plutil -extract id raw "$stage/app-notary.json" 2>/dev/null || true)"
+            [[ -n "$sub_id" ]] && xcrun notarytool log "$sub_id" "${creds[@]}" || true
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+          cp "$app/Contents/MacOS/anycu" "${{ matrix.bin }}"
+
+          mkdir -p "$stage/dmg" dist
+          cp -R "$app" "$stage/dmg/anyCu.app"
+          ln -s /Applications "$stage/dmg/Applications"
+          dmg="dist/anyCu-${GITHUB_REF_NAME}-${{ matrix.platform }}.dmg"
+          hdiutil create -volname "anyCu" -srcfolder "$stage/dmg" -format UDZO "$dmg"
+          codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$dmg"
+          xcrun notarytool submit "$dmg" "${creds[@]}" --wait --timeout 30m --output-format json > "$stage/dmg-notary.json"
+          if [[ "$(plutil -extract status raw "$stage/dmg-notary.json")" != "Accepted" ]]; then
+            sub_id="$(plutil -extract id raw "$stage/dmg-notary.json" 2>/dev/null || true)"
+            [[ -n "$sub_id" ]] && xcrun notarytool log "$sub_id" "${creds[@]}" || true
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -123,7 +224,7 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          sha256sum anycu-* > SHA256SUMS.txt
+          sha256sum any[Cc]u-* > SHA256SUMS.txt
           ls -lh
 
       - name: Publish GitHub Release
@@ -135,5 +236,5 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
-            release-assets/anycu-*
+            release-assets/any[Cc]u-*
             release-assets/SHA256SUMS.txt
