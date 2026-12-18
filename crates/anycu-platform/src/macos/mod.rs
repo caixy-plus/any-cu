@@ -520,25 +520,40 @@ impl DesktopBackend for MacOsBackend {
             let started = Instant::now();
             match kind {
                 PermissionKind::Accessibility => {
-                    if !permissions::has_accessibility_permission() {
+                    let trust_state = permissions::accessibility_trust_state();
+                    if trust_state == permissions::AccessibilityTrustState::NotTrusted {
                         return (
                             false,
-                            "实测未通过：AXIsProcessTrusted() 返回 false".into(),
+                            "实测未通过：未获得「控制整台 Mac 和所有 App」或单个 App 授权（AXIsProcessTrustedWithOptions 返回 false）".into(),
                         );
                     }
                     match ax::probe_ax_live() {
                         Ok((app_name, win_count)) => {
                             let ms = started.elapsed().as_millis();
+                            let scope = match trust_state {
+                                permissions::AccessibilityTrustState::AllApplications => {
+                                    "全局授权（控制整台 Mac 和所有 App）"
+                                }
+                                permissions::AccessibilityTrustState::ScopedAppsOnly => {
+                                    "仅单 App 局部授权，未开启「控制整台 Mac 和所有 App」"
+                                }
+                                permissions::AccessibilityTrustState::NotTrusted => "",
+                            };
                             let host = permissions::detect_responsible_host_app()
                                 .map(|h| format!("，TCC 继承自 {h}"))
                                 .unwrap_or_default();
                             (
                                 true,
                                 format!(
-                                    "实测通过（{ms}ms）：成功读取「{app_name}」AX 窗口列表（{win_count} 个）{host}"
+                                    "实测通过（{ms}ms）：成功读取「{app_name}」AX 窗口列表（{win_count} 个）· {scope}{host}"
                                 ),
                             )
                         }
+                        Err(PlatformError::PermissionRequired(_)) => (
+                            false,
+                            "预检返回已启用但目标 App 拒绝访问（kAXErrorAPIDisabled）：请点「请求授权」申请「控制整台 Mac 和所有 App」，或在系统设置中添加目标 App"
+                                .into(),
+                        ),
                         Err(e) => (false, format!("预检通过但 AX 实测失败：{e}")),
                     }
                 }

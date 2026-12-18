@@ -534,7 +534,7 @@ impl AnyCuEngine {
                         kind: PermissionKind::ChromeRemoteDebugging,
                         granted: false,
                         detail: format!(
-                            "macOS 拒绝 anyCu.app 读取 {} ({message})。如需接入原生 Chrome：前往「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」拖入蓝色 anyCu.app 图标（勿选黑色终端 anycu），授权后重启 anyCu.app；或将 `ws://127.0.0.1:<port>/devtools/browser/<id>` 写入 ~/.anycu/chrome-devtools-ws，或直接点「免弹窗启动」",
+                            "macOS 拒绝 anyCu.app 读取 {} ({message})。如需接入原生 Chrome：在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」中点击 + 选择 /Applications/anyCu.app（勿选终端命令行）并重启生效；或将 `ws://127.0.0.1:<port>/devtools/browser/<id>` 写入 ~/.anycu/chrome-devtools-ws，或直接点「免弹窗启动」",
                             path.display()
                         ),
                         settings_uri: Some(
@@ -637,7 +637,7 @@ impl AnyCuEngine {
                         return (
                             false,
                             format!(
-                                "macOS 拒绝 anyCu.app 读取 {} ({message})：请点上方「拖拽授权」将蓝色 anyCu.app 拖入「完全磁盘访问权限」（勿选黑色终端 anycu）并重启生效，或写入 ~/.anycu/chrome-devtools-ws，或点「免弹窗启动」",
+                                "macOS 拒绝 anyCu.app 读取 {} ({message})：请点上方「授权引导」，或在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」中点击 + 选择 /Applications/anyCu.app（勿选终端命令行）并重启生效；也可写入 ~/.anycu/chrome-devtools-ws 或点「免弹窗启动」",
                                 path.display()
                             ),
                         );
@@ -742,6 +742,20 @@ impl AnyCuEngine {
                         missing_permission: None,
                         suggested_action: None,
                     },
+                }
+            }
+            DaemonRequest::RequestPermission { kind, reset_stale } => {
+                #[cfg(target_os = "macos")]
+                if reset_stale && kind == PermissionKind::Accessibility {
+                    let _ = anycu_platform::macos::permissions::reset_own_accessibility_tcc();
+                }
+                let _ = reset_stale;
+                let granted = self.desktop.request_system_permission(kind);
+                let perms = self.check_permissions();
+                let _ = self.hud_tx.send(HudEvent::PermissionsUpdated(perms));
+                DaemonResponse::Ack {
+                    ok: granted,
+                    message: None,
                 }
             }
             DaemonRequest::RegisterNativeBrowserHint { ws_url } => {

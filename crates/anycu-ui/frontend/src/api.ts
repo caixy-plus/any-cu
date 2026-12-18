@@ -96,6 +96,20 @@ export async function openPermissionGuide(kind: PermissionKind): Promise<void> {
   await invoke("open_permission_guide", { kind });
 }
 
+export async function requestPermission(
+  kind: PermissionKind,
+  resetStale?: boolean
+): Promise<{
+  permissions: SystemPermissionsReport;
+  browsers: TargetsPayload["browsers"];
+}> {
+  return invoke("request_permission", { kind, resetStale: Boolean(resetStale) });
+}
+
+export async function revealAppInFinder(): Promise<void> {
+  await invoke("reveal_app_in_finder");
+}
+
 export async function triggerHudPermissionGuide(kind: PermissionKind): Promise<void> {
   await invoke("trigger_hud_permission_guide", { kind });
 }

@@ -16,6 +16,7 @@ interface PermissionsTabProps {
   onRecheck: () => void;
   onProbeAll: () => void;
   onProbeOne: (kind: PermissionKind) => void;
+  onRequestPermission: (kind: PermissionKind, resetStale?: boolean) => void;
   onOpenSettings: (kind: PermissionKind) => void;
   onOpenGuide: (kind: PermissionKind) => void;
   onCopyText: (text: string, notice: string) => void;
@@ -30,6 +31,7 @@ export function PermissionsTab({
   onRecheck,
   onProbeAll,
   onProbeOne,
+  onRequestPermission,
   onOpenSettings,
   onOpenGuide,
   onCopyText,
@@ -85,6 +87,7 @@ export function PermissionsTab({
               <PermissionRow
                 item={item}
                 probe={probeResults[item.kind]}
+                onRequestPermission={onRequestPermission}
                 onOpenSettings={onOpenSettings}
                 onOpenGuide={onOpenGuide}
                 onProbeOne={onProbeOne}
@@ -111,6 +114,7 @@ export function PermissionsTab({
 function PermissionRow({
   item,
   probe,
+  onRequestPermission,
   onOpenSettings,
   onOpenGuide,
   onProbeOne,
@@ -119,6 +123,7 @@ function PermissionRow({
 }: {
   item: PermissionStatus;
   probe?: ProbeResultPayload;
+  onRequestPermission: (kind: PermissionKind, resetStale?: boolean) => void;
   onOpenSettings: (kind: PermissionKind) => void;
   onOpenGuide: (kind: PermissionKind) => void;
   onProbeOne: (kind: PermissionKind) => void;
@@ -132,6 +137,11 @@ function PermissionRow({
     !item.granted &&
     Boolean(item.evidence?.startsWith("permission_denied:"));
 
+  const isScopedAxOnly =
+    kind === "accessibility" &&
+    item.granted &&
+    Boolean(item.evidence?.includes("all_apps=false"));
+
   let tileLabel = "AX";
   let tileCls = "bg-[#dcfce7] text-[#15803d]";
   if (!item.granted) {
@@ -144,6 +154,9 @@ function PermissionRow({
       tileLabel = kind === "accessibility" ? "AX" : "SC";
       tileCls = "bg-[#fee2e2] text-[#dc2626]";
     }
+  } else if (isScopedAxOnly) {
+    tileLabel = "AX";
+    tileCls = "bg-[#fef3c7] text-[#b45309]";
   } else if (item.inherited_from) {
     if (kind === "chrome_remote_debugging") {
       tileLabel = "CDP";
@@ -174,6 +187,9 @@ function PermissionRow({
       badgeText = "未授权";
       badgeCls = "border-[#fecaca] bg-[#fee2e2] text-[#dc2626]";
     }
+  } else if (isScopedAxOnly) {
+    badgeText = "局部 App 授权";
+    badgeCls = "border-[#fde68a] bg-[#fef3c7] text-[#b45309]";
   } else if (item.inherited_from) {
     badgeText = "宿主继承";
     badgeCls = "border-[#fde68a] bg-[#fef3c7] text-[#b45309]";
@@ -217,7 +233,7 @@ function PermissionRow({
                     onClick={() => onOpenGuide(kind)}
                     className="cursor-pointer rounded-[6px] border border-[#fde68a] bg-[#fef3c7] px-[8px] py-[4px] text-[11px] font-medium text-[#b45309] transition hover:bg-[#fde68a]"
                   >
-                    拖拽授权
+                    授权引导
                   </button>
                 </>
               )}
@@ -252,6 +268,22 @@ function PermissionRow({
             <>
               <button
                 type="button"
+                onClick={() => onRequestPermission(kind)}
+                className="cursor-pointer rounded-[6px] border border-[#bfdbfe] bg-[#eff6ff] px-[8px] py-[4px] text-[11px] font-medium text-[#0a66ff] transition hover:bg-[#dcebff]"
+              >
+                请求授权
+              </button>
+              {kind === "accessibility" && (!item.granted || isScopedAxOnly) && (
+                <button
+                  type="button"
+                  onClick={() => onRequestPermission(kind, true)}
+                  className="cursor-pointer rounded-[6px] border border-[#fde68a] bg-[#fef3c7] px-[8px] py-[4px] text-[11px] font-medium text-[#b45309] transition hover:bg-[#fde68a]"
+                >
+                  重置重弹
+                </button>
+              )}
+              <button
+                type="button"
                 onClick={() => onOpenSettings(kind)}
                 className="cursor-pointer rounded-[6px] border border-black/[0.09] bg-white px-[8px] py-[4px] text-[11px] text-[#1e293b] transition hover:bg-[#f8fafc]"
               >
@@ -262,7 +294,7 @@ function PermissionRow({
                 onClick={() => onOpenGuide(kind)}
                 className="cursor-pointer rounded-[6px] border border-black/[0.09] bg-white px-[8px] py-[4px] text-[11px] text-[#1e293b] transition hover:bg-[#f8fafc]"
               >
-                拖拽授权
+                引导
               </button>
               <button
                 type="button"

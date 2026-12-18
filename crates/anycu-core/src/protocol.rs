@@ -428,6 +428,11 @@ pub enum DaemonRequest {
     OpenPermissionSettings {
         kind: PermissionKind,
     },
+    RequestPermission {
+        kind: PermissionKind,
+        #[serde(default)]
+        reset_stale: bool,
+    },
     RegisterNativeBrowserHint {
         ws_url: String,
     },

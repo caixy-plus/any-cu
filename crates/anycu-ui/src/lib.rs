@@ -63,6 +63,8 @@ pub fn run_gui_app(engine: Arc<AnyCuEngine>, open_dashboard_on_start: bool) {
             commands::launch_stealth_browser,
             commands::open_permission_settings,
             commands::open_permission_guide,
+            commands::request_permission,
+            commands::reveal_app_in_finder,
             commands::trigger_hud_permission_guide,
             commands::toggle_pause,
             commands::emergency_stop,
@@ -259,7 +261,19 @@ fn apply_hud_event(app: &AppHandle<Wry>, state: &AppUiState, event: HudEvent) {
 
     match event {
         HudEvent::OpenDashboard => {
-            open_or_focus_dashboard(app, None);
+            let perms = state.engine.check_permissions();
+            if let Some(tray) = &tray_opt {
+                tray.update_permissions(&perms);
+            }
+            let _ = app.emit("anycu://permissions-updated", perms.clone());
+            let need_perms_tab = !perms.missing_desktop_permissions().is_empty()
+                || perms.items.iter().any(|i| {
+                    i.kind == anycu_core::PermissionKind::Accessibility
+                        && i.evidence
+                            .as_deref()
+                            .is_some_and(|e| e.contains("all_apps=false"))
+                });
+            open_or_focus_dashboard(app, if need_perms_tab { Some("permissions") } else { None });
         }
         HudEvent::PermissionsUpdated(report) => {
             if let Some(tray) = &tray_opt {

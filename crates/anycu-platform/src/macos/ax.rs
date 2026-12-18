@@ -7,7 +7,8 @@ use accessibility_sys::{
     AXError, AXUIElementCopyActionNames, AXUIElementCopyAttributeValue,
     AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementPerformAction,
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueCreate,
-    AXValueGetValue, AXValueRef, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
+    AXValueGetValue, AXValueRef, kAXErrorAPIDisabled, kAXErrorSuccess, kAXValueTypeCGPoint,
+    kAXValueTypeCGSize,
 };
 use anycu_core::{PermissionKind, Point, Rect, UiNode, UiTree};
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -18,7 +19,10 @@ use core_foundation::string::CFString;
 use core_graphics::geometry::{CGPoint, CGSize};
 
 use crate::PlatformError;
-use crate::macos::permissions::has_accessibility_permission;
+use crate::macos::permissions::{
+    AccessibilityTrustState, accessibility_trust_state, has_accessibility_permission_for_bundle,
+    has_accessibility_permission_for_pid,
+};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -62,7 +66,7 @@ impl OwnedAxElement {
     }
 }
 
-fn copy_attr_raw(elem: AXUIElementRef, attr: &str) -> Option<CFType> {
+fn copy_attr_raw_checked(elem: AXUIElementRef, attr: &str) -> Result<Option<CFType>, PlatformError> {
     let cf_attr = CFString::new(attr);
     let mut out: core_foundation::base::CFTypeRef = std::ptr::null();
     // SAFETY: `elem` is valid and `out` receives a retained CFTypeRef on kAXErrorSuccess.
@@ -70,10 +74,18 @@ fn copy_attr_raw(elem: AXUIElementRef, attr: &str) -> Option<CFType> {
         AXUIElementCopyAttributeValue(elem, cf_attr.as_concrete_TypeRef(), &mut out as *mut _)
     };
     if err == kAXErrorSuccess && !out.is_null() {
-        Some(unsafe { CFType::wrap_under_create_rule(out) })
+        Ok(Some(unsafe { CFType::wrap_under_create_rule(out) }))
+    } else if err == kAXErrorAPIDisabled {
+        Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ))
     } else {
-        None
+        Ok(None)
     }
+}
+
+fn copy_attr_raw(elem: AXUIElementRef, attr: &str) -> Option<CFType> {
+    copy_attr_raw_checked(elem, attr).ok().flatten()
 }
 
 fn copy_string_attr(elem: AXUIElementRef, attr: &str) -> Option<String> {
@@ -144,9 +156,20 @@ fn copy_single_element_attr(elem: AXUIElementRef, attr: &str) -> Option<OwnedAxE
     unsafe { OwnedAxElement::from_borrowed(ptr) }
 }
 
+fn copy_single_element_attr_checked(
+    elem: AXUIElementRef,
+    attr: &str,
+) -> Result<Option<OwnedAxElement>, PlatformError> {
+    let Some(raw) = copy_attr_raw_checked(elem, attr)? else {
+        return Ok(None);
+    };
+    let ptr = raw.as_CFTypeRef() as AXUIElementRef;
+    Ok(unsafe { OwnedAxElement::from_borrowed(ptr) })
+}
+
 /// Checks if a running PID exposes at least one menu bar status item via `AXExtrasMenuBar`.
 pub fn extras_menu_bar_bounds(pid: u32) -> Option<Rect> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return None;
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }?;
@@ -199,7 +222,7 @@ fn configure_ax_app(pid: u32, app: AXUIElementRef) {
 }
 
 pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -211,7 +234,7 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
     configure_ax_app(pid, app.0);
 
     if window_id == 0 {
-        let Some(extras) = copy_single_element_attr(app.0, "AXExtrasMenuBar") else {
+        let Some(extras) = copy_single_element_attr_checked(app.0, "AXExtrasMenuBar")? else {
             return Ok(UiTree {
                 title: "[MenuBar]".into(),
                 url: None,
@@ -239,7 +262,7 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
         });
     }
 
-    let raw_windows = copy_children_by_attr(app.0, "AXWindows");
+    let raw_windows = copy_children_by_attr_checked(app.0, "AXWindows")?;
     let valid_windows: Vec<(usize, OwnedAxElement)> = raw_windows
         .into_iter()
         .enumerate()
@@ -289,12 +312,15 @@ pub fn observe_ax_tree(pid: u32, window_id: u64) -> Result<UiTree, PlatformError
     })
 }
 
-fn copy_children_by_attr(elem: AXUIElementRef, attr: &str) -> Vec<OwnedAxElement> {
-    let Some(raw) = copy_attr_raw(elem, attr) else {
-        return Vec::new();
+fn copy_children_by_attr_checked(
+    elem: AXUIElementRef,
+    attr: &str,
+) -> Result<Vec<OwnedAxElement>, PlatformError> {
+    let Some(raw) = copy_attr_raw_checked(elem, attr)? else {
+        return Ok(Vec::new());
     };
     let Some(arr) = raw.downcast::<CFArray>() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(arr.len() as usize);
     for item in arr.iter() {
@@ -303,7 +329,11 @@ fn copy_children_by_attr(elem: AXUIElementRef, attr: &str) -> Vec<OwnedAxElement
             out.push(owned);
         }
     }
-    out
+    Ok(out)
+}
+
+fn copy_children_by_attr(elem: AXUIElementRef, attr: &str) -> Vec<OwnedAxElement> {
+    copy_children_by_attr_checked(elem, attr).unwrap_or_default()
 }
 
 fn choose_valid_window_pos(windows: &[(usize, OwnedAxElement)], window_id: u64) -> Option<usize> {
@@ -662,7 +692,7 @@ fn live_toggle(
     window_id: u64,
     path: &str,
 ) -> Result<(OwnedAxElement, UiNode), PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -904,6 +934,10 @@ pub(super) fn deliver_toggle(
     let err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
     if err == kAXErrorSuccess {
         Ok(ChannelKind::Ax)
+    } else if err == kAXErrorAPIDisabled {
+        Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ))
     } else if err == accessibility_sys::kAXErrorActionUnsupported {
         Err(PlatformError::BackgroundDeliveryUnsupported(
             "AXPress unsupported".into(),
@@ -931,10 +965,10 @@ fn resolve_element_by_path(pid: u32, path: &str) -> Result<OwnedAxElement, Platf
         if extras_idx != 0 {
             return Err(PlatformError::NotFound(format!("invalid AX extras path `{path}`")));
         }
-        copy_single_element_attr(app.0, "AXExtrasMenuBar")
+        copy_single_element_attr_checked(app.0, "AXExtrasMenuBar")?
             .ok_or_else(|| PlatformError::NotFound("AXExtrasMenuBar unavailable".into()))?
     } else if let Some(win_token) = root_token.strip_prefix('w').and_then(|s| s.parse::<usize>().ok()) {
-        let windows = copy_children_by_attr(app.0, "AXWindows");
+        let windows = copy_children_by_attr_checked(app.0, "AXWindows")?;
         windows
             .into_iter()
             .nth(win_token)
@@ -1068,6 +1102,10 @@ fn write_ax_value_on_element(elem: AXUIElementRef, value: &str) -> Result<(), Pl
 fn ax_write_status(err: AXError) -> Result<(), PlatformError> {
     if err == kAXErrorSuccess {
         Ok(())
+    } else if err == kAXErrorAPIDisabled {
+        Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ))
     } else if err == accessibility_sys::kAXErrorCannotComplete {
         Err(PlatformError::TextDeliveryUnknown)
     } else {
@@ -1078,7 +1116,7 @@ fn ax_write_status(err: AXError) -> Result<(), PlatformError> {
 }
 
 pub fn perform_ax_press_by_path(pid: u32, path: &str) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -1099,6 +1137,10 @@ pub fn perform_ax_press_by_path(pid: u32, path: &str) -> Result<(), PlatformErro
     let err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
     if err == kAXErrorSuccess {
         Ok(())
+    } else if err == kAXErrorAPIDisabled {
+        Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ))
     } else {
         Err(PlatformError::BackgroundDeliveryUnsupported(format!(
             "AXPress returned AXError {err}"
@@ -1146,7 +1188,7 @@ pub(super) fn try_write_text(
     append: bool,
     submit: bool,
 ) -> Result<bool, PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -1161,6 +1203,11 @@ pub(super) fn try_write_text(
         // SAFETY: app is retained and successful Copy returns an owned element.
         let err =
             unsafe { AXUIElementCopyElementAtPosition(app.0, pt.x as f32, pt.y as f32, &mut hit) };
+        if err == kAXErrorAPIDisabled {
+            return Err(PlatformError::PermissionRequired(
+                PermissionKind::Accessibility,
+            ));
+        }
         if err != kAXErrorSuccess || hit.is_null() {
             return Ok(false);
         }
@@ -1234,7 +1281,7 @@ pub(super) fn try_write_text(
 }
 
 pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -1245,6 +1292,11 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
 
     let mut hit: AXUIElementRef = std::ptr::null_mut();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut hit) };
+    if err == kAXErrorAPIDisabled {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
     if err != kAXErrorSuccess || hit.is_null() {
         return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
             "AXCopyElementAtPosition returned AXError {err}"
@@ -1263,6 +1315,11 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
             if press_err == kAXErrorSuccess {
                 return Ok(());
             }
+            if press_err == kAXErrorAPIDisabled {
+                return Err(PlatformError::PermissionRequired(
+                    PermissionKind::Accessibility,
+                ));
+            }
         } else if is_editable_ax_role(&role) {
             let focus_attr = CFString::new("AXFocused");
             let focus_val = CFBoolean::true_value();
@@ -1273,6 +1330,11 @@ pub fn perform_ax_hit_test_press(pid: u32, x: f64, y: f64) -> Result<(), Platfor
                     focus_val.as_CFTypeRef(),
                 )
             };
+            if focus_err == kAXErrorAPIDisabled {
+                return Err(PlatformError::PermissionRequired(
+                    PermissionKind::Accessibility,
+                ));
+            }
             let _ = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
             if focus_err == kAXErrorSuccess {
                 return Ok(());
@@ -1308,7 +1370,7 @@ fn find_menu_item_matching(root: AXUIElementRef, target_lc: &str, depth: usize) 
 
 /// Selects a menu/combo item or assigns `AXValue` on an `AXPopUpButton` / `AXComboBox` / `AXMenuButton`.
 pub fn perform_ax_select_by_path(pid: u32, path: &str, value: &str) -> Result<(), PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -1324,15 +1386,30 @@ pub fn perform_ax_select_by_path(pid: u32, path: &str, value: &str) -> Result<()
             if err == kAXErrorSuccess {
                 return Ok(());
             }
+            if err == kAXErrorAPIDisabled {
+                return Err(PlatformError::PermissionRequired(
+                    PermissionKind::Accessibility,
+                ));
+            }
         }
         let action = CFString::new("AXPress");
         let open_err = unsafe { AXUIElementPerformAction(elem.0, action.as_concrete_TypeRef()) };
+        if open_err == kAXErrorAPIDisabled {
+            return Err(PlatformError::PermissionRequired(
+                PermissionKind::Accessibility,
+            ));
+        }
         if open_err == kAXErrorSuccess {
             std::thread::sleep(Duration::from_millis(75));
             if let Some(item) = find_menu_item_matching(elem.0, &target_lc, 0) {
                 let err = unsafe { AXUIElementPerformAction(item.0, action.as_concrete_TypeRef()) };
                 if err == kAXErrorSuccess {
                     return Ok(());
+                }
+                if err == kAXErrorAPIDisabled {
+                    return Err(PlatformError::PermissionRequired(
+                        PermissionKind::Accessibility,
+                    ));
                 }
             }
         }
@@ -1352,24 +1429,58 @@ pub fn perform_ax_select_by_path(pid: u32, path: &str, value: &str) -> Result<()
 }
 
 pub fn probe_ax_live() -> Result<(String, usize), PlatformError> {
-    if !has_accessibility_permission() {
+    let trust = accessibility_trust_state();
+    if trust == AccessibilityTrustState::NotTrusted {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
     }
     let apps = crate::macos::apps::list_apps(true)?;
-    let target = apps
-        .iter()
-        .find(|a| a.app_id == "com.apple.finder")
-        .or_else(|| apps.first())
-        .ok_or_else(|| PlatformError::NotFound("no running app to probe AX".into()))?;
+    let target = if trust == AccessibilityTrustState::ScopedAppsOnly {
+        apps.iter()
+            .find(|a| a.app_id == "com.apple.finder" && has_accessibility_permission_for_bundle(&a.app_id))
+            .or_else(|| {
+                apps.iter()
+                    .find(|a| has_accessibility_permission_for_bundle(&a.app_id))
+            })
+            .ok_or(PlatformError::PermissionRequired(
+                PermissionKind::Accessibility,
+            ))?
+    } else {
+        apps.iter()
+            .find(|a| a.app_id == "com.apple.finder")
+            .or_else(|| apps.first())
+            .ok_or_else(|| PlatformError::NotFound("no running app to probe AX".into()))?
+    };
 
     let app_elem =
         unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(target.pid as i32)) }
             .ok_or_else(|| PlatformError::Internal("AXUIElementCreateApplication failed".into()))?;
 
-    let win_count = copy_attr_raw(app_elem.0, "AXWindows")
-        .and_then(|raw| raw.downcast::<CFArray>())
+    let cf_attr = CFString::new("AXWindows");
+    let mut out: core_foundation::base::CFTypeRef = std::ptr::null();
+    // SAFETY: `app_elem.0` is valid and `out` receives a retained CFTypeRef on kAXErrorSuccess.
+    let err: AXError = unsafe {
+        AXUIElementCopyAttributeValue(
+            app_elem.0,
+            cf_attr.as_concrete_TypeRef(),
+            &mut out as *mut _,
+        )
+    };
+    if err == kAXErrorAPIDisabled {
+        return Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ));
+    }
+    if err != kAXErrorSuccess || out.is_null() {
+        return Err(PlatformError::Internal(format!(
+            "AXWindows for {} returned AXError {err}",
+            target.name
+        )));
+    }
+    let raw = unsafe { CFType::wrap_under_create_rule(out) };
+    let win_count = raw
+        .downcast::<CFArray>()
         .map(|arr| arr.len() as usize)
         .unwrap_or(0);
 
@@ -1377,7 +1488,7 @@ pub fn probe_ax_live() -> Result<(String, usize), PlatformError> {
 }
 
 fn find_ax_window_element(pid: u32, window_id: u64) -> Result<OwnedAxElement, PlatformError> {
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Err(PlatformError::PermissionRequired(
             PermissionKind::Accessibility,
         ));
@@ -1386,7 +1497,7 @@ fn find_ax_window_element(pid: u32, window_id: u64) -> Result<OwnedAxElement, Pl
         .ok_or_else(|| PlatformError::NotFound(format!("AX application pid {pid}")))?;
     configure_ax_app(pid, app.0);
 
-    let raw_windows = copy_children_by_attr(app.0, "AXWindows");
+    let raw_windows = copy_children_by_attr_checked(app.0, "AXWindows")?;
     let valid_windows: Vec<(usize, OwnedAxElement)> = raw_windows
         .into_iter()
         .enumerate()
@@ -1444,6 +1555,10 @@ pub fn set_window_position(pid: u32, window_id: u64, x: f64, y: f64) -> Result<(
     };
     if err == kAXErrorSuccess {
         Ok(())
+    } else if err == kAXErrorAPIDisabled {
+        Err(PlatformError::PermissionRequired(
+            PermissionKind::Accessibility,
+        ))
     } else {
         Err(PlatformError::Internal(format!(
             "AXSetAttributeValue(AXPosition) returned AXError {err}"
@@ -1499,7 +1614,7 @@ pub fn try_press_menubar_shortcut(pid: u32, keys: &str) -> Result<bool, Platform
     let Some((target_char, need_shift)) = parse_background_menu_shortcut(keys) else {
         return Ok(false);
     };
-    if !has_accessibility_permission() {
+    if !has_accessibility_permission_for_pid(pid) {
         return Ok(false);
     }
     let app = unsafe { OwnedAxElement::from_create(AXUIElementCreateApplication(pid as i32)) }
@@ -1652,6 +1767,10 @@ mod tests {
         assert!(matches!(
             ax_write_status(accessibility_sys::kAXErrorAttributeUnsupported),
             Err(PlatformError::BackgroundDeliveryUnsupported(_))
+        ));
+        assert!(matches!(
+            ax_write_status(kAXErrorAPIDisabled),
+            Err(PlatformError::PermissionRequired(PermissionKind::Accessibility))
         ));
     }
 

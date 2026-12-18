@@ -40,6 +40,12 @@ enum Commands {
     },
     /// Diagnose OS permissions, stealth browsers, and IPC health
     Doctor,
+    /// Request missing OS permissions from the running anyCu.app daemon
+    RequestPermissions {
+        /// Reset stale Accessibility entry for com.anycu.app before prompting
+        #[arg(long)]
+        reset: bool,
+    },
     /// Print ready-to-paste MCP configuration for an AI coding client
     InstallMcp {
         #[arg(long, default_value = "claude")]
@@ -137,6 +143,7 @@ fn main() {
             });
         }
         Some(Commands::Doctor) => run_doctor(),
+        Some(Commands::RequestPermissions { reset }) => run_request_permissions(reset),
         Some(Commands::InstallMcp { client }) => run_install_mcp(&client),
         Some(Commands::InitOcr) => run_init_ocr(),
         Some(Commands::BenchOcr { image, runs }) => run_bench_ocr(&image, runs),
@@ -189,6 +196,129 @@ fn run_gui_with_daemon(open_dashboard: bool) {
         .expect("spawn daemon thread");
 
     anycu_ui::run_gui_app(engine, open_dashboard);
+}
+
+fn run_request_permissions(reset: bool) {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let info = match rt.block_on(send_ipc_request(None, &DaemonRequest::ServiceInfo)) {
+        Ok(DaemonResponse::ServiceInfo { permissions, .. }) => permissions,
+        Ok(other) => {
+            eprintln!("unexpected daemon response: {other:?}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!(
+                "anyCu daemon is not running ({e}). Please launch /Applications/anyCu.app first."
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let mut needs_user_confirmation = false;
+
+    if let Some(ax) = info
+        .items
+        .iter()
+        .find(|i| i.kind == PermissionKind::Accessibility)
+    {
+        let scoped_only = ax
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("all_apps=false"));
+        if !ax.granted || scoped_only || reset {
+            println!(
+                "Requesting Accessibility (控制整台 Mac 和所有 App){} from daemon...",
+                if reset { " [resetting com.anycu.app TCC entry]" } else { "" }
+            );
+            match rt.block_on(send_ipc_request(
+                None,
+                &DaemonRequest::RequestPermission {
+                    kind: PermissionKind::Accessibility,
+                    reset_stale: reset,
+                },
+            )) {
+                Ok(DaemonResponse::Ack { ok: true, .. }) => {
+                    println!("  [✓] Accessibility granted.");
+                }
+                Ok(DaemonResponse::Ack { ok: false, .. }) => {
+                    needs_user_confirmation = true;
+                    println!(
+                        "  [!] System prompt triggered (or awaiting user approval in System Settings -> Privacy & Security -> 系统与 App 保护覆盖)."
+                    );
+                }
+                Ok(other) => {
+                    needs_user_confirmation = true;
+                    println!("  [!] Unexpected response: {other:?}");
+                }
+                Err(e) => {
+                    eprintln!("failed to request Accessibility permission: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!("  [✓] Accessibility already granted for all applications.");
+        }
+    }
+
+    if let Some(sc) = info
+        .items
+        .iter()
+        .find(|i| i.kind == PermissionKind::ScreenRecording)
+    {
+        if !sc.granted {
+            println!("Requesting Screen Recording from daemon...");
+            match rt.block_on(send_ipc_request(
+                None,
+                &DaemonRequest::RequestPermission {
+                    kind: PermissionKind::ScreenRecording,
+                    reset_stale: false,
+                },
+            )) {
+                Ok(DaemonResponse::Ack { ok: true, .. }) => {
+                    println!("  [✓] Screen Recording granted.");
+                }
+                Ok(DaemonResponse::Ack { ok: false, .. }) => {
+                    needs_user_confirmation = true;
+                    println!(
+                        "  [!] Screen Recording prompt triggered (or awaiting user approval in System Settings -> Privacy & Security -> 录屏与系统录音)."
+                    );
+                }
+                Ok(other) => {
+                    needs_user_confirmation = true;
+                    println!("  [!] Unexpected response: {other:?}");
+                }
+                Err(e) => {
+                    eprintln!("failed to request Screen Recording permission: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!("  [✓] Screen Recording already granted.");
+        }
+    }
+
+    if let Some(chrome) = info
+        .items
+        .iter()
+        .find(|i| i.kind == PermissionKind::ChromeRemoteDebugging)
+        && !chrome.granted
+        && chrome
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e.starts_with("permission_denied:"))
+    {
+        needs_user_confirmation = true;
+        println!(
+            "  [!] Full Disk Access required for Chrome DevToolsActivePort: open System Settings -> Privacy & Security -> 完全磁盘访问权限, click +, and select /Applications/anyCu.app."
+        );
+    }
+
+    if needs_user_confirmation {
+        let _ = rt.block_on(send_ipc_request(None, &DaemonRequest::ShowDashboard));
+        println!("Opened anyCu Dashboard (Permissions tab) alongside system authorization.");
+    } else {
+        println!("All required permissions are ready.");
+    }
 }
 
 fn run_doctor() {
@@ -304,18 +434,23 @@ fn run_doctor() {
             println!("       evidence: {ev}");
         }
     }
-    if let Some(DaemonResponse::ServiceInfo { permissions, .. }) = daemon_info
-        && let (Some(local_c), Some(daemon_c)) = (
-            perms.items.iter().find(|i| i.kind == PermissionKind::ChromeRemoteDebugging),
-            permissions.items.iter().find(|i| i.kind == PermissionKind::ChromeRemoteDebugging),
-        )
-        && (local_c.granted != daemon_c.granted || daemon_c.evidence != local_c.evidence)
-    {
-        println!(
-            "  [Daemon Chrome] granted={} ({})",
-            daemon_c.granted,
-            daemon_c.evidence.as_deref().unwrap_or(&daemon_c.detail)
-        );
+    if let Some(DaemonResponse::ServiceInfo { permissions, .. }) = daemon_info {
+        for daemon_p in &permissions.items {
+            let local_p = perms.items.iter().find(|i| i.kind == daemon_p.kind);
+            let differs = local_p.is_none_or(|l| {
+                l.granted != daemon_p.granted
+                    || l.inherited_from != daemon_p.inherited_from
+                    || l.evidence != daemon_p.evidence
+            });
+            if differs {
+                println!(
+                    "  [Daemon {}] granted={} ({})",
+                    daemon_p.kind.display_name(),
+                    daemon_p.granted,
+                    daemon_p.evidence.as_deref().unwrap_or(&daemon_p.detail)
+                );
+            }
+        }
     }
 
     println!("\nDetected Browsers (No-Extension Stealth CDP):");

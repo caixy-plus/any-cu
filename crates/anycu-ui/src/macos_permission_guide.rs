@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
 
 use anycu_core::PermissionKind;
 use objc2::rc::Retained;
@@ -8,9 +7,9 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, 
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSCursor, NSDragOperation,
     NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
-    NSFloatingWindowLevel, NSFont, NSImageScaling, NSImageView, NSPanel, NSPasteboardWriting,
-    NSScreen, NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace,
+    NSFloatingWindowLevel, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel,
+    NSPasteboardWriting, NSScreen, NSTextAlignment, NSTextField, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 
@@ -83,7 +82,7 @@ define_class!(
             let img = self.image();
             let img_obj = img
                 .as_deref()
-                .map(|i| i as *const objc2_app_kit::NSImage as *const AnyObject);
+                .map(|i| i as *const NSImage as *const AnyObject);
             unsafe {
                 item.setDraggingFrame_contents(bounds, img_obj.map(|p| &*p));
             }
@@ -105,20 +104,22 @@ define_class!(
     }
 );
 
+fn resolve_app_icon(mtm: MainThreadMarker, app_url: &NSURL) -> Retained<NSImage> {
+    let path = app_url
+        .path()
+        .unwrap_or_else(|| NSString::from_str("/Applications"));
+    if path.to_string().ends_with(".app") {
+        NSWorkspace::sharedWorkspace().iconForFile(&path)
+    } else {
+        NSApplication::sharedApplication(mtm)
+            .applicationIconImage()
+            .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&path))
+    }
+}
+
 impl DraggableAppIconView {
     fn new(mtm: MainThreadMarker, app_url: Retained<NSURL>, frame: NSRect) -> Retained<Self> {
-        let icon = {
-            let path = app_url
-                .path()
-                .unwrap_or_else(|| NSString::from_str("/Applications"));
-            if path.to_string().ends_with(".app") {
-                NSWorkspace::sharedWorkspace().iconForFile(&path)
-            } else {
-                NSApplication::sharedApplication(mtm)
-                    .applicationIconImage()
-                    .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&path))
-            }
-        };
+        let icon = resolve_app_icon(mtm, &app_url);
         let this = Self::alloc(mtm).set_ivars(DraggableIconIvars {
             app_url,
             mouse_down_event: RefCell::new(None),
@@ -143,26 +144,68 @@ define_class!(
     unsafe impl NSObjectProtocol for GuideButtonTarget {}
 
     impl GuideButtonTarget {
+        #[unsafe(method(requestPermission:))]
+        fn request_permission(&self, _sender: Option<&AnyObject>) {
+            let kind = *self.ivars().kind.borrow();
+            match kind {
+                PermissionKind::Accessibility => {
+                    let _ = anycu_platform::macos::permissions::request_accessibility_permission();
+                }
+                PermissionKind::ScreenRecording => {
+                    let _ = anycu_platform::macos::permissions::request_screen_recording_permission();
+                }
+                PermissionKind::ChromeRemoteDebugging => {
+                    let _ = anycu_platform::macos::permissions::open_permission_settings(kind);
+                }
+            }
+        }
+
+        #[unsafe(method(resetAndRequest:))]
+        fn reset_and_request(&self, _sender: Option<&AnyObject>) {
+            let kind = *self.ivars().kind.borrow();
+            if kind == PermissionKind::Accessibility {
+                let _ = anycu_platform::macos::permissions::reset_own_accessibility_tcc();
+                let _ = anycu_platform::macos::permissions::request_accessibility_permission();
+            }
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             let kind = *self.ivars().kind.borrow();
             let _ = anycu_platform::macos::permissions::open_permission_settings(kind);
         }
+
+        #[unsafe(method(revealApp:))]
+        fn reveal_app(&self, _sender: Option<&AnyObject>) {
+            let _ = anycu_platform::macos::permissions::reveal_current_app_in_finder();
+        }
     }
 );
 
-/// Rust port of `klip`'s non-activating floating drag-to-grant permission guide (`ScreenCapturePermissionGuide`).
+const GUIDE_WIDTH: f64 = 380.0;
+const GUIDE_HEIGHT: f64 = 412.0;
+const GUIDE_PAD_X: f64 = 24.0;
+const GUIDE_TEXT_W: f64 = GUIDE_WIDTH - GUIDE_PAD_X * 2.0;
+
+/// Non-activating floating permission guidance panel for macOS.
+/// On macOS 27.3+ (where System Settings removed drag-and-drop into Privacy lists),
+/// it guides users through native system prompts (`AXIsProcessTrustedWithOptions` /
+/// `CGRequestScreenCaptureAccess`) and manual `+` / Finder reveal flows.
 pub struct MacOsPermissionGuide {
     panel: Retained<NSPanel>,
     title_label: Retained<NSTextField>,
     body_label: Retained<NSTextField>,
+    tip_label: Retained<NSTextField>,
+    request_btn: Retained<NSButton>,
+    reset_btn: Retained<NSButton>,
+    settings_btn: Retained<NSButton>,
     target: Retained<GuideButtonTarget>,
 }
 
 impl MacOsPermissionGuide {
     pub fn new(mtm: MainThreadMarker) -> Self {
-        let width = 324.0;
-        let height = 316.0;
+        let width = GUIDE_WIDTH;
+        let height = GUIDE_HEIGHT;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -181,7 +224,7 @@ impl MacOsPermissionGuide {
             NSWindowCollectionBehavior::MoveToActiveSpace
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
-        panel.setTitle(&NSString::from_str("权限拖拽授权引导"));
+        panel.setTitle(&NSString::from_str("权限授权引导"));
 
         let target_obj = GuideButtonTarget::alloc(mtm).set_ivars(GuideTargetIvars {
             kind: RefCell::new(PermissionKind::ScreenRecording),
@@ -191,53 +234,88 @@ impl MacOsPermissionGuide {
         let content = panel.contentView().expect("NSPanel contentView");
 
         let app_url = resolve_draggable_app_url();
-        let icon_view = DraggableAppIconView::new(
-            mtm,
-            app_url,
-            NSRect::new(
-                NSPoint::new((width - 68.0) / 2.0, height - 92.0),
-                NSSize::new(68.0, 68.0),
-            ),
+        let icon_rect = NSRect::new(
+            NSPoint::new((width - 60.0) / 2.0, height - 76.0),
+            NSSize::new(60.0, 60.0),
         );
-        content.addSubview(&icon_view);
+        if anycu_platform::macos::permissions::supports_granular_ax_permissions() {
+            let icon = resolve_app_icon(mtm, &app_url);
+            let icon_view = NSImageView::initWithFrame(NSImageView::alloc(mtm), icon_rect);
+            icon_view.setImage(Some(&icon));
+            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            content.addSubview(&icon_view);
+        } else {
+            let icon_view = DraggableAppIconView::new(mtm, app_url, icon_rect);
+            content.addSubview(&icon_view);
+        }
 
         let title_label = make_label(
             mtm,
-            "拖动 anyCu 图标",
+            "授权 anyCu 权限",
             14.0,
             true,
-            NSRect::new(NSPoint::new(20.0, height - 122.0), NSSize::new(width - 40.0, 22.0)),
+            NSTextAlignment::Center,
+            NSRect::new(
+                NSPoint::new(GUIDE_PAD_X, height - 108.0),
+                NSSize::new(GUIDE_TEXT_W, 22.0),
+            ),
         );
         content.addSubview(&title_label);
 
         let body_label = make_label(
             mtm,
-            "将图标拖到「录屏与系统录音」的 App 列表，也可以点列表下方的 + 添加 anyCu。",
-            12.5,
+            "",
+            12.0,
             false,
-            NSRect::new(NSPoint::new(22.0, height - 178.0), NSSize::new(width - 44.0, 48.0)),
+            NSTextAlignment::Left,
+            NSRect::new(NSPoint::new(GUIDE_PAD_X, 176.0), NSSize::new(GUIDE_TEXT_W, 114.0)),
         );
         content.addSubview(&body_label);
 
-        let stale_tip = make_label(
+        let tip_label = make_label(
             mtm,
-            "如果 anyCu 已开启但仍提示授权，请用 − 移除旧条目，再添加当前 anyCu。",
+            "",
             11.0,
             false,
-            NSRect::new(NSPoint::new(22.0, height - 226.0), NSSize::new(width - 44.0, 38.0)),
+            NSTextAlignment::Left,
+            NSRect::new(NSPoint::new(GUIDE_PAD_X, 128.0), NSSize::new(GUIDE_TEXT_W, 42.0)),
         );
-        content.addSubview(&stale_tip);
+        content.addSubview(&tip_label);
 
-        let restart_tip = make_label(
-            mtm,
-            "开启权限后，若系统要求重新打开 anyCu，请按提示操作。",
-            11.0,
-            false,
-            NSRect::new(NSPoint::new(22.0, height - 268.0), NSSize::new(width - 44.0, 34.0)),
-        );
-        content.addSubview(&restart_tip);
+        let btn_w = 300.0;
+        let btn_x = (width - btn_w) / 2.0;
 
-        let btn = unsafe {
+        let request_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("发起系统授权（申请全部 App）"),
+                Some(&target),
+                Some(sel!(requestPermission:)),
+                mtm,
+            )
+        };
+        request_btn.setBezelStyle(NSBezelStyle::Push);
+        request_btn.setFrame(NSRect::new(
+            NSPoint::new(btn_x, 88.0),
+            NSSize::new(btn_w, 28.0),
+        ));
+        content.addSubview(&request_btn);
+
+        let reset_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("重置旧记录并重弹"),
+                Some(&target),
+                Some(sel!(resetAndRequest:)),
+                mtm,
+            )
+        };
+        reset_btn.setBezelStyle(NSBezelStyle::Push);
+        reset_btn.setFrame(NSRect::new(
+            NSPoint::new(btn_x, 52.0),
+            NSSize::new(145.0, 28.0),
+        ));
+        content.addSubview(&reset_btn);
+
+        let settings_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("打开系统设置…"),
                 Some(&target),
@@ -245,41 +323,111 @@ impl MacOsPermissionGuide {
                 mtm,
             )
         };
-        btn.setBezelStyle(NSBezelStyle::Push);
-        btn.setFrame(NSRect::new(
-            NSPoint::new((width - 140.0) / 2.0, 14.0),
-            NSSize::new(140.0, 28.0),
+        settings_btn.setBezelStyle(NSBezelStyle::Push);
+        settings_btn.setFrame(NSRect::new(
+            NSPoint::new(btn_x + 155.0, 52.0),
+            NSSize::new(145.0, 28.0),
         ));
-        content.addSubview(&btn);
+        content.addSubview(&settings_btn);
+
+        let reveal_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("在访达中定位 /Applications/anyCu.app"),
+                Some(&target),
+                Some(sel!(revealApp:)),
+                mtm,
+            )
+        };
+        reveal_btn.setBezelStyle(NSBezelStyle::Push);
+        reveal_btn.setFrame(NSRect::new(
+            NSPoint::new(btn_x, 16.0),
+            NSSize::new(btn_w, 28.0),
+        ));
+        content.addSubview(&reveal_btn);
 
         Self {
             panel,
             title_label,
             body_label,
+            tip_label,
+            request_btn,
+            reset_btn,
+            settings_btn,
             target,
         }
     }
 
     pub fn present(&self, kind: PermissionKind) {
         *self.target.ivars().kind.borrow_mut() = kind;
-        let (win_title, body) = match kind {
-            PermissionKind::Accessibility => (
-                "辅助功能权限",
-                "将图标拖到「辅助功能」的 App 列表，也可以点列表下方的 + 添加 anyCu。",
-            ),
-            PermissionKind::ScreenRecording => (
-                "录屏与系统录音权限",
-                "将图标拖到「录屏与系统录音」的 App 列表，也可以点列表下方的 + 添加 anyCu。",
-            ),
-            PermissionKind::ChromeRemoteDebugging => (
-                "Chrome 原生调试（完全磁盘访问）",
-                "请将蓝色 anyCu.app 图标拖入「完全磁盘访问权限」（勿选黑色终端 anycu），授权后重启 anyCu.app 生效。",
-            ),
+        let granular = anycu_platform::macos::permissions::supports_granular_ax_permissions();
+        let (win_title, heading, body, tip) = if granular {
+            match kind {
+                PermissionKind::Accessibility => (
+                    "系统与 App 保护覆盖 / 辅助功能",
+                    "授权 anyCu 控制整台 Mac 和所有 App",
+                    "1. 点下方「发起系统授权」，在系统弹窗中允许「控制整台 Mac 和所有 App」。\n2. 若列表中已有 anyCu 且详情只显示「无项目」：不要点详情弹窗内的 +；请点下方「重置旧记录并重弹」，或先在外层列表选中 anyCu 点 − 移除，再点外层 + 添加 anyCu.app 并选择「覆盖系统保护 / 控制整台 Mac 和所有 App」。",
+                    "提示：macOS 27.3+ 已禁用拖拽授权；详情弹窗内的 + 仅限逐个添加单个 App，无法开启全局控制。",
+                ),
+                PermissionKind::ScreenRecording => (
+                    "录屏与系统录音权限",
+                    "授权 anyCu 录屏与系统录音",
+                    "macOS 27.3+ 已移除拖拽授权。请点下方「发起系统授权」，或在「系统设置 -> 隐私与安全性 -> 录屏与系统录音」中点击 + 选择 /Applications/anyCu.app。",
+                    "开启权限后，若系统要求重新打开 anyCu，请按提示重启。",
+                ),
+                PermissionKind::ChromeRemoteDebugging => (
+                    "完全磁盘访问权限（Chrome 原生调试）",
+                    "授权 anyCu 完全磁盘访问",
+                    "macOS 27.3+ 已移除拖拽授权。请打开「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」，点击列表下方 +，选择 /Applications/anyCu.app（勿选终端命令行），授权后重启 anyCu。",
+                    "提示：也可改用「免弹窗启动」或写入 ~/.anycu/chrome-devtools-ws。",
+                ),
+            }
+        } else {
+            match kind {
+                PermissionKind::Accessibility => (
+                    "辅助功能权限",
+                    "授权 anyCu 辅助功能",
+                    "请点下方「发起系统授权」，或将图标拖入「辅助功能」列表 / 点击列表下方 + 添加 anyCu。",
+                    "如果 anyCu 已开启但仍提示授权，请用 − 移除旧条目，再添加当前 anyCu。",
+                ),
+                PermissionKind::ScreenRecording => (
+                    "录屏与系统录音权限",
+                    "授权 anyCu 录屏与系统录音",
+                    "请点下方「发起系统授权」，或将图标拖入「录屏与系统录音」列表 / 点击列表下方 + 添加 anyCu。",
+                    "开启权限后，若系统要求重新打开 anyCu，请按提示操作。",
+                ),
+                PermissionKind::ChromeRemoteDebugging => (
+                    "Chrome 原生调试（完全磁盘访问）",
+                    "授权 anyCu 完全磁盘访问",
+                    "请将蓝色 anyCu.app 图标拖入「完全磁盘访问权限」或点击列表下方 + 选择 /Applications/anyCu.app（勿选黑色终端 anycu），授权后重启生效。",
+                    "提示：也可改用「免弹窗启动」或写入 ~/.anycu/chrome-devtools-ws。",
+                ),
+            }
         };
         self.panel.setTitle(&NSString::from_str(win_title));
-        self.title_label
-            .setStringValue(&NSString::from_str("拖动 anyCu 图标"));
+        self.title_label.setStringValue(&NSString::from_str(heading));
         self.body_label.setStringValue(&NSString::from_str(body));
+        self.tip_label.setStringValue(&NSString::from_str(tip));
+        self.title_label.setPreferredMaxLayoutWidth(GUIDE_TEXT_W);
+        self.body_label.setPreferredMaxLayoutWidth(GUIDE_TEXT_W);
+        self.tip_label.setPreferredMaxLayoutWidth(GUIDE_TEXT_W);
+
+        self.request_btn
+            .setHidden(kind == PermissionKind::ChromeRemoteDebugging);
+        let show_reset = kind == PermissionKind::Accessibility;
+        self.reset_btn.setHidden(!show_reset);
+        let btn_w = 300.0;
+        let btn_x = (GUIDE_WIDTH - btn_w) / 2.0;
+        if show_reset {
+            self.settings_btn.setFrame(NSRect::new(
+                NSPoint::new(btn_x + 155.0, 52.0),
+                NSSize::new(145.0, 28.0),
+            ));
+        } else {
+            self.settings_btn.setFrame(NSRect::new(
+                NSPoint::new(btn_x, 52.0),
+                NSSize::new(btn_w, 28.0),
+            ));
+        }
 
         let mtm = MainThreadMarker::from(&*self.panel);
         if let Some(screen) = NSScreen::mainScreen(mtm) {
@@ -308,12 +456,18 @@ fn make_label(
     text: &str,
     size: f64,
     bold: bool,
+    align: NSTextAlignment,
     frame: NSRect,
 ) -> Retained<NSTextField> {
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setAlignment(NSTextAlignment::Center);
+    label.setTranslatesAutoresizingMaskIntoConstraints(true);
+    label.setAlignment(align);
     label.setEditable(false);
     label.setSelectable(false);
+    label.setUsesSingleLineMode(false);
+    label.setMaximumNumberOfLines(0);
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    label.setPreferredMaxLayoutWidth(frame.size.width);
     let font = if bold {
         NSFont::boldSystemFontOfSize(size)
     } else {
@@ -325,15 +479,7 @@ fn make_label(
 }
 
 fn resolve_draggable_app_url() -> Retained<NSURL> {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/Applications"));
-    let mut bundle_candidate = exe.as_path();
-    while let Some(parent) = bundle_candidate.parent() {
-        if parent.extension().and_then(|e| e.to_str()) == Some("app") {
-            let ns = NSString::from_str(&parent.to_string_lossy());
-            return NSURL::fileURLWithPath(&ns);
-        }
-        bundle_candidate = parent;
-    }
-    let ns = NSString::from_str(&exe.to_string_lossy());
+    let target = anycu_platform::macos::permissions::resolve_app_bundle_path();
+    let ns = NSString::from_str(&target.to_string_lossy());
     NSURL::fileURLWithPath(&ns)
 }

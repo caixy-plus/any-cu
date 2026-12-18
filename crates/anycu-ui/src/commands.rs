@@ -629,6 +629,49 @@ pub fn open_permission_guide(app: AppHandle<Wry>, kind: PermissionKind) {
 }
 
 #[tauri::command]
+pub fn request_permission(
+    app: AppHandle<Wry>,
+    state: State<'_, AppUiState>,
+    kind: PermissionKind,
+    reset_stale: Option<bool>,
+) -> RecheckPermissionsPayload {
+    match kind {
+        PermissionKind::ChromeRemoteDebugging => {
+            let _ = state.engine.desktop_backend().open_permission_settings(kind);
+            show_permission_guide_window(&app, kind);
+        }
+        PermissionKind::Accessibility | PermissionKind::ScreenRecording => {
+            #[cfg(target_os = "macos")]
+            if reset_stale.unwrap_or(false) && kind == PermissionKind::Accessibility {
+                let _ = anycu_platform::macos::permissions::reset_own_accessibility_tcc();
+            }
+            let _ = reset_stale;
+            let granted = state.engine.desktop_backend().request_system_permission(kind);
+            if !granted {
+                let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+                match kind {
+                    PermissionKind::Accessibility => guard.has_requested_ax = true,
+                    PermissionKind::ScreenRecording => guard.has_requested_screen = true,
+                    PermissionKind::ChromeRemoteDebugging => {}
+                }
+                guard.handoff_flow.wait_for_settings(kind);
+            }
+        }
+    }
+    recheck_permissions(app, state)
+}
+
+#[tauri::command]
+pub fn reveal_app_in_finder() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        anycu_platform::macos::permissions::reveal_current_app_in_finder()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn trigger_hud_permission_guide(
     app: AppHandle<Wry>,
     state: State<'_, AppUiState>,
@@ -666,8 +709,6 @@ pub fn trigger_hud_permission_guide(
         }
         PermissionHandoffAction::RequestSystemPermission => {
             let _ = state.engine.desktop_backend().request_system_permission(kind);
-            let _ = state.engine.desktop_backend().open_permission_settings(kind);
-            show_permission_guide_window(&app, kind);
         }
         PermissionHandoffAction::OfferSettings => {
             {

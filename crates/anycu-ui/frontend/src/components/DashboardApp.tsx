@@ -16,6 +16,7 @@ import {
   probePermission,
   recheckPermissions,
   refreshTargets,
+  requestPermission,
   restartApp,
   setPrivacyCurtain,
   togglePause,
@@ -276,6 +277,33 @@ export function DashboardApp({
       .finally(() => setProbing(false));
   }, []);
 
+  const handleRequestPermission = useCallback(
+    (kind: PermissionKind, resetStale?: boolean) => {
+      requestPermission(kind, resetStale)
+        .then((res) => {
+          setPermissions(res.permissions);
+          setBrowsers(res.browsers);
+          if (!isMacOs) {
+            showNotice("已刷新系统权限状态");
+          } else if (kind === "accessibility") {
+            showNotice(
+              resetStale
+                ? "已清除旧授权记录并重弹系统窗口，请允许「控制整台 Mac 和所有 App」"
+                : "已调用系统授权弹窗，请允许 anyCu 控制整台 Mac 和所有 App；若未弹窗请点「重置重弹」"
+            );
+          } else if (kind === "screen_recording") {
+            showNotice(
+              "已调用录屏授权弹窗；若系统之前已拒绝而未弹窗，请点「系统设置」通过 + 添加 anyCu"
+            );
+          } else {
+            showNotice("已打开系统设置与授权引导，请通过 + 添加 anyCu.app");
+          }
+        })
+        .catch(() => {});
+    },
+    [isMacOs, showNotice]
+  );
+
   const handleConnectBrowser = useCallback(
     (stealth: boolean) => {
       setProbing(true);
@@ -403,7 +431,9 @@ export function DashboardApp({
   const permWarn = permissions.items.some(
     (i) =>
       (i.kind === "accessibility" || i.kind === "screen_recording") &&
-      (!i.granted || Boolean(i.inherited_from))
+      (!i.granted ||
+        Boolean(i.inherited_from) ||
+        Boolean(i.evidence?.includes("all_apps=false")))
   );
 
   const isLiveBusy =
@@ -532,11 +562,9 @@ export function DashboardApp({
               onRecheck={handleRecheck}
               onProbeAll={handleProbeAll}
               onProbeOne={handleProbeOne}
+              onRequestPermission={handleRequestPermission}
               onOpenSettings={(k) => openPermissionSettings(k).catch(() => {})}
-              onOpenGuide={(k) => {
-                openPermissionSettings(k).catch(() => {});
-                openPermissionGuide(k).catch(() => {});
-              }}
+              onOpenGuide={(k) => openPermissionGuide(k).catch(() => {})}
               onCopyText={handleCopyText}
               onConnectBrowser={handleConnectBrowser}
             />
