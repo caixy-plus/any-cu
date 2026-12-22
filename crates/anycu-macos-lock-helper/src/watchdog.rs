@@ -33,6 +33,9 @@ pub fn hid_idle_seconds() -> Option<f64> {
 /// Pure transition detector: returns `true` when physical idle time dropped (fresh physical event)
 /// or sits below the immediate touch threshold `< 0.25s`.
 pub fn detect_physical_hid_touch(prev_idle_secs: f64, curr_idle_secs: f64) -> bool {
+    if !prev_idle_secs.is_finite() || !curr_idle_secs.is_finite() || curr_idle_secs < 0.0 {
+        return false;
+    }
     curr_idle_secs < 0.25 || curr_idle_secs + 0.05 < prev_idle_secs
 }
 
@@ -65,6 +68,9 @@ impl LockScreenGuardian {
     /// Inspects a newly sampled HID idle duration; if physical interaction occurred,
     /// immediately revokes the lease file and runs the lock callback.
     pub fn evaluate_idle_sample(&mut self, curr_idle_secs: f64) -> bool {
+        if !curr_idle_secs.is_finite() || curr_idle_secs < 0.0 {
+            return false;
+        }
         let touched = detect_physical_hid_touch(self.last_idle_secs, curr_idle_secs);
         self.last_idle_secs = curr_idle_secs;
         if touched {
@@ -116,6 +122,30 @@ mod tests {
         assert!(guardian.evaluate_idle_sample(0.12));
         assert!(locked.load(Ordering::SeqCst));
         assert!(read_lease_from(&path).unwrap().revoked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hid_watchdog_ignores_non_finite_and_negative_samples() {
+        let dir = std::env::temp_dir().join(format!("anycu-watchdog-nan-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("lease.json");
+        let lease = GuardianLease::new("w-nan", 1000, 600, "guarded");
+        write_lease_to(&path, &lease).unwrap();
+
+        let locked = Arc::new(AtomicBool::new(false));
+        let locked_cb = Arc::clone(&locked);
+        let mut guardian = LockScreenGuardian::with_callbacks(path.clone(), 4.0, move || {
+            locked_cb.store(true, Ordering::SeqCst);
+        });
+
+        assert!(!guardian.evaluate_idle_sample(f64::NAN));
+        assert!(!guardian.evaluate_idle_sample(f64::INFINITY));
+        assert!(!guardian.evaluate_idle_sample(f64::NEG_INFINITY));
+        assert!(!guardian.evaluate_idle_sample(-1.0));
+        assert!(!locked.load(Ordering::SeqCst));
+        assert!(!read_lease_from(&path).unwrap().revoked);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

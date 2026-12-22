@@ -56,18 +56,59 @@ pub fn read_lease_from(path: &Path) -> Option<GuardianLease> {
 }
 
 pub fn write_lease_to(path: &Path, lease: &GuardianLease) -> Result<(), LockHelperError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static LEASE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = path.parent() {
+        if std::fs::symlink_metadata(parent)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(LockHelperError::Io(format!(
+                "refusing to write lease under symlinked directory {}",
+                parent.display()
+            )));
+        }
         std::fs::create_dir_all(parent).map_err(|e| LockHelperError::Io(e.to_string()))?;
     }
     let json = serde_json::to_string_pretty(lease)
         .map_err(|e| LockHelperError::Io(format!("serialize lease failed: {e}")))?;
-    std::fs::write(path, json).map_err(|e| LockHelperError::Io(e.to_string()))?;
+
+    let seq = LEASE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("lease.json");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    Ok(())
+    let write_res = (|| -> Result<(), LockHelperError> {
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| LockHelperError::Io(format!("create temp lease failed: {e}")))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| LockHelperError::Io(format!("write temp lease failed: {e}")))?;
+        f.sync_all()
+            .map_err(|e| LockHelperError::Io(format!("sync temp lease failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| LockHelperError::Io(format!("chmod temp lease failed: {e}")))?;
+        }
+        std::fs::rename(&tmp, path)
+            .map_err(|e| LockHelperError::Io(format!("rename temp lease failed: {e}")))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 pub fn revoke_lease_at(path: &Path) -> Result<(), LockHelperError> {

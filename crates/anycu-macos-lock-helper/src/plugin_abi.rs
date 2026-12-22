@@ -134,6 +134,15 @@ struct MechanismState {
 
 const ERR_SUCCESS: i32 = 0;
 const ERR_INTERNAL: i32 = -60008; // errAuthorizationInternal
+const MAX_CALLBACKS_VERSION: u32 = 16;
+
+fn callbacks_version_valid(cb: &AuthorizationCallbacks) -> bool {
+    cb.version <= MAX_CALLBACKS_VERSION
+}
+
+fn catch_abi(f: impl FnOnce() -> i32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(ERR_INTERNAL)
+}
 
 static PLUGIN_INTERFACE: AuthorizationPluginInterface = AuthorizationPluginInterface {
     version: K_AUTHORIZATION_PLUGIN_INTERFACE_VERSION,
@@ -159,6 +168,9 @@ pub unsafe fn mechanism_invoke_with_lease_path(
     }
     // SAFETY: Caller supplies valid `AuthorizationCallbacks` pointer from `AuthorizationPluginCreate`.
     let cb = unsafe { &*callbacks };
+    if !callbacks_version_valid(cb) {
+        return ERR_INTERNAL;
+    }
     let Some(set_result) = cb.set_result else {
         return ERR_INTERNAL;
     };
@@ -183,10 +195,12 @@ pub unsafe fn mechanism_invoke_with_lease_path(
 }
 
 unsafe extern "C" fn plugin_destroy(in_plugin: AuthorizationPluginRef) -> i32 {
-    if !in_plugin.is_null() {
-        drop(unsafe { Box::from_raw(in_plugin.cast::<PluginState>()) });
-    }
-    ERR_SUCCESS
+    catch_abi(|| {
+        if !in_plugin.is_null() {
+            drop(unsafe { Box::from_raw(in_plugin.cast::<PluginState>()) });
+        }
+        ERR_SUCCESS
+    })
 }
 
 unsafe extern "C" fn mechanism_create(
@@ -195,59 +209,77 @@ unsafe extern "C" fn mechanism_create(
     mechanism_id: AuthorizationMechanismId,
     out_mechanism: *mut AuthorizationMechanismRef,
 ) -> i32 {
-    if in_plugin.is_null() || in_engine.is_null() || out_mechanism.is_null() {
-        return ERR_INTERNAL;
-    }
-    let plugin = unsafe { &*in_plugin.cast::<PluginState>() };
-    let mech_str = if mechanism_id.is_null() {
-        "guardian".to_string()
-    } else {
-        unsafe { CStr::from_ptr(mechanism_id) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    let mech = Box::new(MechanismState {
-        engine: in_engine,
-        callbacks: plugin.callbacks,
-        mechanism_id: mech_str,
-    });
-    unsafe {
-        *out_mechanism = Box::into_raw(mech).cast();
-    }
-    ERR_SUCCESS
+    catch_abi(|| {
+        if in_plugin.is_null() || in_engine.is_null() || out_mechanism.is_null() {
+            return ERR_INTERNAL;
+        }
+        let plugin = unsafe { &*in_plugin.cast::<PluginState>() };
+        if plugin.callbacks.is_null() {
+            return ERR_INTERNAL;
+        }
+        let cb = unsafe { &*plugin.callbacks };
+        if !callbacks_version_valid(cb) {
+            return ERR_INTERNAL;
+        }
+        let mech_str = if mechanism_id.is_null() {
+            "guardian".to_string()
+        } else {
+            unsafe { CStr::from_ptr(mechanism_id) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mech = Box::new(MechanismState {
+            engine: in_engine,
+            callbacks: plugin.callbacks,
+            mechanism_id: mech_str,
+        });
+        unsafe {
+            *out_mechanism = Box::into_raw(mech).cast();
+        }
+        ERR_SUCCESS
+    })
 }
 
 unsafe extern "C" fn mechanism_invoke(in_mechanism: AuthorizationMechanismRef) -> i32 {
-    if in_mechanism.is_null() {
-        return ERR_INTERNAL;
-    }
-    let mech = unsafe { &*in_mechanism.cast::<MechanismState>() };
-    let _ = &mech.mechanism_id;
-    let lease_path = default_lease_path();
-    unsafe { mechanism_invoke_with_lease_path(mech.engine, mech.callbacks, &lease_path) }
+    catch_abi(|| {
+        if in_mechanism.is_null() {
+            return ERR_INTERNAL;
+        }
+        let mech = unsafe { &*in_mechanism.cast::<MechanismState>() };
+        let _ = &mech.mechanism_id;
+        let lease_path = default_lease_path();
+        unsafe { mechanism_invoke_with_lease_path(mech.engine, mech.callbacks, &lease_path) }
+    })
 }
 
 unsafe extern "C" fn mechanism_deactivate(in_mechanism: AuthorizationMechanismRef) -> i32 {
-    if in_mechanism.is_null() {
-        return ERR_INTERNAL;
-    }
-    let mech = unsafe { &*in_mechanism.cast::<MechanismState>() };
-    if mech.callbacks.is_null() {
-        return ERR_INTERNAL;
-    }
-    let cb = unsafe { &*mech.callbacks };
-    if let Some(did_deact) = cb.did_deactivate {
-        unsafe { did_deact(mech.engine) }
-    } else {
-        ERR_SUCCESS
-    }
+    catch_abi(|| {
+        if in_mechanism.is_null() {
+            return ERR_INTERNAL;
+        }
+        let mech = unsafe { &*in_mechanism.cast::<MechanismState>() };
+        if mech.engine.is_null() || mech.callbacks.is_null() {
+            return ERR_INTERNAL;
+        }
+        let cb = unsafe { &*mech.callbacks };
+        if !callbacks_version_valid(cb) {
+            return ERR_INTERNAL;
+        }
+        if let Some(did_deact) = cb.did_deactivate {
+            unsafe { did_deact(mech.engine) }
+        } else {
+            ERR_SUCCESS
+        }
+    })
 }
 
 unsafe extern "C" fn mechanism_destroy(in_mechanism: AuthorizationMechanismRef) -> i32 {
-    if !in_mechanism.is_null() {
-        drop(unsafe { Box::from_raw(in_mechanism.cast::<MechanismState>()) });
-    }
-    ERR_SUCCESS
+    catch_abi(|| {
+        if !in_mechanism.is_null() {
+            drop(unsafe { Box::from_raw(in_mechanism.cast::<MechanismState>()) });
+        }
+        ERR_SUCCESS
+    })
 }
 
 /// Official Apple SecurityAgent entry point exported by `AnyCuLockGuardian.bundle`.
@@ -260,15 +292,21 @@ pub unsafe extern "C" fn AuthorizationPluginCreate(
     out_plugin: *mut AuthorizationPluginRef,
     out_plugin_interface: *mut *const AuthorizationPluginInterface,
 ) -> i32 {
-    if callbacks.is_null() || out_plugin.is_null() || out_plugin_interface.is_null() {
-        return ERR_INTERNAL;
-    }
-    let plugin = Box::new(PluginState { callbacks });
-    unsafe {
-        *out_plugin = Box::into_raw(plugin).cast();
-        *out_plugin_interface = &PLUGIN_INTERFACE as *const AuthorizationPluginInterface;
-    }
-    ERR_SUCCESS
+    catch_abi(|| {
+        if callbacks.is_null() || out_plugin.is_null() || out_plugin_interface.is_null() {
+            return ERR_INTERNAL;
+        }
+        let cb = unsafe { &*callbacks };
+        if !callbacks_version_valid(cb) {
+            return ERR_INTERNAL;
+        }
+        let plugin = Box::new(PluginState { callbacks });
+        unsafe {
+            *out_plugin = Box::into_raw(plugin).cast();
+            *out_plugin_interface = &PLUGIN_INTERFACE as *const AuthorizationPluginInterface;
+        }
+        ERR_SUCCESS
+    })
 }
 
 #[cfg(test)]
@@ -358,5 +396,43 @@ mod tests {
         assert!(DEACTIVATED.load(Ordering::SeqCst));
         assert_eq!(unsafe { (iface_ref.mechanism_destroy.unwrap())(mech) }, ERR_SUCCESS);
         assert_eq!(unsafe { (iface_ref.plugin_destroy.unwrap())(plugin) }, ERR_SUCCESS);
+    }
+
+    #[test]
+    fn rejects_invalid_callbacks_version_and_null_pointers() {
+        let bad_callbacks = AuthorizationCallbacks {
+            version: u32::MAX,
+            set_result: Some(mock_set_result),
+            request_interrupt: None,
+            did_deactivate: Some(mock_did_deactivate),
+            get_context_value: None,
+            set_context_value: None,
+            get_hint_value: None,
+            set_hint_value: None,
+            get_arguments: None,
+            get_session_id: None,
+            get_immutable_hint_value: None,
+            get_la_context: None,
+            get_token_identities: None,
+            get_tk_token_watcher: None,
+            remove_hint_value: None,
+            remove_context_value: None,
+        };
+        let mut plugin: AuthorizationPluginRef = std::ptr::null_mut();
+        let mut iface: *const AuthorizationPluginInterface = std::ptr::null();
+        assert_eq!(
+            unsafe { AuthorizationPluginCreate(&bad_callbacks, &mut plugin, &mut iface) },
+            ERR_INTERNAL
+        );
+        assert_eq!(
+            unsafe { AuthorizationPluginCreate(std::ptr::null(), &mut plugin, &mut iface) },
+            ERR_INTERNAL
+        );
+    }
+
+    #[test]
+    fn catch_abi_converts_panic_to_internal_error() {
+        let rc = catch_abi(|| panic!("simulated plugin panic"));
+        assert_eq!(rc, ERR_INTERNAL);
     }
 }
