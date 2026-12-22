@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Child;
 #[cfg(target_os = "windows")]
 use std::sync::Arc;
@@ -35,7 +35,25 @@ struct ManagedWorkspace {
 /// - macOS: tracks isolated background-launched app processes (`open -g`) for `WorkspaceWindow` routing.
 pub struct DefaultWorkspaceProvider {
     workspaces: Mutex<HashMap<String, ManagedWorkspace>>,
+    creating: Mutex<HashSet<String>>,
     next_id: Mutex<u64>,
+}
+
+struct WorkspaceReservation<'a> {
+    creating: &'a Mutex<HashSet<String>>,
+    id: String,
+    active: bool,
+}
+
+impl Drop for WorkspaceReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.creating
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
+    }
 }
 
 impl Default for DefaultWorkspaceProvider {
@@ -48,8 +66,17 @@ impl DefaultWorkspaceProvider {
     pub fn new() -> Self {
         Self {
             workspaces: Mutex::new(HashMap::new()),
+            creating: Mutex::new(HashSet::new()),
             next_id: Mutex::new(1),
         }
+    }
+
+    fn insert_reserved(&self, mut reservation: WorkspaceReservation<'_>, ws: ManagedWorkspace) {
+        let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creating = self.creating.lock().unwrap_or_else(|e| e.into_inner());
+        workspaces.insert(reservation.id.clone(), ws);
+        creating.remove(&reservation.id);
+        reservation.active = false;
     }
 }
 
@@ -61,24 +88,36 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
     }
 
     async fn create_workspace(&self, name: Option<&str>) -> Result<WorkspaceInfo, PlatformError> {
-        let id = {
-            let mut seq = self.next_id.lock().unwrap();
+        let reservation = {
+            let mut seq = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+            let mut creating = self.creating.lock().unwrap_or_else(|e| e.into_inner());
             let id = match name {
-                Some(raw) => sanitize_workspace_name(raw)?,
-                None => {
+                Some(raw) => {
+                    let id = sanitize_workspace_name(raw)?;
+                    if existing.contains_key(&id) || creating.contains(&id) {
+                        return Err(PlatformError::Internal(format!(
+                            "workspace `{id}` already exists"
+                        )));
+                    }
+                    id
+                }
+                None => loop {
                     let generated = format!("ws-{}", *seq);
                     *seq += 1;
-                    generated
-                }
+                    if !existing.contains_key(&generated) && !creating.contains(&generated) {
+                        break generated;
+                    }
+                },
             };
-            let existing = self.workspaces.lock().unwrap();
-            if existing.contains_key(&id) {
-                return Err(PlatformError::Internal(format!(
-                    "workspace `{id}` already exists"
-                )));
+            creating.insert(id.clone());
+            WorkspaceReservation {
+                creating: &self.creating,
+                id,
+                active: true,
             }
-            id
         };
+        let id = reservation.id.clone();
 
         #[cfg(target_os = "linux")]
         {
@@ -97,8 +136,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     virtual_foreground: true,
                     note: None,
                 };
-                self.workspaces.lock().unwrap().insert(
-                    id,
+                self.insert_reserved(
+                    reservation,
                     ManagedWorkspace {
                         info: info.clone(),
                         compositor_child: Some(child),
@@ -124,8 +163,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     virtual_foreground: true,
                     note: None,
                 };
-                self.workspaces.lock().unwrap().insert(
-                    id,
+                self.insert_reserved(
+                    reservation,
                     ManagedWorkspace {
                         info: info.clone(),
                         compositor_child: Some(child),
@@ -162,8 +201,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                     virtual_foreground: true,
                     note: None,
                 };
-                self.workspaces.lock().unwrap().insert(
-                    id,
+                self.insert_reserved(
+                    reservation,
                     ManagedWorkspace {
                         info: info.clone(),
                         compositor_child: None,
@@ -189,8 +228,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                 virtual_foreground: true,
                 note: None,
             };
-            self.workspaces.lock().unwrap().insert(
-                id,
+            self.insert_reserved(
+                reservation,
                 ManagedWorkspace {
                     info: info.clone(),
                     compositor_child: None,
@@ -218,8 +257,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                         .into(),
                 ),
             };
-            self.workspaces.lock().unwrap().insert(
-                id,
+            self.insert_reserved(
+                reservation,
                 ManagedWorkspace {
                     info: info.clone(),
                     compositor_child: None,
@@ -869,13 +908,14 @@ pub fn sanitize_workspace_name(raw: &str) -> Result<String, PlatformError> {
             "workspace name must not be empty".into(),
         ));
     }
-    if trimmed.contains('/')
+    if trimmed == "."
+        || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed.contains('\0')
     {
         return Err(PlatformError::Internal(format!(
-            "invalid workspace name `{trimmed}`: must not contain '/', '\\', '..', or NUL"
+            "invalid workspace name `{trimmed}`: must not be '.', or contain '/', '\\', '..', or NUL"
         )));
     }
     Ok(trimmed.to_string())
@@ -958,9 +998,38 @@ mod tests {
         assert_eq!(sanitize_workspace_name("  agent_2  ").unwrap(), "agent_2");
         assert!(sanitize_workspace_name("").is_err());
         assert!(sanitize_workspace_name("   ").is_err());
+        assert!(sanitize_workspace_name(".").is_err());
         assert!(sanitize_workspace_name("a/b").is_err());
         assert!(sanitize_workspace_name(r"a\b").is_err());
         assert!(sanitize_workspace_name("../escape").is_err());
         assert!(sanitize_workspace_name("a..b").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn create_workspace_skips_named_collision_and_prevents_concurrent_overwrite() {
+        let provider = std::sync::Arc::new(DefaultWorkspaceProvider::new());
+
+        let first = provider.create_workspace(Some("ws-1")).await.unwrap();
+        assert_eq!(first.id, "ws-1");
+        let auto = provider.create_workspace(None).await.unwrap();
+        assert_eq!(auto.id, "ws-2");
+
+        let dup_err = provider.create_workspace(Some("ws-1")).await;
+        assert!(dup_err.is_err());
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let p = std::sync::Arc::clone(&provider);
+            tasks.push(tokio::spawn(async move { p.create_workspace(Some("race")).await }));
+        }
+        let mut ok_count = 0usize;
+        for t in tasks {
+            if t.await.unwrap().is_ok() {
+                ok_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert!(provider.creating.lock().unwrap().is_empty());
     }
 }

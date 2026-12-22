@@ -412,6 +412,55 @@ pub fn topmost_popup_containing(
     })
 }
 
+/// Maximum total bytes snapshotted from the Win32 clipboard before `WM_PASTE`.
+pub const MAX_WIN32_CLIPBOARD_BACKUP_BYTES: usize = 32 * 1024 * 1024;
+pub const CF_TEXT_U32: u32 = 1;
+pub const CF_BITMAP_U32: u32 = 2;
+pub const CF_METAFILEPICT_U32: u32 = 3;
+pub const CF_OEMTEXT_U32: u32 = 7;
+pub const CF_DIB_U32: u32 = 8;
+pub const CF_PALETTE_U32: u32 = 9;
+pub const CF_UNICODETEXT_U32: u32 = 13;
+pub const CF_ENHMETAFILE_U32: u32 = 14;
+pub const CF_HDROP_U32: u32 = 15;
+pub const CF_LOCALE_U32: u32 = 16;
+pub const CF_DIBV5_U32: u32 = 17;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Win32ClipboardFormatDisposition {
+    SnapshotHglobal,
+    SkipSynthesized,
+    Unsupported,
+}
+
+/// Classifies a Win32 clipboard format for safe HGLOBAL backup/restore around `WM_PASTE`.
+pub fn classify_win32_clipboard_format(
+    fmt: u32,
+    all_formats: &[u32],
+) -> Win32ClipboardFormatDisposition {
+    match fmt {
+        CF_UNICODETEXT_U32 | CF_LOCALE_U32 | CF_DIB_U32 | CF_DIBV5_U32 | CF_HDROP_U32 => {
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        }
+        0xC000..=0xFFFF => Win32ClipboardFormatDisposition::SnapshotHglobal,
+        CF_TEXT_U32 | CF_OEMTEXT_U32 => {
+            if all_formats.contains(&CF_UNICODETEXT_U32) {
+                Win32ClipboardFormatDisposition::SkipSynthesized
+            } else {
+                Win32ClipboardFormatDisposition::SnapshotHglobal
+            }
+        }
+        CF_BITMAP_U32 => {
+            if all_formats.contains(&CF_DIB_U32) || all_formats.contains(&CF_DIBV5_U32) {
+                Win32ClipboardFormatDisposition::SkipSynthesized
+            } else {
+                Win32ClipboardFormatDisposition::Unsupported
+            }
+        }
+        _ => Win32ClipboardFormatDisposition::Unsupported,
+    }
+}
+
 /// Convert a BGRA row into RGBA. A plain BI_RGB DIB reserves the fourth byte; WGC supplies alpha.
 pub fn copy_bgra_as_rgba(src: &[u8], dst: &mut [u8], preserve_alpha: bool) {
     for (src, dst) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
@@ -818,5 +867,76 @@ mod tests {
         assert_eq!(compute_win32_wheel_delta(Some(-1.0), None, false), -360);
         assert_eq!(split_wheel_pulses(-360), vec![-120, -120, -120]);
         assert_eq!(split_wheel_pulses(250), vec![120, 120, 10]);
+    }
+
+    #[test]
+    fn classify_win32_clipboard_format_handles_modern_text_images_files_and_gdi() {
+        let modern_text = [
+            CF_UNICODETEXT_U32,
+            CF_TEXT_U32,
+            CF_OEMTEXT_U32,
+            CF_LOCALE_U32,
+            0xC050, // HTML Format
+            0xC123, // vscode-editor-data
+        ];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_UNICODETEXT_U32, &modern_text),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_LOCALE_U32, &modern_text),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(0xC050, &modern_text),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(0xC123, &modern_text),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_TEXT_U32, &modern_text),
+            Win32ClipboardFormatDisposition::SkipSynthesized
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_OEMTEXT_U32, &modern_text),
+            Win32ClipboardFormatDisposition::SkipSynthesized
+        );
+
+        let ansi_only = [CF_TEXT_U32];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_TEXT_U32, &ansi_only),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+
+        let screenshot = [CF_DIB_U32, CF_BITMAP_U32];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_DIB_U32, &screenshot),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_BITMAP_U32, &screenshot),
+            Win32ClipboardFormatDisposition::SkipSynthesized
+        );
+
+        let files = [CF_HDROP_U32];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_HDROP_U32, &files),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+
+        let standalone_bitmap = [CF_BITMAP_U32];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_BITMAP_U32, &standalone_bitmap),
+            Win32ClipboardFormatDisposition::Unsupported
+        );
+        for unsupported in [CF_ENHMETAFILE_U32, CF_METAFILEPICT_U32, CF_PALETTE_U32, 0x0080, 0x0300] {
+            assert_eq!(
+                classify_win32_clipboard_format(unsupported, &[unsupported]),
+                Win32ClipboardFormatDisposition::Unsupported,
+                "expected format {unsupported:#x} to be Unsupported"
+            );
+        }
     }
 }

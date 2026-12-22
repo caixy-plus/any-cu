@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,9 +58,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::windows_logic::{
-    SECURITY_MANDATORY_MEDIUM_RID, Win32WindowRecord, evaluate_uipi_access, integrity_label,
-    is_iddcx_virtual_adapter, is_listable_owned_popup, main_canvas_lacks_uia_coverage,
-    select_popup_overlays, split_wheel_pulses, topmost_popup_containing,
+    CF_UNICODETEXT_U32, MAX_WIN32_CLIPBOARD_BACKUP_BYTES, SECURITY_MANDATORY_MEDIUM_RID,
+    Win32ClipboardFormatDisposition, Win32WindowRecord, classify_win32_clipboard_format,
+    evaluate_uipi_access, integrity_label, is_iddcx_virtual_adapter, is_listable_owned_popup,
+    main_canvas_lacks_uia_coverage, select_popup_overlays, split_wheel_pulses,
+    topmost_popup_containing,
 };
 use crate::{DesktopObserveData, DesktopObserveOptions, DesktopObserveTimings, PlatformError};
 
@@ -70,12 +72,9 @@ const DESKTOP_ENUMERATE_U32: u32 = 0x0040;
 const DESKTOP_WRITEOBJECTS_U32: u32 = 0x0080;
 const DESKTOP_SWITCHDESKTOP_U32: u32 = 0x0100;
 
-const CF_TEXT_U32: u32 = 1;
-const CF_OEMTEXT_U32: u32 = 7;
-const CF_UNICODETEXT_U32: u32 = 13;
-const CF_LOCALE_U32: u32 = 16;
 const MK_LBUTTON_U16: usize = 0x0001;
 const PW_RENDERFULLCONTENT_VAL: u32 = 2;
+static CLIPBOARD_OP_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct OwnedDesktop {
     pub name: String,
@@ -209,7 +208,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 pub fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
-    if pid == 0 || window_id == 0 {
+    if pid == 0 || pid == std::process::id() || window_id == 0 {
         return false;
     }
     let Ok(hwnd) = hwnd_from_u64(window_id) else {
@@ -1112,8 +1111,28 @@ pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<String,
     Ok(format!("scroll delivered via PostMessageW -> {cls_note}"))
 }
 
-fn is_allowed_text_clipboard_format(fmt: u32) -> bool {
-    matches!(fmt, CF_TEXT_U32 | CF_OEMTEXT_U32 | CF_UNICODETEXT_U32 | CF_LOCALE_U32)
+unsafe fn write_clipboard_bytes(fmt: u32, data: &[u8]) -> Result<(), PlatformError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len()) }
+        .map_err(|e| PlatformError::Internal(format!("GlobalAlloc failed: {e}")))?;
+    let dst = unsafe { GlobalLock(hg) } as *mut u8;
+    if dst.is_null() {
+        let _ = unsafe { GlobalFree(Some(hg)) };
+        return Err(PlatformError::Internal("GlobalLock failed".into()));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let _ = GlobalUnlock(hg);
+    }
+    if let Err(e) = unsafe { SetClipboardData(fmt, Some(HANDLE(hg.0))) } {
+        let _ = unsafe { GlobalFree(Some(hg)) };
+        return Err(PlatformError::Internal(format!(
+            "SetClipboardData({fmt}) failed: {e}"
+        )));
+    }
+    Ok(())
 }
 
 unsafe fn write_clipboard_utf16(wide: &[u16]) -> Result<(), PlatformError> {
@@ -1121,32 +1140,24 @@ unsafe fn write_clipboard_utf16(wide: &[u16]) -> Result<(), PlatformError> {
         .len()
         .checked_mul(2)
         .ok_or_else(|| PlatformError::Internal("clipboard text size overflow".into()))?;
-    let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-        .map_err(|e| PlatformError::Internal(format!("GlobalAlloc failed: {e}")))?;
-    let dst = unsafe { GlobalLock(hg) } as *mut u16;
-    if dst.is_null() {
-        let _ = unsafe { GlobalFree(Some(hg)) };
-        return Err(PlatformError::Internal("GlobalLock failed".into()));
+    let mut raw = Vec::with_capacity(bytes);
+    for &unit in wide {
+        raw.extend_from_slice(&unit.to_le_bytes());
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        let _ = GlobalUnlock(hg);
+    unsafe { write_clipboard_bytes(CF_UNICODETEXT_U32, &raw) }
+}
+
+unsafe fn restore_clipboard_formats(formats: &[(u32, Vec<u8>)]) {
+    let _ = unsafe { EmptyClipboard() };
+    for (fmt, data) in formats {
+        let _ = unsafe { write_clipboard_bytes(*fmt, data) };
     }
-    if let Err(e) =
-        unsafe { SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hg.0))) }
-    {
-        let _ = unsafe { GlobalFree(Some(hg)) };
-        return Err(PlatformError::Internal(format!(
-            "SetClipboardData failed: {e}"
-        )));
-    }
-    Ok(())
 }
 
 struct ClipboardRestoreGuard {
     hwnd: HWND,
     seq_after_write: u32,
-    prev_text: Option<String>,
+    prev_formats: Vec<(u32, Vec<u8>)>,
     armed: bool,
 }
 
@@ -1162,11 +1173,7 @@ impl ClipboardRestoreGuard {
             {
                 return false;
             }
-            let _ = EmptyClipboard();
-            if let Some(old) = self.prev_text.take() {
-                let old_wide = to_wide(&old);
-                let _ = write_clipboard_utf16(&old_wide);
-            }
+            restore_clipboard_formats(&self.prev_formats);
             let _ = CloseClipboard();
             true
         }
@@ -1183,49 +1190,104 @@ pub fn clipboard_safe_paste(hwnd_u64: u64, text: &str) -> Result<bool, PlatformE
     check_uipi_access(hwnd_u64)?;
     let hwnd = hwnd_from_u64(hwnd_u64)?;
     let wide = to_wide(text);
-    // SAFETY: Snapshots CF_UNICODETEXT, refuses non-text clipboards, posts WM_PASTE,
-    // and guarantees restoration via RAII guard if clipboard sequence is unchanged.
+    let _cb_guard = CLIPBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: Snapshots HGLOBAL clipboard formats (including text companion/registered formats,
+    // DIB screenshots, and HDROP file lists) up to `MAX_WIN32_CLIPBOARD_BACKUP_BYTES`, refuses
+    // unsupported non-HGLOBAL formats, posts `WM_PASTE`, and guarantees restoration via RAII guard
+    // if the clipboard sequence number is unchanged.
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return Err(PlatformError::Internal("OpenClipboard failed".into()));
         }
 
+        let mut formats = Vec::new();
         let mut fmt = EnumClipboardFormats(0);
         while fmt != 0 {
-            if !is_allowed_text_clipboard_format(fmt) {
-                let _ = CloseClipboard();
-                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
-                    "clipboard contains non-text format {fmt}; refusing to overwrite user clipboard for paste"
-                )));
-            }
+            formats.push(fmt);
             fmt = EnumClipboardFormats(fmt);
         }
 
-        let prev_text = GetClipboardData(CF_UNICODETEXT_U32).ok().and_then(|h| {
+        for &f in &formats {
+            if classify_win32_clipboard_format(f, &formats)
+                == Win32ClipboardFormatDisposition::Unsupported
+            {
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "clipboard contains unsupported format {f}; refusing to overwrite user clipboard for paste"
+                )));
+            }
+        }
+
+        let mut prev_formats: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut total_bytes = 0usize;
+        for &f in &formats {
+            if classify_win32_clipboard_format(f, &formats)
+                != Win32ClipboardFormatDisposition::SnapshotHglobal
+            {
+                continue;
+            }
+            let is_registered = f >= 0xC000;
+            let Ok(h) = GetClipboardData(f) else {
+                if is_registered {
+                    continue;
+                }
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "failed to snapshot clipboard format {f}; refusing to overwrite user clipboard for paste"
+                )));
+            };
             let hg = HGLOBAL(h.0);
-            let max_units = GlobalSize(hg) / 2;
-            if max_units == 0 {
-                return None;
+            let size = GlobalSize(hg);
+            if size == 0 {
+                if is_registered {
+                    continue;
+                }
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "empty or non-HGLOBAL clipboard format {f}; refusing to overwrite user clipboard for paste"
+                )));
             }
-            let ptr = GlobalLock(hg) as *const u16;
+            let Some(next_total) = total_bytes.checked_add(size) else {
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(
+                    "clipboard backup size overflow; refusing to overwrite user clipboard for paste"
+                        .into(),
+                ));
+            };
+            if next_total > MAX_WIN32_CLIPBOARD_BACKUP_BYTES {
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "clipboard exceeds {} byte backup cap; refusing to overwrite user clipboard for paste",
+                    MAX_WIN32_CLIPBOARD_BACKUP_BYTES
+                )));
+            }
+            let ptr = GlobalLock(hg) as *const u8;
             if ptr.is_null() {
-                return None;
+                if is_registered {
+                    continue;
+                }
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "failed to lock clipboard format {f}; refusing to overwrite user clipboard for paste"
+                )));
             }
-            let mut len = 0usize;
-            while len < max_units && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let data = std::slice::from_raw_parts(ptr, size).to_vec();
             let _ = GlobalUnlock(hg);
-            Some(s)
-        });
+            total_bytes = next_total;
+            prev_formats.push((f, data));
+        }
+
+        if !formats.is_empty() && prev_formats.is_empty() {
+            let _ = CloseClipboard();
+            return Err(PlatformError::BackgroundDeliveryUnsupported(
+                "clipboard contains only unreadable formats; refusing to overwrite user clipboard for paste"
+                    .into(),
+            ));
+        }
 
         let _ = EmptyClipboard();
         if let Err(err) = write_clipboard_utf16(&wide) {
-            if let Some(old) = prev_text {
-                let old_wide = to_wide(&old);
-                let _ = write_clipboard_utf16(&old_wide);
-            }
+            restore_clipboard_formats(&prev_formats);
             let _ = CloseClipboard();
             return Err(err);
         }
@@ -1235,7 +1297,7 @@ pub fn clipboard_safe_paste(hwnd_u64: u64, text: &str) -> Result<bool, PlatformE
         let mut restore_guard = ClipboardRestoreGuard {
             hwnd,
             seq_after_write,
-            prev_text,
+            prev_formats,
             armed: true,
         };
 
@@ -1607,14 +1669,30 @@ fn map_vk(key: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows_logic::{CF_BITMAP_U32, CF_DIB_U32, CF_HDROP_U32};
 
     #[test]
-    fn allowed_text_clipboard_formats_reject_images_and_files() {
-        assert!(is_allowed_text_clipboard_format(CF_TEXT_U32));
-        assert!(is_allowed_text_clipboard_format(CF_OEMTEXT_U32));
-        assert!(is_allowed_text_clipboard_format(CF_UNICODETEXT_U32));
-        assert!(is_allowed_text_clipboard_format(CF_LOCALE_U32));
-        assert!(!is_allowed_text_clipboard_format(2)); // CF_BITMAP
-        assert!(!is_allowed_text_clipboard_format(15)); // CF_HDROP
+    fn clipboard_format_classifier_matches_win32_backup_policy() {
+        let formats = [CF_UNICODETEXT_U32, 0xC050, CF_DIB_U32, CF_BITMAP_U32, CF_HDROP_U32];
+        assert_eq!(
+            classify_win32_clipboard_format(CF_UNICODETEXT_U32, &formats),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(0xC050, &formats),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_BITMAP_U32, &formats),
+            Win32ClipboardFormatDisposition::SkipSynthesized
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_HDROP_U32, &formats),
+            Win32ClipboardFormatDisposition::SnapshotHglobal
+        );
+        assert_eq!(
+            classify_win32_clipboard_format(CF_BITMAP_U32, &[CF_BITMAP_U32]),
+            Win32ClipboardFormatDisposition::Unsupported
+        );
     }
 }
