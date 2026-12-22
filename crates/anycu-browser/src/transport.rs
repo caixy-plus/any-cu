@@ -104,14 +104,27 @@ pub struct CdpClient {
 
 impl CdpClient {
     pub fn check_stealth_policy(method: &str) -> Result<(), BrowserError> {
-        if FORBIDDEN_CDP_METHODS.contains(&method) {
-            return Err(BrowserError::StealthPolicyBlocked(method.to_string()));
+        let trimmed = method.trim();
+        if FORBIDDEN_CDP_METHODS
+            .iter()
+            .any(|forbidden| forbidden.eq_ignore_ascii_case(trimmed))
+            || trimmed.eq_ignore_ascii_case("Target.sendMessageToTarget")
+        {
+            return Err(BrowserError::StealthPolicyBlocked(trimmed.to_string()));
         }
         Ok(())
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn close_and_drain(alive: &AtomicBool, pending: &PendingCdpMap, reason: &str) {
+        alive.store(false, Ordering::Release);
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, sender) in map.drain() {
+            let _ = sender.send(Err(BrowserError::Transport(reason.to_string())));
+        }
     }
 
     pub async fn connect_ws(ws_url: &str) -> Result<Arc<Self>, BrowserError> {
@@ -141,6 +154,7 @@ impl CdpClient {
         });
 
         let alive_w = Arc::clone(&alive);
+        let pending_w = pending.clone();
         tokio::spawn(async move {
             let mut keepalive = tokio::time::interval(Duration::from_secs(25));
             keepalive.tick().await;
@@ -161,7 +175,7 @@ impl CdpClient {
                     }
                 }
             }
-            alive_w.store(false, Ordering::Relaxed);
+            Self::close_and_drain(&alive_w, &pending_w, "WebSocket writer closed");
         });
 
         let alive_r = Arc::clone(&alive);
@@ -170,15 +184,15 @@ impl CdpClient {
                 let Ok(msg) = frame else {
                     break;
                 };
-                if let Message::Text(text) = msg {
-                    Self::handle_incoming_json(&text, &pending, &events_tx);
+                match msg {
+                    Message::Text(text) => {
+                        Self::handle_incoming_json(&text, &pending, &events_tx);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            alive_r.store(false, Ordering::Relaxed);
-            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, sender) in map.drain() {
-                let _ = sender.send(Err(BrowserError::Transport("WebSocket closed".into())));
-            }
+            Self::close_and_drain(&alive_r, &pending, "WebSocket closed");
         });
 
         Ok(client)
@@ -205,6 +219,7 @@ impl CdpClient {
         });
 
         let alive_w = Arc::clone(&alive);
+        let pending_w = pending.clone();
         tokio::spawn(async move {
             let mut writer = write_pipe;
             while let Some(msg) = out_rx.recv().await {
@@ -216,7 +231,7 @@ impl CdpClient {
                 }
                 let _ = writer.flush().await;
             }
-            alive_w.store(false, Ordering::Relaxed);
+            Self::close_and_drain(&alive_w, &pending_w, "CDP pipe writer closed");
         });
 
         let alive_r = Arc::clone(&alive);
@@ -239,11 +254,7 @@ impl CdpClient {
                     }
                 }
             }
-            alive_r.store(false, Ordering::Relaxed);
-            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, sender) in map.drain() {
-                let _ = sender.send(Err(BrowserError::Transport("CDP pipe closed".into())));
-            }
+            Self::close_and_drain(&alive_r, &pending, "CDP pipe closed");
         });
 
         client
@@ -292,6 +303,7 @@ impl CdpClient {
         params: Option<&Value>,
         session_id: Option<&str>,
     ) -> Result<(u64, String), BrowserError> {
+        let method = method.trim();
         Self::check_stealth_policy(method)?;
         if !self.is_alive() {
             return Err(BrowserError::Transport("CDP connection closed".into()));
@@ -339,10 +351,13 @@ impl CdpClient {
     ) -> Result<Value, BrowserError> {
         let (id, payload) = self.encode_command(method, params.as_ref(), session_id)?;
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_alive() {
+                return Err(BrowserError::Transport("CDP connection closed".into()));
+            }
+            map.insert(id, tx);
+        }
         let _pending = PendingCommand(&self.pending, id);
         if self.tx.send(payload).is_err() {
             return Err(BrowserError::Transport("CDP writer task closed".into()));
@@ -374,5 +389,70 @@ mod tests {
             message = rx.recv() => assert!(message.is_some()),
         }
         assert!(client.pending.try_lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stealth_policy_blocks_case_whitespace_and_send_message_to_target() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = CdpClient {
+            next_id: AtomicU64::new(1),
+            tx,
+            pending: Default::default(),
+            events: broadcast::channel(1).0,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+
+        let cases = [
+            (" runtime.enable ", None),
+            ("CONSOLE.ENABLE", None),
+            ("  page.bringToFront\t", None),
+            ("target.activateTarget", None),
+            (
+                "Target.sendMessageToTarget",
+                Some(serde_json::json!({
+                    "targetId": "t1",
+                    "message": r#"{"id":1,"method":"Runtime.enable"}"#,
+                })),
+            ),
+            ("  target.sendmessagetotarget ", None),
+        ];
+
+        for (method, params) in cases {
+            assert!(matches!(
+                CdpClient::check_stealth_policy(method),
+                Err(BrowserError::StealthPolicyBlocked(_))
+            ));
+            let err = client.send(method, params, None).await.unwrap_err();
+            assert!(
+                matches!(err, BrowserError::StealthPolicyBlocked(_)),
+                "expected StealthPolicyBlocked for {method:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_close_frame_immediately_fails_pending_request() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // Wait for incoming command, then send a Close frame without replying.
+            let _ = ws.next().await;
+            let _ = ws.send(Message::Close(None)).await;
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.send("Page.getFrameTree", None, Some("s")),
+        )
+        .await
+        .expect("pending command must fail promptly on Close frame");
+        assert!(matches!(res, Err(BrowserError::Transport(_))));
+        assert!(!client.is_alive());
     }
 }

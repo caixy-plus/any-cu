@@ -1,10 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anycu_core::{Rect, UiNode, UiTree};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::transport::{BrowserError, CdpClient};
+
+const MAX_AX_DEPTH: usize = 40;
+const MAX_AX_OUTPUT_NODES: usize = 2500;
+const MAX_AX_VISITED_NODES: usize = 10_000;
 
 #[derive(Debug, Deserialize)]
 struct AxTreeResponse {
@@ -81,31 +85,39 @@ pub fn build_tree_from_ax_json(
     }
 
     let mut counter = 1usize;
+    let mut visited = HashSet::new();
     let mut roots = Vec::new();
-    for rid in root_ids {
-        convert_node(&rid, &by_id, &mut counter, &mut roots, 0);
+    for rid in &root_ids {
+        convert_node(rid, &by_id, &mut visited, &mut counter, &mut roots, 0);
     }
 
     Ok(UiTree { title, url, roots })
 }
 
-fn convert_node(
+fn convert_node<'a>(
     node_id: &str,
-    by_id: &HashMap<String, RawAxNode>,
+    by_id: &'a HashMap<String, RawAxNode>,
+    visited: &mut HashSet<&'a str>,
     counter: &mut usize,
     out: &mut Vec<UiNode>,
     depth: usize,
 ) {
-    if depth > 40 || *counter > 2500 {
+    if depth > MAX_AX_DEPTH
+        || *counter > MAX_AX_OUTPUT_NODES
+        || visited.len() >= MAX_AX_VISITED_NODES
+    {
         return;
     }
-    let Some(raw) = by_id.get(node_id) else {
+    let Some((key, raw)) = by_id.get_key_value(node_id) else {
         return;
     };
+    if !visited.insert(key.as_str()) {
+        return;
+    }
 
     let mut children = Vec::new();
     for cid in &raw.child_ids {
-        convert_node(cid, by_id, counter, &mut children, depth + 1);
+        convert_node(cid, by_id, visited, counter, &mut children, depth + 1);
     }
 
     let role = raw
@@ -177,18 +189,18 @@ fn parse_box_model_rect(res: &serde_json::Value) -> Result<Rect, BrowserError> {
     if content.len() < 8 {
         return Err(BrowserError::InvalidResponse("invalid quad length".into()));
     }
-    let xs = [
-        content[0].as_f64().unwrap_or(0.0),
-        content[2].as_f64().unwrap_or(0.0),
-        content[4].as_f64().unwrap_or(0.0),
-        content[6].as_f64().unwrap_or(0.0),
-    ];
-    let ys = [
-        content[1].as_f64().unwrap_or(0.0),
-        content[3].as_f64().unwrap_or(0.0),
-        content[5].as_f64().unwrap_or(0.0),
-        content[7].as_f64().unwrap_or(0.0),
-    ];
+    let coord = |idx: usize| -> Result<f64, BrowserError> {
+        content[idx]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| {
+                BrowserError::InvalidResponse(format!(
+                    "invalid non-finite or non-numeric quad coordinate at index {idx}"
+                ))
+            })
+    };
+    let xs = [coord(0)?, coord(2)?, coord(4)?, coord(6)?];
+    let ys = [coord(1)?, coord(3)?, coord(5)?, coord(7)?];
     let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
     let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
     let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
@@ -242,4 +254,53 @@ pub async fn get_dom_box_rect(
         )
         .await?;
     parse_box_model_rect(&res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ax_tree_with_cycle_terminates_without_overflow_or_duplication() {
+        let raw = json!({
+            "nodes": [
+                {
+                    "nodeId": "root",
+                    "role": { "value": "RootWebArea" },
+                    "name": { "value": "CyclePage" },
+                    "childIds": ["a"]
+                },
+                {
+                    "nodeId": "a",
+                    "role": { "value": "group" },
+                    "name": { "value": "A" },
+                    "childIds": ["b"]
+                },
+                {
+                    "nodeId": "b",
+                    "role": { "value": "button" },
+                    "name": { "value": "B" },
+                    "childIds": ["a", "b"]
+                }
+            ]
+        });
+
+        let tree = build_tree_from_ax_json("CyclePage".into(), None, raw).unwrap();
+        let flat = tree.flatten();
+        assert_eq!(flat.len(), 3);
+    }
+
+    #[test]
+    fn parse_box_model_rect_rejects_non_numeric_quad_coords() {
+        let bad = json!({
+            "model": {
+                "content": [10.0, "bad", 30.0, 20.0, 30.0, 40.0, 10.0, 40.0]
+            }
+        });
+        assert!(matches!(
+            parse_box_model_rect(&bad),
+            Err(BrowserError::InvalidResponse(_))
+        ));
+    }
 }

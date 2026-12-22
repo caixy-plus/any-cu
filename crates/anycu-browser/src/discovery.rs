@@ -215,10 +215,11 @@ impl BrowserDiscovery {
         {
             let needle = format!("--user-data-dir={}", profile.display());
             let own_pid = std::process::id() as i32;
+            let pattern = format!("{}( |$)", regex_escape(&needle));
             let Ok(out) = std::process::Command::new("pgrep")
                 .arg("-f")
                 .arg("--")
-                .arg(regex_escape(&needle))
+                .arg(pattern)
                 .output()
             else {
                 return 0;
@@ -300,13 +301,49 @@ impl BrowserDiscovery {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        // SAFETY: `pre_exec` runs in the forked child before `exec`; only async-signal-safe `dup2` is called.
+        // SAFETY: `pre_exec` runs in the forked child before `exec`; only async-signal-safe
+        // libc calls (`fcntl`, `dup2`, `close`) are used.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::dup2(child_cmd_read_fd, 3) < 0 {
+                let mut src_cmd_read = child_cmd_read_fd;
+                let mut src_evt_write = child_evt_write_fd;
+
+                // Relocate any source fd already occupying 3 or 4 to >= 5 first so
+                // subsequent `dup2` calls cannot clobber the other pipe end.
+                if src_cmd_read == 3 || src_cmd_read == 4 {
+                    let relocated = libc::fcntl(src_cmd_read, libc::F_DUPFD_CLOEXEC, 5);
+                    if relocated < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    src_cmd_read = relocated;
+                }
+                if src_evt_write == 3 || src_evt_write == 4 {
+                    let relocated = libc::fcntl(src_evt_write, libc::F_DUPFD_CLOEXEC, 5);
+                    if relocated < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    src_evt_write = relocated;
+                }
+
+                if libc::dup2(src_cmd_read, 3) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::dup2(child_evt_write_fd, 4) < 0 {
+                if libc::dup2(src_evt_write, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+
+                if src_cmd_read != child_cmd_read_fd {
+                    libc::close(src_cmd_read);
+                }
+                if src_evt_write != child_evt_write_fd {
+                    libc::close(src_evt_write);
+                }
+
+                // Explicitly ensure fds 3 and 4 do not carry FD_CLOEXEC across `exec`.
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(4, libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -341,7 +378,10 @@ impl BrowserDiscovery {
         executable: &Path,
         profile: PathBuf,
     ) -> Result<LaunchedBrowser, BrowserError> {
-        let child = Command::new(executable)
+        let port_file = profile.join("DevToolsActivePort");
+        let _ = std::fs::remove_file(&port_file);
+
+        let mut child = Command::new(executable)
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--no-first-run")
@@ -349,30 +389,27 @@ impl BrowserDiscovery {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| BrowserError::Transport(format!("failed to spawn browser: {e}")))?;
 
-        let port_file = profile.join("DevToolsActivePort");
         for _ in 0..40 {
-            if let Ok(raw) = std::fs::read_to_string(&port_file) {
-                let mut lines = raw.lines();
-                if let (Some(port_str), Some(path)) = (lines.next(), lines.next())
-                    && let Ok(port) = port_str.trim().parse::<u16>()
-                {
-                    let ws_url = format!("ws://127.0.0.1:{port}{}", path.trim());
-                    if let Ok(client) = CdpClient::connect_ws(&ws_url).await {
-                        return Ok(LaunchedBrowser {
-                            client,
-                            mode: LaunchMode::StealthPipeProfile,
-                            child: Some(child),
-                            profile_dir: Some(profile),
-                        });
-                    }
+            if let Ok(Some((port, ws_path))) = read_active_port_file(&port_file) {
+                let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+                if let Ok(client) = CdpClient::connect_ws(&ws_url).await {
+                    return Ok(LaunchedBrowser {
+                        client,
+                        mode: LaunchMode::StealthPipeProfile,
+                        child: Some(child),
+                        profile_dir: Some(profile),
+                    });
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         Err(BrowserError::Timeout)
     }
 
@@ -497,6 +534,18 @@ fn create_cloexec_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd),
         return Err(BrowserError::Transport(
             std::io::Error::last_os_error().to_string(),
         ));
+    }
+    for fd in fds {
+        // SAFETY: `fd` is a newly created descriptor returned by `libc::pipe`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Both descriptors are valid and not yet wrapped in `OwnedFd`.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(BrowserError::Transport(err.to_string()));
+        }
     }
     // SAFETY: Both descriptors returned by `pipe` are newly created and owned.
     Ok(unsafe {

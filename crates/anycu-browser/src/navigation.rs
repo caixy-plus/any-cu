@@ -109,10 +109,13 @@ async fn network_idle(
 ) -> Result<String, BrowserError> {
     let mut loader = expected.map(str::to_owned);
     loop {
-        let e = events
-            .recv()
-            .await
-            .map_err(|e| BrowserError::Transport(e.to_string()))?;
+        let e = match events.recv().await {
+            Ok(ev) => ev,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err(BrowserError::Transport("CDP event stream closed".into()));
+            }
+        };
         if e.session_id.as_deref() != Some(session) || e.params["frameId"] != frame["id"] {
             continue;
         }

@@ -207,68 +207,72 @@ impl BrowserManager {
             }
         }
 
-        let (notify, last_error, wait_budget) = {
-            let mut pending = self.pending_native_ws.lock().await;
-            if let Some(ref p) = *pending
-                && p.ws_url == ws_url
-                && p.started_at.elapsed() < Duration::from_secs(120)
-            {
-                (
-                    Arc::clone(&p.notify),
-                    Arc::clone(&p.last_error),
-                    quick_wait.min(Duration::from_millis(300)),
-                )
-            } else {
-                let notify = Arc::new(Notify::new());
-                let last_error = Arc::new(Mutex::new(None));
-                *pending = Some(PendingNativeConnect {
-                    ws_url: ws_url.to_string(),
-                    started_at: Instant::now(),
-                    notify: Arc::clone(&notify),
-                    last_error: Arc::clone(&last_error),
-                });
+        let mut pending = self.pending_native_ws.lock().await;
+        let (notify, last_error, wait_budget) = if let Some(ref p) = *pending
+            && p.ws_url == ws_url
+            && p.started_at.elapsed() < Duration::from_secs(120)
+        {
+            (
+                Arc::clone(&p.notify),
+                Arc::clone(&p.last_error),
+                quick_wait.min(Duration::from_millis(300)),
+            )
+        } else {
+            let notify = Arc::new(Notify::new());
+            let last_error = Arc::new(Mutex::new(None));
+            *pending = Some(PendingNativeConnect {
+                ws_url: ws_url.to_string(),
+                started_at: Instant::now(),
+                notify: Arc::clone(&notify),
+                last_error: Arc::clone(&last_error),
+            });
 
-                let browsers_arc = Arc::clone(&self.browsers);
-                let pending_arc = Arc::clone(&self.pending_native_ws);
-                let notify_task = Arc::clone(&notify);
-                let err_task = Arc::clone(&last_error);
-                let ws_owned = ws_url.to_string();
+            let browsers_arc = Arc::clone(&self.browsers);
+            let pending_arc = Arc::clone(&self.pending_native_ws);
+            let notify_task = Arc::clone(&notify);
+            let err_task = Arc::clone(&last_error);
+            let ws_owned = ws_url.to_string();
 
-                tokio::spawn(async move {
-                    let res =
-                        CdpClient::connect_ws_with_timeout(&ws_owned, Duration::from_secs(120))
-                            .await;
-                    match res {
-                        Ok(client) => {
-                            let mut guard = browsers_arc.lock().await;
-                            guard.retain(|b| {
-                                b.mode != LaunchMode::NativeRealProfile && b.client.is_alive()
-                            });
-                            guard.push(ConnectedBrowser {
-                                browser_id: "chrome-native".to_string(),
-                                mode: LaunchMode::NativeRealProfile,
-                                client,
-                                _child: None,
-                                tab_sessions: HashMap::new(),
-                                isolated_worlds: HashMap::new(),
-                            });
-                        }
-                        Err(e) => {
-                            *err_task.lock().await = Some(e.to_string());
-                        }
+            tokio::spawn(async move {
+                let res =
+                    CdpClient::connect_ws_with_timeout(&ws_owned, Duration::from_secs(120)).await;
+                match res {
+                    Ok(client) => {
+                        let mut guard = browsers_arc.lock().await;
+                        guard.retain(|b| {
+                            b.mode != LaunchMode::NativeRealProfile && b.client.is_alive()
+                        });
+                        guard.push(ConnectedBrowser {
+                            browser_id: "chrome-native".to_string(),
+                            mode: LaunchMode::NativeRealProfile,
+                            client,
+                            _child: None,
+                            tab_sessions: HashMap::new(),
+                            isolated_worlds: HashMap::new(),
+                        });
                     }
-                    let mut pg = pending_arc.lock().await;
-                    if pg.as_ref().is_some_and(|p| p.ws_url == ws_owned) {
-                        *pg = None;
+                    Err(e) => {
+                        *err_task.lock().await = Some(e.to_string());
                     }
-                    notify_task.notify_waiters();
-                });
+                }
+                let mut pg = pending_arc.lock().await;
+                if pg
+                    .as_ref()
+                    .is_some_and(|p| p.ws_url == ws_owned && Arc::ptr_eq(&p.notify, &notify_task))
+                {
+                    *pg = None;
+                }
+                notify_task.notify_waiters();
+            });
 
-                (notify, last_error, quick_wait)
-            }
+            (notify, last_error, quick_wait)
         };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        drop(pending);
 
-        let _ = tokio::time::timeout(wait_budget, notify.notified()).await;
+        let _ = tokio::time::timeout(wait_budget, notified).await;
 
         {
             let guard = self.browsers.lock().await;
@@ -467,26 +471,28 @@ impl BrowserManager {
         tab_id: &str,
     ) -> Result<(Arc<CdpClient>, String), BrowserError> {
         self.prune_dead().await;
-        let mut guard = self.browsers.lock().await;
-        let Some(browser) = guard.iter_mut().find(|b| b.browser_id == browser_id) else {
-            if browser_id == "chrome-native"
-                && self
-                    .native_user_disconnected
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(BrowserError::DisconnectedByUser);
+        let client = {
+            let guard = self.browsers.lock().await;
+            let Some(browser) = guard.iter().find(|b| b.browser_id == browser_id) else {
+                if browser_id == "chrome-native"
+                    && self
+                        .native_user_disconnected
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(BrowserError::DisconnectedByUser);
+                }
+                return Err(BrowserError::NotFound(format!(
+                    "browser '{browser_id}' not connected"
+                )));
+            };
+
+            if let Some(session) = browser.tab_sessions.get(tab_id) {
+                return Ok((browser.client.clone(), session.clone()));
             }
-            return Err(BrowserError::NotFound(format!(
-                "browser '{browser_id}' not connected"
-            )));
+            browser.client.clone()
         };
 
-        if let Some(session) = browser.tab_sessions.get(tab_id) {
-            return Ok((browser.client.clone(), session.clone()));
-        }
-
-        let res = browser
-            .client
+        let res = client
             .send(
                 "Target.attachToTarget",
                 Some(json!({ "targetId": tab_id, "flatten": true })),
@@ -500,23 +506,45 @@ impl BrowserManager {
             .to_string();
 
         // Enable only passive Page/DOM/Accessibility domains; never Runtime.enable or Console.enable.
-        let _ = browser
-            .client
-            .send("Page.enable", None, Some(&session_id))
-            .await;
-        let _ = browser
-            .client
-            .send("DOM.enable", None, Some(&session_id))
-            .await;
-        let _ = browser
-            .client
+        let _ = client.send("Page.enable", None, Some(&session_id)).await;
+        let _ = client.send("DOM.enable", None, Some(&session_id)).await;
+        let _ = client
             .send("Accessibility.enable", None, Some(&session_id))
             .await;
 
-        browser
-            .tab_sessions
-            .insert(tab_id.to_string(), session_id.clone());
-        Ok((browser.client.clone(), session_id))
+        let winner = {
+            let mut guard = self.browsers.lock().await;
+            let Some(browser) = guard
+                .iter_mut()
+                .find(|b| b.browser_id == browser_id && Arc::ptr_eq(&b.client, &client))
+            else {
+                return Err(BrowserError::NotFound(format!(
+                    "browser '{browser_id}' disconnected while attaching"
+                )));
+            };
+            if let Some(existing) = browser.tab_sessions.get(tab_id) {
+                Ok(existing.clone())
+            } else {
+                browser
+                    .tab_sessions
+                    .insert(tab_id.to_string(), session_id.clone());
+                Err(session_id.clone())
+            }
+        };
+
+        match winner {
+            Ok(existing) => {
+                let _ = client
+                    .send(
+                        "Target.detachFromTarget",
+                        Some(json!({ "sessionId": session_id })),
+                        None,
+                    )
+                    .await;
+                Ok((client, existing))
+            }
+            Err(inserted) => Ok((client, inserted)),
+        }
     }
 
     async fn invalidate_tab_world(&self, browser_id: &str, tab_id: &str) {
@@ -851,8 +879,8 @@ impl BrowserManager {
                             pt.x,
                             pt.y,
                             MouseButton::Left,
-                            30,
                             1,
+                            30,
                         )
                         .await?;
                     }
@@ -1116,17 +1144,28 @@ impl BrowserManager {
             BrowserTabAction::Close {
                 target: TargetId::BrowserTab { browser_id, tab_id },
             } => {
-                let mut guard = self.browsers.lock().await;
-                let browser = guard
-                    .iter_mut()
-                    .find(|b| b.browser_id == *browser_id)
-                    .ok_or_else(|| BrowserError::NotFound("browser not connected".into()))?;
-                browser.tab_sessions.remove(tab_id);
-                browser.isolated_worlds.remove(tab_id);
-                browser
-                    .client
+                let client = {
+                    let guard = self.browsers.lock().await;
+                    guard
+                        .iter()
+                        .find(|b| b.browser_id == *browser_id)
+                        .map(|b| Arc::clone(&b.client))
+                        .ok_or_else(|| BrowserError::NotFound("browser not connected".into()))?
+                };
+                let res = client
                     .send("Target.closeTarget", Some(json!({ "targetId": tab_id })), None)
-                    .await?;
+                    .await;
+                {
+                    let mut guard = self.browsers.lock().await;
+                    if let Some(browser) = guard
+                        .iter_mut()
+                        .find(|b| b.browser_id == *browser_id && Arc::ptr_eq(&b.client, &client))
+                    {
+                        browser.tab_sessions.remove(tab_id);
+                        browser.isolated_worlds.remove(tab_id);
+                    }
+                }
+                res?;
                 Ok(None)
             }
             BrowserTabAction::HandleDialog {
@@ -1182,19 +1221,26 @@ impl BrowserManager {
                 method,
                 params,
             } => {
+                let trimmed = method.trim();
+                CdpClient::check_stealth_policy(trimmed)?;
                 let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
-                if matches!(method.as_str(), "Page.navigate" | "Page.reload") {
+                if trimmed.eq_ignore_ascii_case("Page.navigate")
+                    || trimmed.eq_ignore_ascii_case("Page.reload")
+                    || trimmed.eq_ignore_ascii_case("Page.navigateToHistoryEntry")
+                    || trimmed.eq_ignore_ascii_case("Page.setDocumentContent")
+                {
                     self.invalidate_tab_world(browser_id, tab_id).await;
                 }
-                let is_browser_level =
-                    method.starts_with("Browser.") || method.starts_with("Target.");
+                let is_browser_level = trimmed.split_once('.').is_some_and(|(domain, _)| {
+                    domain.eq_ignore_ascii_case("Browser") || domain.eq_ignore_ascii_case("Target")
+                });
                 let target_session = if is_browser_level {
                     None
                 } else {
                     Some(session.as_str())
                 };
                 let res = client
-                    .send(method, params.clone(), target_session)
+                    .send(trimmed, params.clone(), target_session)
                     .await?;
                 Ok(Some(res))
             }
@@ -1208,31 +1254,50 @@ impl BrowserManager {
                 let _ = self.session_for_tab(browser_id, tab_id).await?;
                 let deadline =
                     Instant::now() + Duration::from_millis(timeout_ms.unwrap_or(10_000).min(45_000));
+                let check_js = format!(
+                    "(() => {{
+                        const bodyText = document.body ? document.body.innerText : '';
+                        const wantText = {want_text};
+                        const goneText = {gone_text};
+                        const sel = {sel};
+                        if (wantText !== null && !bodyText.includes(wantText)) return false;
+                        if (goneText !== null && bodyText.includes(goneText)) return false;
+                        if (sel !== null && !document.querySelector(sel)) return false;
+                        return true;
+                    }})()",
+                    want_text = serde_json::to_string(text).unwrap_or("null".into()),
+                    gone_text = serde_json::to_string(text_gone).unwrap_or("null".into()),
+                    sel = serde_json::to_string(selector).unwrap_or("null".into()),
+                );
                 loop {
-                    let check_js = format!(
-                        "(() => {{
-                            const bodyText = document.body ? document.body.innerText : '';
-                            const wantText = {want_text};
-                            const goneText = {gone_text};
-                            const sel = {sel};
-                            if (wantText !== null && !bodyText.includes(wantText)) return false;
-                            if (goneText !== null && bodyText.includes(goneText)) return false;
-                            if (sel !== null && !document.querySelector(sel)) return false;
-                            return true;
-                        }})()",
-                        want_text = serde_json::to_string(text).unwrap_or("null".into()),
-                        gone_text = serde_json::to_string(text_gone).unwrap_or("null".into()),
-                        sel = serde_json::to_string(selector).unwrap_or("null".into()),
-                    );
-                    if let Ok(Value::Bool(true)) =
-                        self.eval_in_tab_world(browser_id, tab_id, &check_js).await
-                    {
-                        return Ok(Some(json!({ "ok": true, "timed_out": false })));
-                    }
-                    if Instant::now() >= deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         return Ok(Some(json!({ "ok": false, "timed_out": true })));
                     }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    match tokio::time::timeout(
+                        remaining,
+                        self.eval_in_tab_world(browser_id, tab_id, &check_js),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Value::Bool(true))) => {
+                            return Ok(Some(json!({ "ok": true, "timed_out": false })));
+                        }
+                        Ok(Ok(_)) => {}
+                        Err(_) | Ok(Err(BrowserError::Timeout)) => {
+                            return Ok(Some(json!({ "ok": false, "timed_out": true })));
+                        }
+                        Ok(Err(BrowserError::Protocol { code: -32000, message }))
+                            if !message.starts_with("JS exception:")
+                                && (message.contains("Cannot find context")
+                                    || message.contains("Execution context")) => {}
+                        Ok(Err(err)) => return Err(err),
+                    }
+                    let remaining_after = deadline.saturating_duration_since(Instant::now());
+                    if remaining_after.is_zero() {
+                        return Ok(Some(json!({ "ok": false, "timed_out": true })));
+                    }
+                    tokio::time::sleep(Duration::from_millis(120).min(remaining_after)).await;
                 }
             }
             _ => Err(BrowserError::InvalidResponse(
@@ -1773,5 +1838,83 @@ mod tests {
         assert!(receipt.ok);
         let calls = seen.lock().await.clone();
         assert_eq!(calls, vec!["DOM.focus", "Input.insertText"]);
+    }
+
+    #[tokio::test]
+    async fn browser_paste_without_backend_node_id_dispatches_single_click() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let events_srv = Arc::clone(&events);
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap().to_string();
+                let event_type = v
+                    .pointer("/params/type")
+                    .and_then(|t| t.as_str())
+                    .map(ToString::to_string);
+                events_srv.lock().await.push((method, event_type));
+                ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let mgr = BrowserManager::new();
+        let mut sessions = HashMap::new();
+        sessions.insert("tab-1".into(), "sess-1".into());
+        mgr.browsers.lock().await.push(ConnectedBrowser {
+            browser_id: "chrome-stealth".into(),
+            mode: LaunchMode::StealthPipeProfile,
+            client,
+            _child: None,
+            tab_sessions: sessions,
+            isolated_worlds: HashMap::new(),
+        });
+
+        let receipt = mgr
+            .execute_action(
+                &ActionRequest::Paste {
+                    target: TargetId::BrowserTab {
+                        browser_id: "chrome-stealth".into(),
+                        tab_id: "tab-1".into(),
+                    },
+                    locator: Some(TargetLocator::Coords {
+                        x: 120.0,
+                        y: 64.0,
+                        screenshot_id: anycu_core::ScreenshotId("shot-1".into()),
+                    }),
+                    text: "single click paste".into(),
+                    format: anycu_core::PasteFormat::Text,
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(receipt.ok);
+
+        let recorded = events.lock().await.clone();
+        let pressed = recorded
+            .iter()
+            .filter(|(m, t)| m == "Input.dispatchMouseEvent" && t.as_deref() == Some("mousePressed"))
+            .count();
+        let released = recorded
+            .iter()
+            .filter(|(m, t)| m == "Input.dispatchMouseEvent" && t.as_deref() == Some("mouseReleased"))
+            .count();
+        assert_eq!(pressed, 1, "expected exactly 1 mousePressed, got {recorded:?}");
+        assert_eq!(released, 1, "expected exactly 1 mouseReleased, got {recorded:?}");
+        assert_eq!(
+            recorded.last().map(|(m, _)| m.as_str()),
+            Some("Input.insertText")
+        );
     }
 }
