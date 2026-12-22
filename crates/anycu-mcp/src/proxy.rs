@@ -100,6 +100,21 @@ fn open_daemon_startup_stderr() -> Stdio {
     Stdio::null()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_daemon_bundle(
+    current_exe: &Path,
+    installed_bundle: &Path,
+    use_current_exe_override: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(bundle) = anycu_daemon::updater::canonical_macos_app_bundle(current_exe) {
+        return Some(bundle);
+    }
+    if !use_current_exe_override && installed_bundle.join("Contents/MacOS/anycu").is_file() {
+        return Some(installed_bundle.to_path_buf());
+    }
+    None
+}
+
 pub(crate) async fn ensure_daemon_running() -> bool {
     if ping_daemon(None).await {
         return true;
@@ -114,18 +129,50 @@ pub(crate) async fn ensure_daemon_running() -> bool {
         return false;
     };
 
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--background")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(open_daemon_startup_stderr());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Err(e) = cmd.spawn() {
+    #[cfg(target_os = "macos")]
+    let spawn_res = {
+        let installed_bundle = std::env::var_os("ANYCU_APP_DEST")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/Applications/anyCu.app"));
+        let use_current_exe = std::env::var_os("ANYCU_DAEMON_USE_CURRENT_EXE").is_some();
+        if let Some(bundle) =
+            resolve_macos_daemon_bundle(&exe, &installed_bundle, use_current_exe)
+        {
+            std::process::Command::new("open")
+                .args(["-g", "-a"])
+                .arg(&bundle)
+                .args(["--args", "--background"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        } else {
+            std::process::Command::new(exe)
+                .arg("--background")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(open_daemon_startup_stderr())
+                .spawn()
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let spawn_res = {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--background")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(open_daemon_startup_stderr());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+    };
+
+    if let Err(e) = spawn_res {
         tracing::warn!("failed to spawn anyCu daemon --background: {e}");
         return false;
     }
@@ -191,6 +238,32 @@ mod tests {
         let err = open_bounded_startup_log(&link, 64).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep-me\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_macos_daemon_bundle_prefers_signed_app_over_bare_binary() {
+        let dir = std::env::temp_dir().join(format!("anycu-proxy-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let installed = dir.join("anyCu.app");
+        let installed_bin = installed.join("Contents").join("MacOS").join("anycu");
+        std::fs::create_dir_all(installed_bin.parent().unwrap()).unwrap();
+        std::fs::write(&installed_bin, b"stub").unwrap();
+
+        let bare = dir.join("target").join("release").join("anycu");
+        assert_eq!(
+            resolve_macos_daemon_bundle(&bare, &installed, false).as_deref(),
+            Some(installed.as_path())
+        );
+        assert_eq!(resolve_macos_daemon_bundle(&bare, &installed, true), None);
+        assert_eq!(
+            resolve_macos_daemon_bundle(&installed_bin, &installed, true).as_deref(),
+            Some(installed.as_path())
+        );
+
+        let missing = dir.join("Missing.app");
+        assert_eq!(resolve_macos_daemon_bundle(&bare, &missing, false), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

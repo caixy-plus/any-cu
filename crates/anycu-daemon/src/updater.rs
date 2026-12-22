@@ -75,6 +75,140 @@ struct GithubAssetDto {
     digest: Option<String>,
 }
 
+/// Returns the enclosing `.app` bundle root when `exe` is `<bundle>/Contents/MacOS/<binary>`.
+pub fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let is_app = bundle_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    is_app.then(|| bundle_dir.to_path_buf())
+}
+
+/// Resolves the canonical `.app` path for a running executable, mapping a swapped-out
+/// `.anyCu.app.bak.<pid>` bundle back to its sibling `anyCu.app` when present.
+pub fn canonical_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    if let Some(bundle) = macos_app_bundle_root(exe) {
+        return Some(bundle);
+    }
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    let is_backup = bundle
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with(".anyCu.app.bak."));
+    if is_backup && let Some(parent) = bundle.parent() {
+        let canonical = parent.join("anyCu.app");
+        if canonical.is_dir() {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodesignIdentity {
+    pub identifier: Option<String>,
+    pub team_id: Option<String>,
+    pub developer_id_authority: bool,
+}
+
+/// Parses `Identifier`, `TeamIdentifier`, and `Authority` fields from `codesign -dvv` output.
+pub fn parse_codesign_identity(codesign_dvv_output: &str) -> CodesignIdentity {
+    let mut id = CodesignIdentity::default();
+    for line in codesign_dvv_output.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("Identifier=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                id.identifier = Some(v.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("TeamIdentifier=") {
+            let v = val.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("not set") {
+                id.team_id = Some(v.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("Authority=")
+            && val.trim().starts_with("Developer ID Application:")
+        {
+            id.developer_id_authority = true;
+        }
+    }
+    id
+}
+
+/// Verifies that a candidate macOS `.app` bundle carries a valid Developer ID signature for
+/// `com.anycu.app` matching the current bundle's TeamIdentifier so TCC permissions persist.
+pub fn verify_macos_bundle_identity_match(
+    current: &CodesignIdentity,
+    candidate: &CodesignIdentity,
+) -> Result<(), String> {
+    if !candidate.developer_id_authority {
+        return Err(
+            "refusing update: candidate app is not signed with a Developer ID Application certificate"
+                .into(),
+        );
+    }
+    if candidate.identifier.as_deref() != Some("com.anycu.app") {
+        return Err(format!(
+            "refusing update: unexpected bundle identifier {:?} (expected com.anycu.app)",
+            candidate.identifier
+        ));
+    }
+    let Some(cand_team) = candidate.team_id.as_deref() else {
+        return Err("refusing update: candidate app is missing TeamIdentifier".into());
+    };
+    if let Some(cur_id) = current.identifier.as_deref()
+        && cur_id != "com.anycu.app"
+    {
+        return Err(format!(
+            "refusing update: current bundle identifier '{cur_id}' != 'com.anycu.app'"
+        ));
+    }
+    if let Some(cur_team) = current.team_id.as_deref()
+        && cur_team != cand_team
+    {
+        return Err(format!(
+            "refusing update: candidate TeamIdentifier '{cand_team}' differs from installed '{cur_team}' (would reset macOS TCC permissions)"
+        ));
+    }
+    Ok(())
+}
+
+fn select_release_asset<'a>(
+    assets: &'a [GithubAssetDto],
+    os: &str,
+    arch: &str,
+    prefer_macos_dmg: bool,
+) -> Option<&'a GithubAssetDto> {
+    if os == "macos" && arch == "aarch64" && prefer_macos_dmg {
+        return assets.iter().find(|a| {
+            let lc = a.name.to_ascii_lowercase();
+            lc.starts_with("anycu-") && lc.ends_with("-macos-arm64.dmg")
+        });
+    }
+    let suffix = expected_platform_target(os, arch).map(|(plat, ext)| format!("-{plat}.{ext}"))?;
+    assets.iter().find(|a| {
+        let lc = a.name.to_ascii_lowercase();
+        lc.starts_with("anycu-") && lc.ends_with(&suffix)
+    })
+}
+
 /// Maps `(std::env::consts::OS, std::env::consts::ARCH)` to the release archive platform label
 /// and archive extension produced by `.github/workflows/release.yml`.
 pub fn expected_platform_target(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
@@ -345,6 +479,156 @@ pub fn extract_binary_from_targz(
     Err("tar.gz release archives are only used on Unix platforms".into())
 }
 
+#[cfg(target_os = "macos")]
+fn install_macos_dmg_bundle(current_app: &Path, dmg_bytes: &[u8]) -> Result<PathBuf, String> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct DmgMountGuard(PathBuf);
+    impl Drop for DmgMountGuard {
+        fn drop(&mut self) {
+            let ok = std::process::Command::new("hdiutil")
+                .args(["detach", "-quiet"])
+                .arg(&self.0)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                let _ = std::process::Command::new("hdiutil")
+                    .args(["detach", "-force", "-quiet"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+    }
+
+    let app_parent = current_app
+        .parent()
+        .ok_or_else(|| format!("cannot determine parent directory of {}", current_app.display()))?;
+    let work_dir = create_exclusive_temp_dir()?;
+    let _temp_guard = TempDirGuard(work_dir.clone());
+
+    let dmg_path = work_dir.join("update.dmg");
+    fs::write(&dmg_path, dmg_bytes).map_err(|e| format!("write update dmg failed: {e}"))?;
+    let mount_dir = work_dir.join("mnt");
+    fs::create_dir(&mount_dir).map_err(|e| format!("create mount dir failed: {e}"))?;
+
+    let attach = std::process::Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(&dmg_path)
+        .output()
+        .map_err(|e| format!("failed to run hdiutil attach: {e}"))?;
+    if !attach.status.success() {
+        return Err(format!(
+            "hdiutil attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr).trim()
+        ));
+    }
+    let _mount_guard = DmgMountGuard(mount_dir.clone());
+
+    let candidate_app = mount_dir.join("anyCu.app");
+    let meta = fs::symlink_metadata(&candidate_app)
+        .map_err(|e| format!("anyCu.app missing in update dmg: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("refusing update: anyCu.app inside dmg is not a real directory".into());
+    }
+
+    let verify = std::process::Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&candidate_app)
+        .output()
+        .map_err(|e| format!("failed to run codesign --verify: {e}"))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "refusing update: candidate app failed codesign verification: {}",
+            String::from_utf8_lossy(&verify.stderr).trim()
+        ));
+    }
+
+    let cand_info = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(&candidate_app)
+        .output()
+        .map_err(|e| format!("failed to inspect candidate signature: {e}"))?;
+    if !cand_info.status.success() {
+        return Err(format!(
+            "refusing update: failed to read candidate codesign identity: {}",
+            String::from_utf8_lossy(&cand_info.stderr).trim()
+        ));
+    }
+    let cand_id = parse_codesign_identity(&String::from_utf8_lossy(&cand_info.stderr));
+
+    let cur_id = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(current_app)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_codesign_identity(&String::from_utf8_lossy(&o.stderr)))
+        .unwrap_or_default();
+
+    verify_macos_bundle_identity_match(&cur_id, &cand_id)?;
+
+    let staged_app = app_parent.join(format!(".anyCu.app.new.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staged_app);
+    let ditto = std::process::Command::new("ditto")
+        .arg(&candidate_app)
+        .arg(&staged_app)
+        .output()
+        .map_err(|e| format!("failed to run ditto: {e}"))?;
+    if !ditto.status.success() {
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err(format!(
+            "failed to copy updated app bundle: {}",
+            String::from_utf8_lossy(&ditto.stderr).trim()
+        ));
+    }
+
+    let verify_staged = std::process::Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&staged_app)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&staged_app);
+            format!("failed to verify staged app bundle: {e}")
+        })?;
+    if !verify_staged.status.success() {
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err(format!(
+            "refusing update: staged app failed codesign verification: {}",
+            String::from_utf8_lossy(&verify_staged.stderr).trim()
+        ));
+    }
+
+    let backup_app = app_parent.join(format!(".anyCu.app.bak.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&backup_app);
+    if current_app.exists()
+        && let Err(e) = fs::rename(current_app, &backup_app)
+    {
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err(format!(
+            "failed to move current app bundle to backup {}: {e}",
+            backup_app.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&staged_app, current_app) {
+        let _ = fs::remove_dir_all(&staged_app);
+        if backup_app.exists() {
+            let _ = fs::rename(&backup_app, current_app);
+        }
+        return Err(format!(
+            "failed to install updated app bundle at {}: {e}",
+            current_app.display()
+        ));
+    }
+    let _ = fs::remove_dir_all(&backup_app);
+    Ok(current_app.to_path_buf())
+}
+
 /// Atomically installs `new_binary` over `current_exe`, using a `.old` rename dance on Windows
 /// so a running executable can be safely replaced without locking errors.
 pub fn install_binary_safely(current_exe: &Path, new_binary: &[u8]) -> Result<PathBuf, String> {
@@ -578,15 +862,17 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(CURRENT_VERSION, &release.tag_name).unwrap_or(false);
 
-    let platform_suffix = expected_platform_target(std::env::consts::OS, std::env::consts::ARCH)
-        .map(|(plat, ext)| format!("-{plat}.{ext}"));
-
-    let matched_asset = platform_suffix.as_ref().and_then(|suffix| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name.starts_with("anycu-") && a.name.ends_with(suffix))
-    });
+    let prefer_macos_dmg = cfg!(target_os = "macos")
+        && std::env::current_exe()
+            .ok()
+            .and_then(|p| macos_app_bundle_root(&p))
+            .is_some();
+    let matched_asset = select_release_asset(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        prefer_macos_dmg,
+    );
 
     let checksums_url = release
         .assets
@@ -694,6 +980,34 @@ pub async fn download_and_install_update(
         ));
     }
 
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if let Some(app_bundle) = canonical_macos_app_bundle(&current_exe) {
+        if !asset_name.to_ascii_lowercase().ends_with(".dmg") {
+            return Err(format!(
+                "refusing to overwrite macOS .app bundle with non-DMG asset '{asset_name}'"
+            ));
+        }
+        let installed_path = tokio::task::spawn_blocking(move || {
+            install_macos_dmg_bundle(&app_bundle, &archive_bytes)
+        })
+        .await
+        .map_err(|e| format!("macOS bundle update task panicked: {e}"))??;
+        return Ok(UpdateApplyResult {
+            updated: true,
+            from_version: check.current_version.clone(),
+            to_version: check.latest_version.clone(),
+            installed_path: Some(installed_path.display().to_string()),
+            restart_required: true,
+            message: format!(
+                "updated v{} -> v{} (SHA-256 & Developer ID verified)",
+                check.current_version, check.latest_version
+            ),
+        });
+    }
+
     let bin_name = expected_binary_name(std::env::consts::OS);
     let new_binary = if asset_name.ends_with(".zip") {
         extract_binary_from_zip(&archive_bytes, bin_name)?
@@ -703,8 +1017,6 @@ pub async fn download_and_install_update(
         return Err(format!("unsupported release archive format: {asset_name}"));
     };
 
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?;
     let installed_path = install_binary_safely(&current_exe, &new_binary)?;
 
     Ok(UpdateApplyResult {
@@ -851,5 +1163,99 @@ mod tests {
         assert!(
             check_redirect_allowed(true, "https", Some("example.com"), MAX_REDIRECT_HOPS).is_err()
         );
+    }
+
+    #[test]
+    fn macos_app_bundle_root_and_canonical_detect_bundles_and_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("anyCu.app");
+        let exe = app.join("Contents").join("MacOS").join("anycu");
+        assert_eq!(macos_app_bundle_root(&exe).as_deref(), Some(app.as_path()));
+        assert_eq!(canonical_macos_app_bundle(&exe).as_deref(), Some(app.as_path()));
+
+        fs::create_dir_all(&app).unwrap();
+        let backup = dir.path().join(".anyCu.app.bak.1234");
+        let backup_exe = backup.join("Contents").join("MacOS").join("anycu");
+        assert_eq!(
+            canonical_macos_app_bundle(&backup_exe).as_deref(),
+            Some(app.as_path())
+        );
+
+        let bare = dir.path().join("target").join("release").join("anycu");
+        assert_eq!(macos_app_bundle_root(&bare), None);
+        assert_eq!(canonical_macos_app_bundle(&bare), None);
+    }
+
+    #[test]
+    fn select_release_asset_prefers_dmg_for_macos_app_bundle_without_targz_fallback() {
+        let mk = |name: &str| GithubAssetDto {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 10,
+            digest: None,
+        };
+        let both = vec![
+            mk("anycu-v0.2.2-macos-arm64.tar.gz"),
+            mk("anyCu-v0.2.2-macos-arm64.dmg"),
+        ];
+        assert_eq!(
+            select_release_asset(&both, "macos", "aarch64", true).map(|a| a.name.as_str()),
+            Some("anyCu-v0.2.2-macos-arm64.dmg")
+        );
+        assert_eq!(
+            select_release_asset(&both, "macos", "aarch64", false).map(|a| a.name.as_str()),
+            Some("anycu-v0.2.2-macos-arm64.tar.gz")
+        );
+
+        let targz_only = vec![mk("anycu-v0.2.2-macos-arm64.tar.gz")];
+        assert!(select_release_asset(&targz_only, "macos", "aarch64", true).is_none());
+    }
+
+    #[test]
+    fn codesign_identity_parser_and_matcher_enforce_developer_id_and_team_parity() {
+        let signed = parse_codesign_identity(
+            "Identifier=com.anycu.app\n\
+             Authority=Developer ID Application: Example Dev (TEAM123456)\n\
+             TeamIdentifier=TEAM123456\n",
+        );
+        assert_eq!(signed.identifier.as_deref(), Some("com.anycu.app"));
+        assert_eq!(signed.team_id.as_deref(), Some("TEAM123456"));
+        assert!(signed.developer_id_authority);
+        assert!(verify_macos_bundle_identity_match(&signed, &signed).is_ok());
+
+        // Upgrading from an unsigned/ad-hoc local bundle to a Developer ID bundle is allowed.
+        let adhoc = parse_codesign_identity(
+            "Identifier=com.anycu.app\nTeamIdentifier=not set\n",
+        );
+        assert_eq!(adhoc.team_id, None);
+        assert!(!adhoc.developer_id_authority);
+        assert!(verify_macos_bundle_identity_match(&adhoc, &signed).is_ok());
+        // Candidate must never be ad-hoc.
+        assert!(verify_macos_bundle_identity_match(&signed, &adhoc).is_err());
+
+        // Mismatched TeamIdentifier must be rejected to preserve TCC permissions.
+        let other_team = parse_codesign_identity(
+            "Identifier=com.anycu.app\n\
+             Authority=Developer ID Application: Other Dev (OTHER99999)\n\
+             TeamIdentifier=OTHER99999\n",
+        );
+        assert!(verify_macos_bundle_identity_match(&signed, &other_team).is_err());
+
+        // Mismatched bundle identifier must be rejected.
+        let other_id = parse_codesign_identity(
+            "Identifier=com.example.imposter\n\
+             Authority=Developer ID Application: Example Dev (TEAM123456)\n\
+             TeamIdentifier=TEAM123456\n",
+        );
+        assert!(verify_macos_bundle_identity_match(&signed, &other_id).is_err());
+
+        // Non-Developer-ID certificate (e.g. Apple Development) must be rejected.
+        let dev_cert = parse_codesign_identity(
+            "Identifier=com.anycu.app\n\
+             Authority=Apple Development: Example Dev (DEV1234567)\n\
+             TeamIdentifier=TEAM123456\n",
+        );
+        assert!(!dev_cert.developer_id_authority);
+        assert!(verify_macos_bundle_identity_match(&signed, &dev_cert).is_err());
     }
 }

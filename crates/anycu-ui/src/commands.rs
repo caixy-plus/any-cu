@@ -855,6 +855,19 @@ pub async fn install_update() -> Result<anycu_daemon::updater::UpdateApplyResult
 #[tauri::command]
 pub fn restart_app(app: AppHandle<Wry>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = anycu_daemon::updater::canonical_macos_app_bundle(&exe) {
+        std::process::Command::new("sh")
+            .args(["-c", r#"sleep 0.6; exec open -n -a "$1""#, "_"])
+            .arg(&bundle)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to relaunch {}: {e}", bundle.display()))?;
+        app.exit(0);
+        return Ok(());
+    }
     std::process::Command::new(&exe)
         .spawn()
         .map_err(|e| format!("failed to relaunch {}: {e}", exe.display()))?;
