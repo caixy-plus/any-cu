@@ -305,16 +305,70 @@ fn format_perm_summary(perms: &SystemPermissionsReport) -> String {
 }
 
 fn build_status_icon(state: HudStateKind) -> Image<'static> {
-    let (cr, cg, cb) = match state {
-        HudStateKind::Idle => (148u8, 163u8, 184u8),
-        HudStateKind::ActiveDesktop => (52u8, 211u8, 153u8),
-        HudStateKind::ActiveBrowser => (56u8, 189u8, 248u8),
-        HudStateKind::PermissionAlert => (251u8, 191u8, 36u8),
-        HudStateKind::Paused => (248u8, 113u8, 113u8),
-    };
+    let (rgba, width, height) = render_status_icon_rgba(state);
+    Image::new_owned(rgba, width, height)
+}
 
-    // Retina 36x36 (@2x 18pt) anti-aliased stacked-glass + optical lens + crystal diamond icon
-    let size = 36u32;
+#[derive(Clone, Copy)]
+struct StatusPalette {
+    core_light: (f32, f32, f32),
+    core_vivid: (f32, f32, f32),
+    core_deep: (f32, f32, f32),
+    badge: Option<(f32, f32, f32)>,
+}
+
+fn status_palette(state: HudStateKind) -> StatusPalette {
+    match state {
+        HudStateKind::Idle => StatusPalette {
+            core_light: (224.0, 242.0, 254.0),
+            core_vivid: (56.0, 189.0, 248.0),
+            core_deep: (2.0, 132.0, 199.0),
+            badge: None,
+        },
+        HudStateKind::ActiveDesktop => StatusPalette {
+            core_light: (209.0, 250.0, 229.0),
+            core_vivid: (16.0, 185.0, 129.0),
+            core_deep: (4.0, 120.0, 87.0),
+            badge: Some((52.0, 211.0, 153.0)),
+        },
+        HudStateKind::ActiveBrowser => StatusPalette {
+            core_light: (207.0, 250.0, 254.0),
+            core_vivid: (6.0, 182.0, 212.0),
+            core_deep: (14.0, 116.0, 144.0),
+            badge: Some((34.0, 211.0, 238.0)),
+        },
+        HudStateKind::PermissionAlert => StatusPalette {
+            core_light: (254.0, 243.0, 199.0),
+            core_vivid: (245.0, 158.0, 11.0),
+            core_deep: (180.0, 83.0, 9.0),
+            badge: Some((251.0, 191.0, 36.0)),
+        },
+        HudStateKind::Paused => StatusPalette {
+            core_light: (254.0, 226.0, 226.0),
+            core_vivid: (239.0, 68.0, 68.0),
+            core_deep: (185.0, 28.0, 28.0),
+            badge: Some((248.0, 113.0, 113.0)),
+        },
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+fn lerp_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    (lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t))
+}
+
+fn over_rgb(dst: (f32, f32, f32), src: (f32, f32, f32), alpha: f32) -> (f32, f32, f32) {
+    lerp_rgb(dst, src, alpha.clamp(0.0, 1.0))
+}
+
+/// Renders the full-bleed 64x64 sapphire-glass system tray status icon as straight RGBA.
+/// Windows downsamples it to SM_CXSMICON..32px and macOS scales it into an 18x18pt Retina slot.
+pub(crate) fn render_status_icon_rgba(state: HudStateKind) -> (Vec<u8>, u32, u32) {
+    let pal = status_palette(state);
+    let size = 64u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let c = (size as f32 - 1.0) / 2.0;
 
@@ -336,52 +390,257 @@ fn build_status_icon(state: HudStateKind) -> Image<'static> {
             let dy = y as f32 - c;
             let idx = ((y * size + x) * 4) as usize;
 
-            // Back parallel window rim (subtle top/bottom offset card)
-            let d_back = sd_round_box(dx, dy, 10.5, 13.8, 3.6);
-            let a_back_stroke = smoothstep(1.15, 0.25, d_back.abs());
+            // Layer 1: Full-bleed rounded squircle badge (high contrast on both Light & Dark bars)
+            let d_badge = sd_round_box(dx, dy, 29.5, 29.5, 14.2);
+            let badge_alpha = smoothstep(0.85, -0.55, d_badge);
 
-            // Front main glass window frame
-            let d_front = sd_round_box(dx, dy, 13.5, 10.6, 3.8);
-            let a_front_fill = smoothstep(0.6, -0.6, d_front) * 0.16;
-            let a_front_stroke = smoothstep(1.25, 0.30, d_front.abs());
+            let mut badge_rgb = (0.0f32, 0.0f32, 0.0f32);
+            if badge_alpha > 0.002 {
+                // Deep midnight-sapphire diagonal base gradient
+                let diag_t = ((dx + dy) / 118.0 + 0.5).clamp(0.0, 1.0);
+                let mut col = lerp_rgb((16.0, 42.0, 96.0), (5.0, 13.0, 34.0), diag_t);
 
-            // Optical lens ring
-            let r = (dx * dx + dy * dy).sqrt();
-            let a_ring = smoothstep(1.15, 0.25, (r - 7.1).abs());
+                // Radial status-tinted ambient chamber glow behind the optical ring
+                let r = (dx * dx + dy * dy).sqrt();
+                let glow = smoothstep(25.0, 0.0, r).powf(1.4) * 0.34;
+                col = over_rgb(col, pal.core_vivid, glow);
 
-            // Faceted crystal prism diamond core (status-colored)
-            let diamond_d = dx.abs() / 3.5 + dy.abs() / 4.8;
-            let a_core = smoothstep(1.12, 0.78, diamond_d);
+                // Subtle upper glass sheen reflection
+                let sheen_t = smoothstep(2.0, -28.0, dy) * smoothstep(32.0, 4.0, dx.abs());
+                col = over_rgb(col, (148.0, 206.0, 255.0), sheen_t * 0.14);
 
-            let frame_alpha = (a_front_stroke
-                .max(a_back_stroke * 0.55)
-                .max(a_ring * 0.92)
-                .max(a_front_fill))
-            .clamp(0.0, 1.0);
+                // Layer 2: Stacked zero-hijack glass window cards
+                let d_back = sd_round_box(dx, dy, 16.5, 22.2, 5.6);
+                let peek_mask = smoothstep(14.5, 17.5, dy.abs());
+                let back_fill = smoothstep(0.8, -0.8, d_back) * peek_mask * 0.14;
+                let back_stroke = smoothstep(1.6, 0.35, d_back.abs()) * peek_mask * 0.58;
+                col = over_rgb(col, (132.0, 198.0, 252.0), back_fill);
+                col = over_rgb(col, (172.0, 222.0, 255.0), back_stroke);
 
-            if a_core > 0.01 || frame_alpha > 0.01 {
-                // Blend bright frosted white-silver frame with vivid status crystal core
-                let out_a = (a_core + frame_alpha * (1.0 - a_core)).clamp(0.0, 1.0);
-                let fr = 238.0f32;
-                let fg = 244.0f32;
-                let fb = 252.0f32;
-                // Subtle facet highlight on upper-left half of crystal
-                let facet_boost = if dx + dy * 0.5 < 0.0 { 26.0 } else { 0.0 };
-                let sr = (cr as f32 + facet_boost).min(255.0);
-                let sg = (cg as f32 + facet_boost).min(255.0);
-                let sb = (cb as f32 + facet_boost).min(255.0);
+                let d_front = sd_round_box(dx, dy, 22.0, 17.2, 5.8);
+                let front_fill = smoothstep(0.8, -0.8, d_front) * 0.15;
+                let front_stroke = smoothstep(1.75, 0.45, d_front.abs()) * 0.90;
+                let card_tint = lerp_rgb((196.0, 232.0, 255.0), pal.core_light, 0.25);
+                col = over_rgb(col, (110.0, 182.0, 248.0), front_fill);
+                col = over_rgb(col, card_tint, front_stroke);
 
-                let premul_r = sr * a_core + fr * frame_alpha * (1.0 - a_core);
-                let premul_g = sg * a_core + fg * frame_alpha * (1.0 - a_core);
-                let premul_b = sb * a_core + fb * frame_alpha * (1.0 - a_core);
+                // Layer 3: Luminous optical capture ring + soft status halo
+                let ring_d = (r - 12.2).abs();
+                let ring_halo = smoothstep(4.8, 0.8, ring_d) * 0.44;
+                let ring_core = smoothstep(1.65, 0.45, ring_d) * 0.96;
+                col = over_rgb(col, pal.core_vivid, ring_halo);
+                let ring_rgb = lerp_rgb((224.0, 246.0, 255.0), pal.core_light, 0.32);
+                col = over_rgb(col, ring_rgb, ring_core);
 
-                rgba[idx] = (premul_r / out_a).round().clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = (premul_g / out_a).round().clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = (premul_b / out_a).round().clamp(0.0, 255.0) as u8;
+                // Layer 4: Bold 4-quadrant faceted crystal prism core
+                let diamond_d = dx.abs() / 6.8 + dy.abs() / 9.0;
+                let core_alpha = smoothstep(1.08, 0.88, diamond_d);
+                if core_alpha > 0.002 {
+                    let mut gem = if dx < 0.0 && dy < 0.0 {
+                        lerp_rgb(pal.core_light, (255.0, 255.0, 255.0), 0.35)
+                    } else if dy < 0.0 {
+                        lerp_rgb(pal.core_light, pal.core_vivid, 0.45)
+                    } else if dx < 0.0 {
+                        lerp_rgb(pal.core_vivid, pal.core_light, 0.14)
+                    } else {
+                        lerp_rgb(pal.core_deep, pal.core_vivid, 0.35)
+                    };
+                    // Crisp vertical facet ridge glint down the center of the crystal
+                    let ridge = smoothstep(1.3, 0.0, dx.abs()) * smoothstep(8.2, 0.0, dy.abs());
+                    gem = over_rgb(gem, (255.0, 255.0, 255.0), ridge * 0.36);
+                    col = over_rgb(col, gem, core_alpha);
+                }
+
+                // Dual-contrast squircle border: luminous inner rim (Dark bar) + dark outer anchor (Light bar)
+                let rim_t = ((dx + dy) / 60.0 + 0.5).clamp(0.0, 1.0);
+                let rim_base = lerp_rgb((175.0, 230.0, 255.0), (56.0, 128.0, 206.0), rim_t);
+                let rim_rgb = lerp_rgb(rim_base, pal.core_vivid, 0.28);
+                let inner_rim = smoothstep(1.25, 0.15, (d_badge + 1.85).abs()) * 0.72;
+                col = over_rgb(col, rim_rgb, inner_rim);
+
+                let outer_anchor = smoothstep(0.95, -0.15, (d_badge + 0.35).abs()) * 0.85;
+                col = over_rgb(col, (3.0, 8.0, 22.0), outer_anchor);
+
+                badge_rgb = col;
+            }
+
+            // Layer 5: Bottom-right status jewel badge for active/alert/paused states
+            let mut out_rgb = badge_rgb;
+            let mut out_a = badge_alpha;
+            if let Some(dot_rgb) = pal.badge {
+                let bx = dx - 20.5;
+                let by = dy - 20.5;
+                let br = (bx * bx + by * by).sqrt();
+
+                let cutout_a = smoothstep(9.9, 8.7, br);
+                if cutout_a > 0.002 {
+                    let dot_a = smoothstep(7.3, 6.2, br);
+                    let spec_r = ((dx - 18.5).powi(2) + (dy - 18.5).powi(2)).sqrt();
+                    let spec = smoothstep(4.2, 0.0, spec_r) * 0.52;
+                    let shaded_dot = over_rgb(dot_rgb, (255.0, 255.0, 255.0), spec);
+
+                    let jewel_rgb = over_rgb((4.0, 10.0, 26.0), shaded_dot, dot_a);
+                    let combined_a = cutout_a + out_a * (1.0 - cutout_a);
+                    if combined_a > 0.001 {
+                        out_rgb = (
+                            (jewel_rgb.0 * cutout_a + out_rgb.0 * out_a * (1.0 - cutout_a))
+                                / combined_a,
+                            (jewel_rgb.1 * cutout_a + out_rgb.1 * out_a * (1.0 - cutout_a))
+                                / combined_a,
+                            (jewel_rgb.2 * cutout_a + out_rgb.2 * out_a * (1.0 - cutout_a))
+                                / combined_a,
+                        );
+                        out_a = combined_a;
+                    }
+                }
+            }
+
+            if out_a > 0.002 {
+                rgba[idx] = out_rgb.0.round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = out_rgb.1.round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = out_rgb.2.round().clamp(0.0, 255.0) as u8;
                 rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
 
-    Image::new_owned(rgba, size, size)
+    (rgba, size, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_STATES: [HudStateKind; 5] = [
+        HudStateKind::Idle,
+        HudStateKind::ActiveDesktop,
+        HudStateKind::ActiveBrowser,
+        HudStateKind::PermissionAlert,
+        HudStateKind::Paused,
+    ];
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+        let i = ((y * width + x) * 4) as usize;
+        (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
+    }
+
+    fn rgb_dist(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+        let dr = a.0 - b.0;
+        let dg = a.1 - b.1;
+        let db = a.2 - b.2;
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    fn composite_over(px: (u8, u8, u8, u8), bg: (f32, f32, f32)) -> (f32, f32, f32) {
+        let a = px.3 as f32 / 255.0;
+        (
+            px.0 as f32 * a + bg.0 * (1.0 - a),
+            px.1 as f32 * a + bg.1 * (1.0 - a),
+            px.2 as f32 * a + bg.2 * (1.0 - a),
+        )
+    }
+
+    #[test]
+    fn status_icon_fills_64x64_canvas_with_full_bleed_squircle() {
+        let (rgba, w, h) = render_status_icon_rgba(HudStateKind::Idle);
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        for (cx, cy) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
+            assert_eq!(
+                pixel_at(&rgba, w, cx, cy).3,
+                0,
+                "outer corner ({cx}, {cy}) must stay transparent"
+            );
+        }
+
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0u32, h, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                if pixel_at(&rgba, w, x, y).3 >= 200 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_x <= 3, "min_x={min_x} should be <= 3");
+        assert!(max_x >= 60, "max_x={max_x} should be >= 60");
+        assert!(min_y <= 3, "min_y={min_y} should be <= 3");
+        assert!(max_y >= 60, "max_y={max_y} should be >= 60");
+    }
+
+    #[test]
+    fn status_icon_has_high_contrast_on_light_and_dark_taskbars() {
+        let light_bg = (240.0, 243.0, 249.0);
+        let dark_bg = (28.0, 31.0, 38.0);
+
+        for state in ALL_STATES {
+            let (rgba, w, h) = render_status_icon_rgba(state);
+            let total = (w * h) as f32;
+            let mut light_high = 0u32;
+            let mut dark_high = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let px = pixel_at(&rgba, w, x, y);
+                    if rgb_dist(composite_over(px, light_bg), light_bg) >= 140.0 {
+                        light_high += 1;
+                    }
+                    if rgb_dist(composite_over(px, dark_bg), dark_bg) >= 105.0 {
+                        dark_high += 1;
+                    }
+                }
+            }
+            let light_ratio = light_high as f32 / total;
+            let dark_ratio = dark_high as f32 / total;
+            assert!(
+                light_ratio >= 0.45,
+                "{state:?} light taskbar contrast ratio {light_ratio:.3} < 0.45"
+            );
+            assert!(
+                dark_ratio >= 0.12,
+                "{state:?} dark taskbar contrast ratio {dark_ratio:.3} < 0.12"
+            );
+        }
+    }
+
+    #[test]
+    fn status_icon_distinguishes_all_five_states_and_active_corner_badges() {
+        let rendered: Vec<(HudStateKind, Vec<u8>, u32, u32)> = ALL_STATES
+            .iter()
+            .map(|&s| {
+                let (rgba, w, h) = render_status_icon_rgba(s);
+                (s, rgba, w, h)
+            })
+            .collect();
+
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(
+                    rendered[i].1, rendered[j].1,
+                    "{:?} and {:?} must render distinct icons",
+                    rendered[i].0, rendered[j].0
+                );
+            }
+        }
+
+        let (_, idle_rgba, idle_w, _) = &rendered[0];
+        let idle_px = pixel_at(idle_rgba, *idle_w, 52, 52);
+        let idle_rgb = (idle_px.0 as f32, idle_px.1 as f32, idle_px.2 as f32);
+
+        for (state, rgba, w, _) in &rendered[1..] {
+            let px = pixel_at(rgba, *w, 52, 52);
+            assert!(
+                px.3 >= 240,
+                "{state:?} corner badge at (52,52) alpha {} < 240",
+                px.3
+            );
+            let dist = rgb_dist((px.0 as f32, px.1 as f32, px.2 as f32), idle_rgb);
+            assert!(
+                dist >= 90.0,
+                "{state:?} corner badge distance from Idle {dist:.1} < 90.0"
+            );
+        }
+    }
 }
