@@ -23,7 +23,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       is_macos: true,
-      current_version: "0.2.0",
+      current_version: "0.2.1",
       exe_path: "/usr/local/bin/anycu",
       ipc_socket: "~/.anycu/anycu.sock",
       paused: false,
@@ -169,8 +169,8 @@ export async function triggerCurtainRelock(): Promise<void> {
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "0.2.0",
-      latest_version: "0.2.0",
+      current_version: "0.2.1",
+      latest_version: "0.2.1",
       update_available: false,
       release_url: "https://github.com/caixy-plus/any-cu/releases",
       release_notes: "",
