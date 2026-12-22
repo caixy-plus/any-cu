@@ -621,6 +621,10 @@ impl DesktopBackend for MacOsBackend {
         apps::matches_window_owner(app_id, pid, window_id)
     }
 
+    fn matches_window_identity(&self, app_id: &str, pid: u32, window_id: u64) -> bool {
+        apps::matches_window_identity(app_id, pid, window_id)
+    }
+
     async fn sample_window_luma_signature(&self, window_id: u64) -> Option<GridSignature> {
         tokio::task::spawn_blocking(move || {
             let (rgba, w, h) = capture::capture_burst_or_oneshot_rgba(window_id, 1280).ok()?;

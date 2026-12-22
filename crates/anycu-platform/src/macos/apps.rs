@@ -130,31 +130,84 @@ pub(super) fn owned_window_bounds(app_id: &str, pid: u32, window_id: u64) -> Opt
     (rec.owner_pid == pid && matches_app_id(app_id, pid, Some(&rec))).then_some(rec.bounds)
 }
 
-pub(super) fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
+pub(super) fn matches_window_identity(app_id: &str, pid: u32, window_id: u64) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
     let record = window_record_by_id(window_id);
-    if window_id != 0 && record.as_ref().is_none_or(|r| r.owner_pid != pid) {
+    let actual = actual_app_id(pid, record.as_ref());
+    matches_record_identity(app_id, pid, window_id, record.as_ref(), &actual)
+}
+
+pub(super) fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
+    if pid == std::process::id() {
         return false;
     }
-    if let Some(rec) = &record
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let record = window_record_by_id(window_id);
+    let actual = actual_app_id(pid, record.as_ref());
+    matches_record_owner(
+        app_id,
+        pid,
+        window_id,
+        record.as_ref(),
+        &actual,
+        |rec| rec.is_available_popup(),
+    )
+}
+
+fn matches_record_identity(
+    app_id: &str,
+    pid: i32,
+    window_id: u64,
+    record: Option<&CgWindowRecord>,
+    actual_app_id: &str,
+) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if window_id != 0 && record.is_none_or(|r| r.owner_pid != pid) {
+        return false;
+    }
+    actual_app_id == app_id
+}
+
+fn matches_record_owner(
+    app_id: &str,
+    pid: i32,
+    window_id: u64,
+    record: Option<&CgWindowRecord>,
+    actual_app_id: &str,
+    available_popup: impl FnOnce(&CgWindowRecord) -> bool,
+) -> bool {
+    if !matches_record_identity(app_id, pid, window_id, record, actual_app_id) {
+        return false;
+    }
+    if let Some(rec) = record
         && !rec.is_on_screen
-        && !rec.is_available_popup()
+        && !available_popup(rec)
     {
         return false;
     }
-    matches_app_id(app_id, pid, record.as_ref())
+    true
 }
 
-fn matches_app_id(app_id: &str, pid: i32, record: Option<&CgWindowRecord>) -> bool {
-    let actual = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+fn actual_app_id(pid: i32, record: Option<&CgWindowRecord>) -> String {
+    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .and_then(|app| app.bundleIdentifier().or_else(|| app.localizedName()))
         .map(|s| s.to_string())
         .or_else(|| record.map(|r| r.owner_name.clone()))
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| format!("pid:{pid}"));
-    actual == app_id
+        .unwrap_or_else(|| format!("pid:{pid}"))
+}
+
+fn matches_app_id(app_id: &str, pid: i32, record: Option<&CgWindowRecord>) -> bool {
+    actual_app_id(pid, record) == app_id
 }
 
 pub fn is_window_on_screen_by_id(window_id: u64) -> Option<bool> {
@@ -986,5 +1039,135 @@ mod tests {
             ..same_layer_popover
         };
         assert!(!is_same_app_overlay_candidate(&main, &offscreen));
+    }
+
+    #[test]
+    fn matches_record_identity_and_owner_distinguish_minimized_popups_and_menubar() {
+        use super::{matches_record_identity, matches_record_owner};
+
+        let minimized = CgWindowRecord {
+            window_id: 201,
+            owner_pid: 42,
+            layer: 0,
+            alpha: 1.0,
+            title: "Doc".into(),
+            owner_name: "TextEdit".into(),
+            is_on_screen: false,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        };
+        assert!(matches_record_identity(
+            "com.apple.TextEdit",
+            42,
+            201,
+            Some(&minimized),
+            "com.apple.TextEdit"
+        ));
+        assert!(!matches_record_owner(
+            "com.apple.TextEdit",
+            42,
+            201,
+            Some(&minimized),
+            "com.apple.TextEdit",
+            |_| false
+        ));
+
+        // Live inactive Qt popup: identity and owner both match.
+        assert!(matches_record_owner(
+            "com.tencent.xinWeChat",
+            42,
+            201,
+            Some(&minimized),
+            "com.tencent.xinWeChat",
+            |_| true
+        ));
+        // Dismissed popup: owner rejects.
+        assert!(!matches_record_owner(
+            "com.tencent.xinWeChat",
+            42,
+            201,
+            Some(&minimized),
+            "com.tencent.xinWeChat",
+            |_| false
+        ));
+
+        // Menu bar (`window_id == 0`) validates pid <-> app_id.
+        assert!(matches_record_identity(
+            "com.apple.Finder",
+            42,
+            0,
+            None,
+            "com.apple.Finder"
+        ));
+        assert!(matches_record_owner(
+            "com.apple.Finder",
+            42,
+            0,
+            None,
+            "com.apple.Finder",
+            |_| false
+        ));
+        assert!(!matches_record_identity(
+            "com.apple.Finder",
+            42,
+            0,
+            None,
+            "com.apple.keychainaccess"
+        ));
+        assert!(!matches_record_identity(
+            "com.apple.Finder",
+            0,
+            0,
+            None,
+            "com.apple.Finder"
+        ));
+
+        // Wrong owner PID or app_id fails both checks.
+        assert!(!matches_record_identity(
+            "com.apple.TextEdit",
+            99,
+            201,
+            Some(&minimized),
+            "com.apple.TextEdit"
+        ));
+        assert!(!matches_record_owner(
+            "com.apple.TextEdit",
+            99,
+            201,
+            Some(&minimized),
+            "com.apple.TextEdit",
+            |_| true
+        ));
+        assert!(!matches_record_identity(
+            "com.apple.TextEdit",
+            42,
+            201,
+            Some(&minimized),
+            "com.example.Other"
+        ));
+        assert!(!matches_record_owner(
+            "com.apple.TextEdit",
+            42,
+            201,
+            Some(&minimized),
+            "com.example.Other",
+            |_| true
+        ));
+
+        // Self-PID is rejected consistently across platforms.
+        assert!(!super::matches_window_identity(
+            "com.anycu.app",
+            std::process::id(),
+            0
+        ));
+        assert!(!super::matches_window_owner(
+            "com.anycu.app",
+            std::process::id(),
+            0
+        ));
     }
 }

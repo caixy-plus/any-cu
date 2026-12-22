@@ -226,6 +226,11 @@ pub trait DesktopBackend: Send + Sync {
     fn matches_window_owner(&self, _app_id: &str, _pid: u32, _window_id: u64) -> bool {
         true
     }
+    /// Verifies `(app_id, pid, window_id)` ownership independently of whether the window
+    /// is currently on-screen (so minimized, other-Space, and lock-screen AX observations work).
+    fn matches_window_identity(&self, app_id: &str, pid: u32, window_id: u64) -> bool {
+        self.matches_window_owner(app_id, pid, window_id)
+    }
     async fn sample_window_luma_signature(&self, _window_id: u64) -> Option<GridSignature> {
         None
     }

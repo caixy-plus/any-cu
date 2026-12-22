@@ -1182,25 +1182,34 @@ impl AnyCuEngine {
             pid,
             window_id,
         } = &target
-            && *window_id > 0
-            && !self.desktop.matches_window_owner(app_id, *pid, *window_id)
         {
-            let msg = "application, PID and window identity do not match".to_string();
-            self.record_error_audit(
-                "observe",
-                Some(app_id),
-                Some(ChannelKind::Ax),
-                t0.elapsed().as_millis() as u64,
-                ActionErrorCode::TargetNotFound,
-                None,
-                &msg,
-            );
-            return DaemonResponse::Error {
-                code: ActionErrorCode::TargetNotFound,
-                message: msg,
-                missing_permission: None,
-                suggested_action: Some("list_targets".into()),
-            };
+            let desktop = Arc::clone(&self.desktop);
+            let app_id_owned = app_id.clone();
+            let pid_val = *pid;
+            let wid_val = *window_id;
+            let matches = tokio::task::spawn_blocking(move || {
+                desktop.matches_window_identity(&app_id_owned, pid_val, wid_val)
+            })
+            .await
+            .unwrap_or(false);
+            if !matches {
+                let msg = "application, PID and window identity do not match".to_string();
+                self.record_error_audit(
+                    "observe",
+                    Some(app_id),
+                    Some(ChannelKind::Ax),
+                    t0.elapsed().as_millis() as u64,
+                    ActionErrorCode::TargetNotFound,
+                    None,
+                    &msg,
+                );
+                return DaemonResponse::Error {
+                    code: ActionErrorCode::TargetNotFound,
+                    message: msg,
+                    missing_permission: None,
+                    suggested_action: Some("list_targets".into()),
+                };
+            }
         }
 
         if let TargetId::DesktopWindow {
@@ -1901,25 +1910,34 @@ impl AnyCuEngine {
             pid,
             window_id,
         } = &target
-            && *window_id > 0
-            && !self.desktop.matches_window_owner(app_id, *pid, *window_id)
         {
-            let msg = "application, PID and window identity do not match".to_string();
-            self.record_error_audit(
-                action_op_name(&req),
-                Some(app_id),
-                Some(ChannelKind::Ax),
-                0,
-                ActionErrorCode::TargetNotFound,
-                action_locator_kind(&req),
-                &msg,
-            );
-            return DaemonResponse::Error {
-                code: ActionErrorCode::TargetNotFound,
-                message: msg,
-                missing_permission: None,
-                suggested_action: Some("list_targets".into()),
-            };
+            let desktop = Arc::clone(&self.desktop);
+            let app_id_owned = app_id.clone();
+            let pid_val = *pid;
+            let wid_val = *window_id;
+            let matches = tokio::task::spawn_blocking(move || {
+                desktop.matches_window_owner(&app_id_owned, pid_val, wid_val)
+            })
+            .await
+            .unwrap_or(false);
+            if !matches {
+                let msg = "application, PID and window identity do not match".to_string();
+                self.record_error_audit(
+                    action_op_name(&req),
+                    Some(app_id),
+                    Some(ChannelKind::Ax),
+                    0,
+                    ActionErrorCode::TargetNotFound,
+                    action_locator_kind(&req),
+                    &msg,
+                );
+                return DaemonResponse::Error {
+                    code: ActionErrorCode::TargetNotFound,
+                    message: msg,
+                    missing_permission: None,
+                    suggested_action: Some("list_targets".into()),
+                };
+            }
         }
 
         struct InFlightDesktopGuard<'a>(&'a dyn DesktopBackend);
@@ -3675,6 +3693,218 @@ mod tests {
             .await;
         assert!(matches!(
             obs,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+
+        let key_resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::PressKey {
+                    target,
+                    keys: "Enter".into(),
+                },
+            })
+            .await;
+        assert!(matches!(
+            key_resp,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+
+        // window_id == 0 (macOS AXExtrasMenuBar) must still enforce ownership.
+        let menubar_target = TargetId::DesktopWindow {
+            app_id: "com.apple.Finder".into(),
+            pid: 9999,
+            window_id: 0,
+        };
+        let mb_obs = engine
+            .dispatch(DaemonRequest::Observe {
+                target: menubar_target.clone(),
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: None,
+                rect: None,
+                disable_diff: false,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+            })
+            .await;
+        assert!(matches!(
+            mb_obs,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+        let mb_click = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Click {
+                    target: menubar_target,
+                    locator: TargetLocator::Semantic {
+                        role: Some("AXMenuBarItem".into()),
+                        name: Some("Test".into()),
+                        label: None,
+                        placeholder: None,
+                        css: None,
+                    },
+                    button: anycu_core::MouseButton::Left,
+                    count: 1,
+                    hold_ms: 25,
+                    channel_pref: anycu_core::ActionChannelPreference::Auto,
+                },
+            })
+            .await;
+        assert!(matches!(
+            mb_click,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+    }
+
+    struct MinimizedWindowDesktopBackend;
+
+    #[async_trait]
+    impl DesktopBackend for MinimizedWindowDesktopBackend {
+        async fn list_apps(
+            &self,
+            _running_only: bool,
+        ) -> Result<Vec<anycu_core::AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+
+        async fn list_windows(
+            &self,
+            _app_id: Option<&str>,
+        ) -> Result<Vec<anycu_core::WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+
+        async fn launch_app_background(&self, _app_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        async fn observe_window(
+            &self,
+            _pid: u32,
+            _window_id: u64,
+            _mode: ObservationMode,
+            _crop: Option<Rect>,
+            _include_raw_rgba: bool,
+        ) -> Result<anycu_platform::DesktopObserveData, PlatformError> {
+            Ok(anycu_platform::DesktopObserveData {
+                capture: None,
+                tree: Some(anycu_core::UiTree {
+                    title: "Minimized".into(),
+                    url: None,
+                    roots: vec![],
+                }),
+                png_bytes: None,
+                image_mime: None,
+                rgba_bytes: None,
+                width: 0,
+                height: 0,
+                screen_locked: false,
+                window_minimized: true,
+                timings: None,
+            })
+        }
+
+        async fn execute_action(
+            &self,
+            _req: &ActionRequest,
+            _resolved_backend_key: Option<&str>,
+            _resolved_rect: Option<Rect>,
+        ) -> ActionReceipt {
+            panic!("execute_action must not be called when matches_window_owner returns false");
+        }
+
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport { items: vec![] }
+        }
+
+        fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn request_system_permission(&self, _kind: PermissionKind) -> bool {
+            true
+        }
+
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+
+        fn matches_window_identity(&self, _app_id: &str, _pid: u32, _window_id: u64) -> bool {
+            true
+        }
+
+        fn matches_window_owner(&self, _app_id: &str, _pid: u32, _window_id: u64) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn minimized_window_allows_observe_but_rejects_actions() {
+        let engine = AnyCuEngine::new(
+            Arc::new(MinimizedWindowDesktopBackend),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::DesktopWindow {
+            app_id: "com.apple.TextEdit".into(),
+            pid: 4321,
+            window_id: 88,
+        };
+
+        let obs = engine
+            .dispatch(DaemonRequest::Observe {
+                target: target.clone(),
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: None,
+                rect: None,
+                disable_diff: false,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+            })
+            .await;
+        assert!(matches!(
+            obs,
+            DaemonResponse::Observed(ref o) if o.window_minimized
+        ));
+
+        let click_resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Click {
+                    target: target.clone(),
+                    locator: TargetLocator::Semantic {
+                        role: Some("AXButton".into()),
+                        name: Some("OK".into()),
+                        label: None,
+                        placeholder: None,
+                        css: None,
+                    },
+                    button: anycu_core::MouseButton::Left,
+                    count: 1,
+                    hold_ms: 25,
+                    channel_pref: anycu_core::ActionChannelPreference::Auto,
+                },
+            })
+            .await;
+        assert!(matches!(
+            click_resp,
             DaemonResponse::Error {
                 code: ActionErrorCode::TargetNotFound,
                 ..
