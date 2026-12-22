@@ -618,7 +618,7 @@ fn is_valid_base64_str(s: &str) -> bool {
             }
         }
     }
-    !(padding > 0 && !bytes.len().is_multiple_of(4))
+    padding == 0 || bytes.len().is_multiple_of(4)
 }
 
 /// Maximum accepted raw inline image string length (32 MiB) to guard against OOM allocations.
