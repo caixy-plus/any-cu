@@ -43,9 +43,9 @@ if [[ "$BUILD_UI" == "true" || ! -f "$REPO_ROOT/crates/anycu-ui/dist/index.html"
   (
     cd "$REPO_ROOT/crates/anycu-ui/frontend"
     if [[ ! -d node_modules ]]; then
-      npm ci
+      pnpm install --frozen-lockfile
     fi
-    npm run build
+    pnpm build
   )
 fi
 
@@ -180,10 +180,29 @@ if pgrep -f "$DAEMON_PATTERN" >/dev/null 2>&1; then
   fi
 fi
 
+APP_DEST="${APP_DEST%/}"
+if [[ -z "$APP_DEST" || "$APP_DEST" == "/" ]]; then
+  echo "Refusing unsafe ANYCU_APP_DEST: '$APP_DEST'" >&2
+  exit 1
+fi
+
 echo "[anycu] Installing bundle to $APP_DEST..."
 mkdir -p "$(dirname "$APP_DEST")"
-rm -rf "$APP_DEST"
-mv "$STAGED_APP" "$APP_DEST"
+BACKUP_APP="${APP_DEST}.bak.$$"
+rm -rf "$BACKUP_APP"
+HAD_OLD_APP=false
+if [[ -e "$APP_DEST" ]]; then
+  mv "$APP_DEST" "$BACKUP_APP"
+  HAD_OLD_APP=true
+fi
+if ! mv "$STAGED_APP" "$APP_DEST"; then
+  if [[ "$HAD_OLD_APP" == "true" ]]; then
+    mv "$BACKUP_APP" "$APP_DEST" || true
+  fi
+  echo "Failed to move staged bundle to $APP_DEST" >&2
+  exit 1
+fi
+rm -rf "$BACKUP_APP"
 
 echo "[anycu] Launching $APP_DEST in background..."
 open -g -a "$APP_DEST" --args --background

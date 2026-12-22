@@ -208,7 +208,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: dist/anycu-*.*
+          path: dist/any[Cc]u-*.*
           if-no-files-found: error
 
   publish:

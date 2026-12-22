@@ -129,7 +129,6 @@ name = "anycu-browser"
 version = "0.2.0"
 dependencies = [
  "anycu-core",
- "async-trait",
  "base64 0.22.1",
  "dirs 6.0.0",
  "fastrand",
@@ -140,7 +139,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
- "tracing",
 ]
 
 [[package]]
