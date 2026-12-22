@@ -264,6 +264,7 @@ pub fn clipboard_safe_paste_to_pid(
 }
 
 /// Writes concrete file URL and legacy `NSFilenamesPboardType` payloads eagerly onto `pb`.
+#[cfg(test)]
 pub(crate) fn write_files_to_pasteboard(
     pb: &NSPasteboard,
     paths: &[PathBuf],
