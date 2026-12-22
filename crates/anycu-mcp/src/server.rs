@@ -7,7 +7,7 @@ use anycu_core::{
     SnapshotId, TargetId, TargetLocator, WorkspaceAction, normalize_scroll_axes,
     sanitize_inline_image_base64,
 };
-use anycu_daemon::{AnyCuEngine, send_ipc_request};
+use anycu_daemon::{AnyCuEngine, IpcError, send_ipc_request};
 use async_trait::async_trait;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -53,12 +53,37 @@ impl IpcDaemonClient {
     }
 }
 
+fn is_idempotent_probe(req: &DaemonRequest) -> bool {
+    matches!(
+        req,
+        DaemonRequest::Ping | DaemonRequest::ServiceInfo | DaemonRequest::ListTargets { .. }
+    )
+}
+
+fn is_connect_level_error(err: &IpcError) -> bool {
+    matches!(err, IpcError::Connect(_))
+}
+
 #[async_trait]
 impl DaemonClient for IpcDaemonClient {
     async fn send(&self, req: DaemonRequest) -> Result<DaemonResponse, String> {
-        send_ipc_request(self.socket_path.as_deref(), &req)
-            .await
-            .map_err(|e| e.to_string())
+        match send_ipc_request(self.socket_path.as_deref(), &req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                let can_retry = self.socket_path.is_none()
+                    && (is_idempotent_probe(&req) || is_connect_level_error(&err));
+                if !can_retry {
+                    return Err(err.to_string());
+                }
+                tracing::warn!("IPC request failed ({err}); checking daemon and retrying once");
+                if !crate::proxy::ensure_daemon_running().await {
+                    return Err(err.to_string());
+                }
+                send_ipc_request(self.socket_path.as_deref(), &req)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
     }
 }
 
@@ -103,7 +128,7 @@ impl AnyCuMcpServer {
                 |d| d["delivered"] == true || d["delivery_unknown"] == true
             ))
         {
-            return json_result(&resp);
+            return daemon_result(&resp);
         }
 
         let stable = matches!(wait.settle, Some(Settle::Stable));
@@ -136,6 +161,7 @@ impl AnyCuMcpServer {
             })
             .await;
 
+        let is_err = is_daemon_error(&resp);
         let mut action_val = serde_json::to_value(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         action_val["after_observe"] = match after {
@@ -151,7 +177,7 @@ impl AnyCuMcpServer {
             }
             _ => serde_json::json!({"settle":settle,"error":"observation unavailable"}),
         };
-        json_result(&action_val)
+        json_result_with_error(&action_val, is_err)
     }
 }
 
@@ -260,10 +286,21 @@ fn stage_paste_files_with_roots(
             let dir = root.join(format!("{unix_ms}_{pid}_{idx}"));
             if std::fs::create_dir_all(&dir).is_ok() {
                 let dst = dir.join(fname);
-                if std::fs::copy(&src, &dst).is_ok() {
-                    staged_any = true;
-                    out_paths.push(dst.to_string_lossy().to_string());
-                    continue;
+                match std::fs::copy(&src, &dst) {
+                    Ok(_) => {
+                        staged_any = true;
+                        out_paths.push(dst.to_string_lossy().to_string());
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "failed to stage paste file {} -> {}: {e}",
+                            src.display(),
+                            dst.display()
+                        );
+                        let _ = std::fs::remove_file(&dst);
+                        let _ = std::fs::remove_dir(&dir);
+                    }
                 }
             }
         }
@@ -291,10 +328,31 @@ fn stage_paste_files_for_daemon(raw: &str) -> String {
     raw.to_string()
 }
 
-fn json_result(val: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
+fn is_daemon_error(resp: &DaemonResponse) -> bool {
+    matches!(
+        resp,
+        DaemonResponse::Error { .. }
+            | DaemonResponse::Ack { ok: false, .. }
+            | DaemonResponse::Launched { ok: false, .. }
+    ) || matches!(resp, DaemonResponse::Action(r) if !r.ok)
+}
+
+fn json_result_with_error(
+    val: &impl serde::Serialize,
+    is_error: bool,
+) -> Result<CallToolResult, McpError> {
     let text =
         serde_json::to_string(val).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    let content = vec![ContentBlock::text(text)];
+    if is_error {
+        Ok(CallToolResult::error(content))
+    } else {
+        Ok(CallToolResult::success(content))
+    }
+}
+
+fn daemon_result(resp: &DaemonResponse) -> Result<CallToolResult, McpError> {
+    json_result_with_error(resp, is_daemon_error(resp))
 }
 
 fn build_locator(
@@ -305,6 +363,15 @@ fn build_locator(
     screenshot_id: Option<String>,
     selector: Option<String>,
 ) -> Result<TargetLocator, McpError> {
+    let has_ref = ref_id.is_some() || snapshot_id.is_some();
+    let has_coords = x.is_some() || y.is_some() || screenshot_id.is_some();
+    let has_selector = selector.is_some();
+    if usize::from(has_ref) + usize::from(has_coords) + usize::from(has_selector) > 1 {
+        return Err(McpError::invalid_params(
+            "conflicting locators: provide only one of (ref_id + snapshot_id), (x + y + screenshot_id), or selector",
+            None,
+        ));
+    }
     if let (Some(r), Some(s)) = (ref_id, snapshot_id) {
         return Ok(TargetLocator::Ref {
             ref_id: r,
@@ -409,6 +476,7 @@ pub struct ClickParams {
 pub struct TypeTextParams {
     pub target: TargetId,
     pub text: String,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub x: Option<f64>,
@@ -425,6 +493,7 @@ pub struct TypeTextParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SetValueParams {
     pub target: TargetId,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub x: Option<f64>,
@@ -443,6 +512,7 @@ pub struct PasteParams {
     pub target: TargetId,
     pub text: String,
     pub format: Option<PasteFormat>,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub x: Option<f64>,
@@ -467,6 +537,7 @@ pub struct PressKeyParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ScrollParams {
     pub target: TargetId,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     /// Target X pixel coordinate in the referenced `screenshot_id` image.
@@ -492,6 +563,7 @@ pub struct ScrollParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SelectParams {
     pub target: TargetId,
+    #[serde(alias = "ref")]
     pub ref_id: Option<String>,
     pub snapshot_id: Option<String>,
     pub selector: Option<String>,
@@ -558,7 +630,7 @@ impl AnyCuMcpServer {
                 running_only: p.running_only.unwrap_or(true),
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Launch an app in the background without stealing focus, or inside an isolated workspace.")]
@@ -572,7 +644,7 @@ impl AnyCuMcpServer {
                 isolated: p.isolated.unwrap_or(false),
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Observe a desktop window or browser tab (UI tree + diff + occlusion-safe screenshot). Returns snapshot_id and screenshot_id for grounded actions.")]
@@ -617,7 +689,7 @@ impl AnyCuMcpServer {
                 }
                 Ok(CallToolResult::success(blocks))
             }
-            other => json_result(&other),
+            other => daemon_result(&other),
         }
     }
 
@@ -696,7 +768,13 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
+        let locator = if p.ref_id.is_some()
+            || p.snapshot_id.is_some()
+            || p.x.is_some()
+            || p.y.is_some()
+            || p.screenshot_id.is_some()
+            || p.selector.is_some()
+        {
             Some(build_locator(
                 p.ref_id,
                 p.snapshot_id,
@@ -757,7 +835,13 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<PasteParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
+        let locator = if p.ref_id.is_some()
+            || p.snapshot_id.is_some()
+            || p.x.is_some()
+            || p.y.is_some()
+            || p.screenshot_id.is_some()
+            || p.selector.is_some()
+        {
             Some(build_locator(
                 p.ref_id,
                 p.snapshot_id,
@@ -813,7 +897,13 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, McpError> {
-        let locator = if p.ref_id.is_some() || p.x.is_some() || p.y.is_some() || p.selector.is_some() {
+        let locator = if p.ref_id.is_some()
+            || p.snapshot_id.is_some()
+            || p.x.is_some()
+            || p.y.is_some()
+            || p.screenshot_id.is_some()
+            || p.selector.is_some()
+        {
             Some(build_locator(
                 p.ref_id,
                 p.snapshot_id,
@@ -859,7 +949,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Drag between screenshot coordinates on a grounded target.")]
@@ -878,7 +968,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(
@@ -907,7 +997,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Evaluate JavaScript inside an isolated world in a browser tab without triggering Runtime.enable anti-bot leaks.")]
@@ -923,7 +1013,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Create, list, launch into, or stop isolated background workspaces for stubborn desktop apps.")]
@@ -938,14 +1028,14 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Inspect anyCu runtime version, OS permissions status, connected stealth browsers, and zero-hijack enforcement status.")]
     pub async fn service_info(&self) -> Result<CallToolResult, McpError> {
         self.sync_native_browser_hint_if_available().await;
         let resp = self.call_daemon(DaemonRequest::ServiceInfo).await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 
     #[tool(description = "Run multi-step async JavaScript inside the embedded QuickJS kernel with `anycu` SDK and automatic `_meta.receipts` auditing.")]
@@ -953,6 +1043,15 @@ impl AnyCuMcpServer {
         &self,
         Parameters(p): Parameters<RunScriptParams>,
     ) -> Result<CallToolResult, McpError> {
+        match p.scope.as_deref() {
+            None | Some("persistent") | Some("cell") => {}
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("invalid script scope `{other}`: expected \"persistent\" or \"cell\""),
+                    None,
+                ));
+            }
+        }
         if p.code.contains("native")
             || std::env::var("ANYCU_BROWSER_MODE")
                 .map(|v| v.eq_ignore_ascii_case("native"))
@@ -1000,7 +1099,7 @@ impl AnyCuMcpServer {
                     Ok(CallToolResult::error(blocks))
                 }
             }
-            other => json_result(&other),
+            other => daemon_result(&other),
         }
     }
 
@@ -1014,7 +1113,7 @@ impl AnyCuMcpServer {
                 session_id: p.session_id,
             })
             .await?;
-        json_result(&resp)
+        daemon_result(&resp)
     }
 }
 
@@ -1406,7 +1505,7 @@ mod tests {
             "AX reply lost",
         );
         uncertain.data = Some(serde_json::json!({"delivery_unknown": true}));
-        let observed = server
+        let observed_res = server
             .finish_action_response(
                 target.clone(),
                 super::DaemonResponse::Action(uncertain),
@@ -1415,8 +1514,9 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(observed_res.is_error, Some(true));
         let observed: serde_json::Value =
-            serde_json::from_str(&observed.content[0].as_text().unwrap().text).unwrap();
+            serde_json::from_str(&observed_res.content[0].as_text().unwrap().text).unwrap();
         assert!(observed["after_observe"]["snapshot_id"].is_string());
         assert_eq!(observed["ok"], false);
         assert_ne!(observed["data"]["delivered"], true);
@@ -1447,5 +1547,177 @@ mod tests {
         assert!(obs_after_json["after_observe"]["snapshot_id"].as_str().is_some());
         assert!(obs_after_json["after_observe"]["observation"]["tree_text"].as_str().is_some());
         assert!(obs_after_json["after_observe"].get("tree").is_none());
+    }
+
+    #[test]
+    fn ref_alias_and_daemon_result_error_mapping() {
+        use anycu_core::{ActionErrorCode, ActionReceipt, ChannelKind, DaemonResponse};
+
+        let tt: super::TypeTextParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "text": "hi",
+            "ref": "e7",
+            "snapshot_id": "snap_1"
+        }))
+        .expect("type_text should accept ref alias");
+        assert_eq!(tt.ref_id.as_deref(), Some("e7"));
+        assert_eq!(tt.snapshot_id.as_deref(), Some("snap_1"));
+
+        let sv: super::SetValueParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "ref": "e2", "snapshot_id": "s", "value": "v"
+        }))
+        .unwrap();
+        assert_eq!(sv.ref_id.as_deref(), Some("e2"));
+        let pa: super::PasteParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "ref": "e3", "snapshot_id": "s", "text": "t"
+        }))
+        .unwrap();
+        assert_eq!(pa.ref_id.as_deref(), Some("e3"));
+        let sc: super::ScrollParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "ref": "e4", "snapshot_id": "s"
+        }))
+        .unwrap();
+        assert_eq!(sc.ref_id.as_deref(), Some("e4"));
+        let sel: super::SelectParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "ref": "e5", "snapshot_id": "s", "value": "opt"
+        }))
+        .unwrap();
+        assert_eq!(sel.ref_id.as_deref(), Some("e5"));
+
+        // Conflicting locators must be rejected with invalid_params.
+        let conflict_ref_xy = super::build_locator(
+            Some("e1".into()),
+            Some("s1".into()),
+            Some(10.0),
+            Some(20.0),
+            None,
+            None,
+        );
+        assert_eq!(
+            conflict_ref_xy.unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+        let conflict_ids = super::build_locator(
+            None,
+            Some("s1".into()),
+            None,
+            None,
+            Some("img1".into()),
+            None,
+        );
+        assert_eq!(
+            conflict_ids.unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+
+        let err_resp = DaemonResponse::Error {
+            code: ActionErrorCode::StaleSnapshot,
+            message: "stale".into(),
+            missing_permission: None,
+            suggested_action: None,
+        };
+        assert_eq!(super::daemon_result(&err_resp).unwrap().is_error, Some(true));
+
+        let ack_fail = DaemonResponse::Ack {
+            ok: false,
+            message: Some("no".into()),
+        };
+        assert_eq!(super::daemon_result(&ack_fail).unwrap().is_error, Some(true));
+
+        let ack_ok = DaemonResponse::Ack {
+            ok: true,
+            message: None,
+        };
+        assert_eq!(super::daemon_result(&ack_ok).unwrap().is_error, Some(false));
+
+        let action_fail = DaemonResponse::Action(ActionReceipt::failure(
+            ChannelKind::Ax,
+            5,
+            ActionErrorCode::TargetNotFound,
+            "missing",
+        ));
+        assert_eq!(super::daemon_result(&action_fail).unwrap().is_error, Some(true));
+
+        let action_ok = DaemonResponse::Action(ActionReceipt::success(ChannelKind::Ax, 5, true));
+        assert_eq!(super::daemon_result(&action_ok).unwrap().is_error, Some(false));
+
+        let launched_fail = DaemonResponse::Launched {
+            ok: false,
+            message: "boom".into(),
+        };
+        assert_eq!(super::daemon_result(&launched_fail).unwrap().is_error, Some(true));
+
+        // Reconnect retry guards.
+        assert!(super::is_idempotent_probe(&anycu_core::DaemonRequest::Ping));
+        assert!(super::is_idempotent_probe(&anycu_core::DaemonRequest::ServiceInfo));
+        assert!(super::is_idempotent_probe(&anycu_core::DaemonRequest::ListTargets { running_only: true }));
+        assert!(super::is_connect_level_error(&anycu_daemon::IpcError::Connect(
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        )));
+        assert!(super::is_connect_level_error(&anycu_daemon::IpcError::Connect(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )));
+        assert!(!super::is_connect_level_error(&anycu_daemon::IpcError::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        )));
+        assert!(!super::is_connect_level_error(&anycu_daemon::IpcError::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        )));
+    }
+
+    #[tokio::test]
+    async fn orphan_snapshot_id_and_invalid_scope_return_invalid_params() {
+        use std::sync::Arc;
+        use anycu_core::TargetId;
+        use anycu_daemon::AnyCuEngine;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let server = super::AnyCuMcpServer::new(Arc::new(super::InProcessDaemonClient::new(
+            AnyCuEngine::new_default(),
+        )));
+        let target = TargetId::DesktopWindow {
+            app_id: "com.example.stub".into(),
+            pid: 1,
+            window_id: 2,
+        };
+
+        let tt_err = server
+            .type_text(Parameters(serde_json::from_value(serde_json::json!({
+                "target": target, "text": "hello", "snapshot_id": "snap_only"
+            })).unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(tt_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let paste_err = server
+            .paste(Parameters(serde_json::from_value(serde_json::json!({
+                "target": target, "text": "hello", "snapshot_id": "snap_only"
+            })).unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(paste_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let scroll_err = server
+            .scroll(Parameters(serde_json::from_value(serde_json::json!({
+                "target": target, "snapshot_id": "snap_only", "direction": "down"
+            })).unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(scroll_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let scope_err = server
+            .run_script(Parameters(super::RunScriptParams {
+                code: "return 1;".into(),
+                scope: Some("invalid".into()),
+                timeout_ms: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(scope_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     }
 }

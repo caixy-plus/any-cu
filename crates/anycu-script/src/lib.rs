@@ -83,8 +83,15 @@ impl ExecutionCapture {
         if line.len() <= remaining {
             self.console.push_str(&line);
         } else {
-            let clipped: String = line.chars().take(remaining).collect();
-            self.console.push_str(&clipped);
+            let mut end = 0;
+            for (idx, ch) in line.char_indices() {
+                let next = idx + ch.len_utf8();
+                if next > remaining {
+                    break;
+                }
+                end = next;
+            }
+            self.console.push_str(&line[..end]);
         }
     }
 
@@ -116,7 +123,7 @@ if (!globalThis.__anycu_sdk_installed) {
   };
   const act = async (method, args) => {
     const r = await invoke(method, args);
-    if (!args?.observe_after || !(r.ok || r.data?.delivered)) return r;
+    if (!args?.observe_after || !(r.ok || r.data?.delivered || r.data?.delivery_unknown)) return r;
     const stable = args.settle === "stable";
     const target = args.target;
     const settle = await invoke("wait_settled", { target, settle: args.settle,
@@ -204,8 +211,10 @@ if (!globalThis.__anycu_sdk_installed) {
       return out;
     },
     waitFor: async (target, query = {}, opts = {}) => {
-      const timeoutMs = Number(opts.timeout_ms ?? 10000);
-      const intervalMs = Math.max(50, Number(opts.interval_ms ?? 250));
+      const rawTimeout = Number(opts.timeout_ms ?? 10000);
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? rawTimeout : 10000;
+      const rawInterval = Number(opts.interval_ms ?? 250);
+      const intervalMs = Math.max(50, Number.isFinite(rawInterval) ? rawInterval : 250);
       const mode = opts.mode ?? "tree";
       const started = Date.now();
       while (true) {
@@ -228,8 +237,10 @@ if (!globalThis.__anycu_sdk_installed) {
       }
     },
     waitUntilUnlocked: async (opts = {}) => {
-      const timeoutMs = Number(opts.timeout_ms ?? 300000);
-      const intervalMs = Math.max(100, Number(opts.interval_ms ?? 1000));
+      const rawTimeout = Number(opts.timeout_ms ?? 300000);
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? rawTimeout : 300000;
+      const rawInterval = Number(opts.interval_ms ?? 1000);
+      const intervalMs = Math.max(100, Number.isFinite(rawInterval) ? rawInterval : 1000);
       const started = Date.now();
       while (true) {
         const status = await invoke("is_screen_locked", {});
@@ -826,7 +837,11 @@ impl InnerKernel {
                                 .unwrap_or(serde_json::Value::Object(Default::default()));
                             let target_label = parsed
                                 .get("target")
-                                .and_then(|t| t.get("app_id").or_else(|| t.get("tab_id")))
+                                .and_then(|t| {
+                                    t.get("app_id")
+                                        .or_else(|| t.get("tab_id"))
+                                        .or_else(|| t.get("workspace_id"))
+                                })
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string);
                             let t0 = Instant::now();
@@ -914,7 +929,7 @@ impl InnerKernel {
         timeout_ms: Option<u64>,
     ) -> ScriptRunOutput {
         self.capture.lock().unwrap().clear();
-        let budget_ms = timeout_ms.unwrap_or(30_000).clamp(1, 600_000);
+        let budget_ms = timeout_ms.unwrap_or(30_000).clamp(1, 45_000);
         let budget = Duration::from_millis(budget_ms);
         let start = Instant::now();
 
@@ -1537,5 +1552,93 @@ mod tests {
         assert_eq!(out.value, json!(1));
         assert_eq!(out.meta.receipts.len(), 1);
         assert_eq!(out.meta.receipts[0].method, "list_targets");
+    }
+
+    #[test]
+    fn push_log_caps_multibyte_cjk_at_max_console_bytes() {
+        let mut cap = ExecutionCapture::default();
+        let chunk = "中文日志测试".repeat(200);
+        for _ in 0..500 {
+            cap.push_log("log", &chunk);
+        }
+        assert!(cap.console.len() <= MAX_CONSOLE_BYTES);
+
+        // Exact UTF-8 boundary: leave 2 bytes remaining and push 3-byte CJK chars.
+        cap.clear();
+        cap.console = "a".repeat(MAX_CONSOLE_BYTES - 2);
+        cap.push_log("log", "中文");
+        assert_eq!(cap.console.len(), MAX_CONSOLE_BYTES - 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_nan_and_delivery_unknown_and_workspace_target_receipt() {
+        struct EdgeHost;
+        #[async_trait]
+        impl ScriptHost for EdgeHost {
+            async fn call(
+                &self,
+                method: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                match method {
+                    "observe" => Ok(json!({
+                        "snapshot_id": "snap_edge",
+                        "screen_locked": false,
+                        "tree": { "title": "Edge", "url": null, "roots": [] },
+                        "observation": { "tree_text": "" }
+                    })),
+                    "is_screen_locked" => Ok(json!({ "ok": true, "screen_locked": true })),
+                    "wait_settled" => Ok(json!({ "ok": true, "settled": true })),
+                    "click" => Ok(json!({
+                        "ok": false,
+                        "verified": false,
+                        "data": { "delivery_unknown": true }
+                    })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            }
+        }
+
+        let mut kernel = ScriptKernel::new(Arc::new(EdgeHost)).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const origNow = Date.now;
+                let t = 0;
+                Date.now = () => {
+                  const v = t;
+                  t += 400000;
+                  return v;
+                };
+                try {
+                  const wf = await anycu.waitFor(
+                    { kind: 'workspace_window', workspace_id: 'ws_demo', window_id: 7 },
+                    { name: 'Never' },
+                    { timeout_ms: NaN, interval_ms: NaN }
+                  );
+                  const wu = await anycu.waitUntilUnlocked({ timeout_ms: NaN, interval_ms: NaN });
+                  const clickRes = await anycu.click({
+                    target: { kind: 'workspace_window', workspace_id: 'ws_demo', window_id: 7 },
+                    observe_after: true
+                  });
+                  return { wf_ok: wf.ok, wu_ok: wu.ok, has_after: Boolean(clickRes.after_observe) };
+                } finally {
+                  Date.now = origNow;
+                }
+                "#,
+                ScriptScope::Cell,
+                Some(5000),
+            )
+            .await;
+
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.value["wf_ok"], json!(false));
+        assert_eq!(out.value["wu_ok"], json!(false));
+        assert_eq!(out.value["has_after"], json!(true));
+        assert!(
+            out.meta.receipts.iter().any(|r| r.method == "click" && r.target.as_deref() == Some("ws_demo")),
+            "expected workspace_id target label in receipt: {:?}",
+            out.meta.receipts
+        );
     }
 }

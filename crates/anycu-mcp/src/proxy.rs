@@ -1,12 +1,15 @@
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anycu_core::DaemonRequest;
+use anycu_core::{DaemonRequest, DaemonResponse};
 use anycu_daemon::{AnyCuEngine, send_ipc_request};
 use rmcp::{ServiceExt, transport::io::stdio};
 
 use crate::server::{AnyCuMcpServer, DaemonClient, InProcessDaemonClient, IpcDaemonClient};
+
+static RECONNECT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serves anyCu MCP over stdio.
 /// When `headless` is false, connects to the live GUI/tray daemon via IPC (auto-launching it
@@ -27,8 +30,43 @@ pub async fn run_stdio_mcp(headless: bool) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-async fn ensure_daemon_running() -> bool {
-    if send_ipc_request(None, &DaemonRequest::Ping).await.is_ok() {
+async fn ping_daemon(socket_path: Option<&Path>) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_ipc_request(socket_path, &DaemonRequest::Ping),
+        )
+        .await,
+        Ok(Ok(DaemonResponse::Pong { .. }))
+    )
+}
+
+fn open_daemon_startup_stderr() -> Stdio {
+    let log_path = anycu_daemon::default_ipc_socket_path()
+        .parent()
+        .map(|dir| dir.join("daemon-startup.log"));
+    if let Some(path) = log_path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            return Stdio::from(file);
+        }
+    }
+    Stdio::null()
+}
+
+pub(crate) async fn ensure_daemon_running() -> bool {
+    if ping_daemon(None).await {
+        return true;
+    }
+
+    let _guard = RECONNECT_LOCK.lock().await;
+    if ping_daemon(None).await {
         return true;
     }
 
@@ -36,19 +74,25 @@ async fn ensure_daemon_running() -> bool {
         return false;
     };
 
-    let spawn_res = std::process::Command::new(exe)
-        .arg("--background")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--background")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if spawn_res.is_err() {
+        .stderr(open_daemon_startup_stderr());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Err(e) = cmd.spawn() {
+        tracing::warn!("failed to spawn anyCu daemon --background: {e}");
         return false;
     }
 
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if send_ipc_request(None, &DaemonRequest::Ping).await.is_ok() {
+        if ping_daemon(None).await {
             return true;
         }
     }

@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anycu_browser::BrowserDiscovery;
-use anycu_core::{DaemonRequest, DaemonResponse, PermissionKind};
+use anycu_core::{DaemonRequest, DaemonResponse};
+#[cfg(target_os = "macos")]
+use anycu_core::PermissionKind;
 use anycu_daemon::{
     AnyCuEngine, AuditEntry, acquire_single_instance_lock, bind_ipc_listener,
     default_audit_log_path, default_ipc_socket_path, read_recent_audit_entries, send_ipc_request,
@@ -93,6 +95,7 @@ enum LockHelperAction {
 fn main() {
     #[cfg(target_os = "windows")]
     anycu_platform::windows::win32::ensure_per_monitor_v2_dpi_awareness();
+    let cli = Cli::parse();
     anycu_daemon::updater::cleanup_stale_old_binary();
 
     tracing_subscriber::fmt()
@@ -102,8 +105,6 @@ fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
-
-    let cli = Cli::parse();
     match cli.command {
         None => run_gui_with_daemon(!cli.background),
         Some(Commands::Mcp { headless }) => {
@@ -198,6 +199,7 @@ fn run_gui_with_daemon(open_dashboard: bool) {
     anycu_ui::run_gui_app(engine, open_dashboard);
 }
 
+#[cfg(target_os = "macos")]
 fn run_request_permissions(reset: bool) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let info = match rt.block_on(send_ipc_request(None, &DaemonRequest::ServiceInfo)) {
@@ -318,6 +320,22 @@ fn run_request_permissions(reset: bool) {
         println!("Opened anyCu Dashboard (Permissions tab) alongside system authorization.");
     } else {
         println!("All required permissions are ready.");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_request_permissions(_reset: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        println!(
+            "Windows does not require macOS-style Accessibility/Screen Recording TCC approvals.\nRun `anycu doctor` to inspect UIPI integrity level, OCR engines, and browser status."
+        );
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        println!(
+            "Interactive TCC permission prompts are macOS-only.\nRun `anycu doctor` to inspect AT-SPI/portal capabilities and browser status."
+        );
     }
 }
 
@@ -856,11 +874,10 @@ fn run_bench_ocr(image: &std::path::Path, runs: usize) {
                             warm_cnt += 1;
                         }
                         println!(
-                            "  [{}] run {}: {}ms ({} lines) [det_pre={}ms det_ort={}ms det_post={}ms rec_pre={}ms rec_ort={}ms rec_ctc={}ms | boxes={} batches={} max_rec_w={} seq={} cls={}]",
+                            "  [{}] run {}: {}ms [det_pre={}ms det_ort={}ms det_post={}ms rec_pre={}ms rec_ort={}ms rec_ctc={}ms | boxes={} batches={} max_rec_w={} seq={} cls={}]",
                             kind.as_str(),
                             idx + 1,
                             ms,
-                            last_nodes.len(),
                             st.det_pre_ms,
                             st.det_ort_ms,
                             st.det_post_ms,
@@ -876,9 +893,10 @@ fn run_bench_ocr(image: &std::path::Path, runs: usize) {
                     }
                     let avg = warm_sum.checked_div(warm_cnt).unwrap_or(0);
                     println!(
-                        "  {} avg (excl. cold warmup if runs>1): {}ms",
+                        "  {} avg (excl. cold warmup if runs>1): {}ms ({} lines in last run)",
                         kind.as_str(),
-                        avg
+                        avg,
+                        last_nodes.len(),
                     );
                     for n in last_nodes.iter().take(12) {
                         println!("    - {}", n.name.as_deref().unwrap_or(""));
