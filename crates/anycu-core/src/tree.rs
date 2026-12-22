@@ -177,7 +177,7 @@ pub fn format_node_line(node: &UiNode, depth: usize) -> String {
     let indent = "  ".repeat(depth);
     let mut line = format!("{indent}- {}", node.role);
     if let Some(name) = node.name.as_deref().filter(|s| !s.trim().is_empty()) {
-        let escaped = name.replace('"', "\\\"");
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
         line.push_str(&format!(" \"{escaped}\""));
     }
 
@@ -914,6 +914,36 @@ mod tests {
         let a = r#"button "[Draft] Save" [ref=e4, @(10,20,80x30)]"#;
         let b = r#"button "[Draft] Save" [ref=e9, @(10,20,80x30)]"#;
         assert_eq!(normalize_line_for_diff(a), normalize_line_for_diff(b));
+
+        let mk = |r: &str, name: &str| UiNode {
+            ref_id: r.into(),
+            role: "AXStaticText".into(),
+            name: Some(name.into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 20.0,
+            }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec![],
+            backend_key: None,
+            children: vec![],
+        };
+        let n1 = format_node_line(&mk("e1", r#"C:\Users\"#), 0);
+        let n2 = format_node_line(&mk("e2", r#"C:\Users\"#), 0);
+        assert_eq!(normalize_line_for_diff(&n1), normalize_line_for_diff(&n2));
+
+        let q1 = format_node_line(&mk("e3", r#"Say "[hi]"\"#), 0);
+        let q2 = format_node_line(&mk("e4", r#"Say "[hi]"\"#), 0);
+        assert_eq!(normalize_line_for_diff(&q1), normalize_line_for_diff(&q2));
     }
 
     #[test]

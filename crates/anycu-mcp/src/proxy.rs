@@ -41,21 +41,61 @@ async fn ping_daemon(socket_path: Option<&Path>) -> bool {
     )
 }
 
+const MAX_STARTUP_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn open_bounded_startup_log(path: &Path, max_bytes: u64) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            let is_anycu_dir = parent.file_name().is_some_and(|n| n == ".anycu");
+            if is_anycu_dir || !existed {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open startup log symlink",
+        ));
+    }
+    let truncate = std::fs::symlink_metadata(path).is_ok_and(|m| m.len() > max_bytes);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn open_daemon_startup_stderr() -> Stdio {
     let log_path = anycu_daemon::default_ipc_socket_path()
         .parent()
         .map(|dir| dir.join("daemon-startup.log"));
-    if let Some(path) = log_path {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            return Stdio::from(file);
-        }
+    if let Some(path) = log_path
+        && let Ok(file) = open_bounded_startup_log(&path, MAX_STARTUP_LOG_BYTES)
+    {
+        return Stdio::from(file);
     }
     Stdio::null()
 }
@@ -97,4 +137,61 @@ pub(crate) async fn ensure_daemon_running() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn open_bounded_startup_log_appends_below_limit_and_truncates_above() {
+        let dir = std::env::temp_dir().join(format!("anycu-proxy-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("daemon-startup.log");
+
+        {
+            let mut f = open_bounded_startup_log(&log, 64).unwrap();
+            f.write_all(b"line1\n").unwrap();
+        }
+        {
+            let mut f = open_bounded_startup_log(&log, 64).unwrap();
+            f.write_all(b"line2\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "line1\nline2\n");
+
+        std::fs::write(&log, vec![b'x'; 128]).unwrap();
+        {
+            let mut f = open_bounded_startup_log(&log, 64).unwrap();
+            f.write_all(b"fresh\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "fresh\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_bounded_startup_log_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!("anycu-proxy-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.log");
+        let link = dir.join("daemon-startup.log");
+        std::fs::write(&target, b"keep-me\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = open_bounded_startup_log(&link, 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep-me\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

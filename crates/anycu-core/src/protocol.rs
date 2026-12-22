@@ -560,19 +560,15 @@ pub fn normalize_scroll_axes(
     dx: Option<f64>,
     dy: Option<f64>,
 ) -> Result<NormalizedScrollAxes, String> {
+    if page.is_some_and(|v| !v.is_finite())
+        || dx.is_some_and(|v| !v.is_finite())
+        || dy.is_some_and(|v| !v.is_finite())
+    {
+        return Err("scroll values must be finite numbers".into());
+    }
     let Some(dir_raw) = direction.map(str::trim).filter(|s| !s.is_empty()) else {
-        if page.is_some_and(|v| !v.is_finite())
-            || dx.is_some_and(|v| !v.is_finite())
-            || dy.is_some_and(|v| !v.is_finite())
-        {
-            return Err("scroll values must be finite numbers".into());
-        }
         return Ok((page, dx, dy));
     };
-    let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite());
-    let dx = clean_opt(dx);
-    let dy = clean_opt(dy);
-    let page = clean_opt(page);
     let vertical_mag = dy
         .map(f64::abs)
         .filter(|v| *v > 0.0)
@@ -716,6 +712,8 @@ mod tests {
             (None, Some(120.0), Some(-480.0))
         );
         assert!(normalize_scroll_axes(None, None, None, Some(f64::INFINITY)).is_err());
+        assert!(normalize_scroll_axes(Some("down"), None, None, Some(f64::NAN)).is_err());
+        assert!(normalize_scroll_axes(Some("down"), None, None, Some(f64::INFINITY)).is_err());
     }
 
     #[test]

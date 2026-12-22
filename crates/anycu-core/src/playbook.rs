@@ -65,12 +65,23 @@ fn substitute_str_single_pass(s: &str, params: &HashMap<String, String>) -> Stri
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 2..];
         if let Some(end) = after_open.find("}}") {
-            let key = &after_open[..end];
-            if let Some(val) = params.get(key) {
+            let candidate = &after_open[..end];
+            if let Some(nested) = candidate.find("{{") {
+                out.push_str("{{");
+                out.push_str(&candidate[..nested]);
+                rest = &after_open[nested..];
+                continue;
+            }
+            if candidate.starts_with('{') {
+                out.push('{');
+                rest = &rest[start + 1..];
+                continue;
+            }
+            if let Some(val) = params.get(candidate) {
                 out.push_str(val);
             } else {
                 out.push_str("{{");
-                out.push_str(key);
+                out.push_str(candidate);
                 out.push_str("}}");
             }
             rest = &after_open[end + 2..];
@@ -119,5 +130,22 @@ mod tests {
         let input = serde_json::json!("{{greeting}} -> {{name}} ({{missing}})");
         let out = substitute_playbook_params(&input, &params);
         assert_eq!(out, serde_json::json!("Hi {{name}} -> ALICE ({{missing}})"));
+
+        assert_eq!(
+            substitute_playbook_params(&serde_json::json!("{{{name}}}"), &params),
+            serde_json::json!("{ALICE}")
+        );
+        assert_eq!(
+            substitute_playbook_params(&serde_json::json!("{{{{name}}}}"), &params),
+            serde_json::json!("{{ALICE}}")
+        );
+        assert_eq!(
+            substitute_playbook_params(&serde_json::json!("{{bad {{name}}"), &params),
+            serde_json::json!("{{bad ALICE")
+        );
+        assert_eq!(
+            substitute_playbook_params(&serde_json::json!("{{{missing}}}"), &params),
+            serde_json::json!("{{{missing}}}")
+        );
     }
 }

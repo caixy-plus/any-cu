@@ -21,8 +21,8 @@ use tokio::sync::broadcast::error::RecvError;
 #[cfg(target_os = "macos")]
 use crate::commands::push_pip_preview_frame;
 use crate::commands::{
-    AppUiState, hide_pip_preview, open_or_focus_dashboard, set_pip_paused, show_pip_preview,
-    tick_handoff_impl,
+    AppUiState, hide_permission_guide_window, hide_pip_preview, open_or_focus_dashboard,
+    set_pip_paused, show_pip_preview, tick_handoff_impl,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::commands::{PreviewFramePayload, encode_rgba_to_png_base64};
@@ -177,13 +177,19 @@ fn spawn_hud_event_bridge(app: AppHandle<Wry>, engine: Arc<AnyCuEngine>) {
     tauri::async_runtime::spawn(async move {
         loop {
             let state = app.state::<AppUiState>();
-            let needs_timer = {
+            let (expired, needs_timer) = {
                 let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard
+                let expired = guard
                     .handoff_flow
                     .cancel_if_expired(anycu_core::permissions::DEFAULT_HANDOFF_TIMEOUT);
-                guard.visibility.visible || guard.handoff_flow.target_kind.is_some()
+                (
+                    expired,
+                    guard.visibility.visible || guard.handoff_flow.target_kind.is_some(),
+                )
             };
+            if expired {
+                hide_permission_guide_window(&app);
+            }
 
             if needs_timer {
                 tokio::select! {

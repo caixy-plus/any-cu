@@ -237,8 +237,11 @@ if (!globalThis.__anycu_sdk_installed) {
       }
     },
     waitUntilUnlocked: async (opts = {}) => {
-      const rawTimeout = Number(opts.timeout_ms ?? 300000);
-      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? rawTimeout : 300000;
+      const rawTimeout = Number(opts.timeout_ms ?? 25000);
+      const timeoutMs =
+        Number.isFinite(rawTimeout) && rawTimeout >= 0
+          ? Math.min(44000, rawTimeout)
+          : 25000;
       const rawInterval = Number(opts.interval_ms ?? 1000);
       const intervalMs = Math.max(100, Number.isFinite(rawInterval) ? rawInterval : 1000);
       const started = Date.now();
@@ -906,7 +909,7 @@ impl InnerKernel {
                 let sleep_fn = Function::new(
                     ctx.clone(),
                     Async(|ms: u64| async move {
-                        let clamped = ms.min(60_000);
+                        let clamped = ms.min(45_000);
                         tokio::time::sleep(Duration::from_millis(clamped)).await;
                         rquickjs::Result::Ok(())
                     }),
@@ -1640,5 +1643,59 @@ mod tests {
             "expected workspace_id target label in receipt: {:?}",
             out.meta.receipts
         );
+    }
+
+    #[tokio::test]
+    async fn wait_until_unlocked_clamps_timeout_within_script_budget() {
+        struct LockedHost;
+        #[async_trait]
+        impl ScriptHost for LockedHost {
+            async fn call(
+                &self,
+                method: &str,
+                _args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                match method {
+                    "is_screen_locked" => Ok(json!({ "ok": true, "screen_locked": true })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            }
+        }
+
+        let mut kernel = ScriptKernel::new(Arc::new(LockedHost)).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const origNow = Date.now;
+                const origSleep = anycu.sleep;
+                let t = 0;
+                Date.now = () => {
+                  const v = t;
+                  t += 1000;
+                  return v;
+                };
+                anycu.sleep = async () => {};
+                try {
+                  const defRes = await anycu.waitUntilUnlocked({ interval_ms: 100 });
+                  t = 0;
+                  const hugeRes = await anycu.waitUntilUnlocked({ timeout_ms: 300000, interval_ms: 100 });
+                  return { defRes, hugeRes };
+                } finally {
+                  Date.now = origNow;
+                  anycu.sleep = origSleep;
+                }
+                "#,
+                ScriptScope::Cell,
+                Some(5000),
+            )
+            .await;
+
+        assert!(out.ok, "err: {:?}", out.error);
+        let def_waited = out.value["defRes"]["waited_ms"].as_u64().unwrap();
+        let huge_waited = out.value["hugeRes"]["waited_ms"].as_u64().unwrap();
+        assert_eq!(out.value["defRes"]["ok"], json!(false));
+        assert_eq!(out.value["hugeRes"]["ok"], json!(false));
+        assert!(def_waited <= 25_000, "default wait exceeded 25s: {def_waited}");
+        assert!(huge_waited <= 44_000, "clamped wait exceeded 44s: {huge_waited}");
     }
 }

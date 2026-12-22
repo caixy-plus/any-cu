@@ -162,6 +162,19 @@ pub fn show_permission_guide_window(app: &AppHandle<Wry>, kind: PermissionKind) 
     }
 }
 
+pub fn hide_permission_guide_window(app: &AppHandle<Wry>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            mac_guide::hide_if_visible_on_main(|_| {});
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac_pip {
     use std::cell::RefCell;
@@ -287,16 +300,17 @@ pub fn toggle_pip_enabled_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool
 }
 
 pub fn tick_handoff_impl(app: &AppHandle<Wry>, state: &AppUiState) {
-    let target_kind = {
+    let (expired, target_kind) = {
         let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
+        let expired = guard
             .handoff_flow
-            .cancel_if_expired(anycu_core::permissions::DEFAULT_HANDOFF_TIMEOUT)
-        {
-            return;
-        }
-        guard.handoff_flow.target_kind
+            .cancel_if_expired(anycu_core::permissions::DEFAULT_HANDOFF_TIMEOUT);
+        (expired, guard.handoff_flow.target_kind)
     };
+    if expired {
+        hide_permission_guide_window(app);
+        return;
+    }
     let Some(target_kind) = target_kind else {
         return;
     };
