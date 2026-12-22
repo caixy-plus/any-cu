@@ -328,7 +328,10 @@ impl AnyCuEngine {
     }
 
     pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
-        *self.tokio_handle.lock().unwrap() = Some(handle.clone());
+        *self
+            .tokio_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
         let preview = Arc::clone(&self.preview);
         handle.clone().spawn(async move {
             preview.set_runtime_handle(handle).await;
@@ -338,7 +341,7 @@ impl AnyCuEngine {
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.tokio_handle
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
@@ -346,7 +349,7 @@ impl AnyCuEngine {
     /// Extends a 90-second display/system wake assertion across active multi-turn MCP automation
     /// so the OS does not idle-lock between tool calls while the agent thinks, dropping cleanly to
     /// zero assertions once idle (`ZERO_IDLE_OVERHEAD`).
-    fn refresh_active_wake_lease(&self, reason: &str) -> WakeAssertionGuard {
+    fn refresh_active_wake_lease(&self, reason: &str) {
         let generation = self
             .wake_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -375,7 +378,6 @@ impl AnyCuEngine {
                 }
             });
         }
-        WakeAssertionGuard::acquire(reason)
     }
 
     /// Dispatches a `DaemonRequest` onto the Tokio runtime safely from non-Tokio threads (e.g. GPUI UI).
@@ -383,7 +385,7 @@ impl AnyCuEngine {
         let handle_opt = self
             .tokio_handle
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
         if let Some(handle) = handle_opt {
@@ -942,14 +944,11 @@ impl AnyCuEngine {
                     .await
             }
             DaemonRequest::ResetScript { session_id } => {
-                let sessions = self
+                let _sessions = self
                     .script_kernels
                     .lock()
                     .await
                     .take(session_id.as_deref());
-                for k in sessions {
-                    let _ = k.lock().await.reset().await;
-                }
                 DaemonResponse::Ack {
                     ok: true,
                     message: Some("script kernel reset".into()),
@@ -1172,11 +1171,37 @@ impl AnyCuEngine {
         som: bool,
     ) -> DaemonResponse {
         let t0 = Instant::now();
-        let _wake_guard = self.refresh_active_wake_lease("anyCu observe");
+        self.refresh_active_wake_lease("anyCu observe");
         let lock = self.lock_for_target(&target).await;
         let t_lock = Instant::now();
         let _guard = lock.lock().await;
         let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+
+        if let TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id,
+        } = &target
+            && *window_id > 0
+            && !self.desktop.matches_window_owner(app_id, *pid, *window_id)
+        {
+            let msg = "application, PID and window identity do not match".to_string();
+            self.record_error_audit(
+                "observe",
+                Some(app_id),
+                Some(ChannelKind::Ax),
+                t0.elapsed().as_millis() as u64,
+                ActionErrorCode::TargetNotFound,
+                None,
+                &msg,
+            );
+            return DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                message: msg,
+                missing_permission: None,
+                suggested_action: Some("list_targets".into()),
+            };
+        }
 
         if let TargetId::DesktopWindow {
             app_id,
@@ -1739,29 +1764,16 @@ impl AnyCuEngine {
     }
 
     async fn handle_action(&self, req: ActionRequest, checked: Option<bool>) -> DaemonResponse {
-        // Serialize navigation before evaluating pause and policy: a queued
-        // command may have waited for the previous document to settle.
+        // Serialize all targeted BrowserTabAction commands (navigation, close,
+        // wait_for, handle_dialog, upload_file, set_download_behavior, cdp) before
+        // evaluating pause and policy so queued commands observe pause state and
+        // never race on the same tab.
         let paused = self.is_paused();
-        let _navigation = if !paused && let ActionRequest::BrowserTab { tab_action } = &req {
-            let target = match tab_action {
-                BrowserTabAction::Goto { target, .. }
-                | BrowserTabAction::Reload { target, .. }
-                | BrowserTabAction::Back { target }
-                | BrowserTabAction::Forward { target } => Some(target),
-                BrowserTabAction::Cdp { target, method, .. }
-                    if matches!(
-                        method.as_str(),
-                        "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry"
-                    ) =>
-                {
-                    Some(target)
-                }
-                _ => None,
-            };
-            match target {
-                Some(t) => Some(self.lock_for_target(t).await.lock_owned().await),
-                None => None,
-            }
+        let _tab_lock = if !paused
+            && let ActionRequest::BrowserTab { tab_action } = &req
+            && let Some(target) = browser_tab_action_target(tab_action)
+        {
+            Some(self.lock_for_target(target).await.lock_owned().await)
         } else {
             None
         };
@@ -1784,7 +1796,7 @@ impl AnyCuEngine {
             };
         }
 
-        let _wake_guard = self.refresh_active_wake_lease("anyCu action");
+        self.refresh_active_wake_lease("anyCu action");
 
         match self.policy.lock().await.evaluate(&req) {
             PolicyDecision::Allow => {}
@@ -1811,8 +1823,40 @@ impl AnyCuEngine {
             return self.handle_workspace_action(workspace_action).await;
         }
 
-        if let ActionRequest::BrowserTab { .. } = &req {
-            let receipt = self.browser.execute_action(&req, None, None).await;
+        if let ActionRequest::BrowserTab { tab_action } = &req {
+            let upload_target = match tab_action {
+                BrowserTabAction::UploadFile { target, .. } => Some(target.clone()),
+                _ => None,
+            };
+            let mut req = req;
+            let (resolved_backend_node_id, resolved_rect) = if let Some(target) = upload_target {
+                match self.ground_action(&target, &mut req).await {
+                    Ok((backend_key, rect, _)) => (
+                        backend_key.as_deref().and_then(|k| k.parse::<i64>().ok()),
+                        rect,
+                    ),
+                    Err(resp) => {
+                        if let DaemonResponse::Error { code, message, .. } = &resp {
+                            self.record_error_audit(
+                                "browser_tab",
+                                Some(target.app_identifier()),
+                                Some(ChannelKind::Dom),
+                                0,
+                                *code,
+                                action_locator_kind(&req),
+                                message,
+                            );
+                        }
+                        return resp;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            let receipt = self
+                .browser
+                .execute_action(&req, resolved_backend_node_id, resolved_rect)
+                .await;
             if let Some(kind) = receipt.missing_permission {
                 self.notify_missing_permission(kind, "等待你在 Chrome 点击「允许」远程调试")
                     .await;
@@ -1857,12 +1901,22 @@ impl AnyCuEngine {
             pid,
             window_id,
         } = &target
-            && matches!(req, ActionRequest::Click { .. })
+            && *window_id > 0
             && !self.desktop.matches_window_owner(app_id, *pid, *window_id)
         {
+            let msg = "application, PID and window identity do not match".to_string();
+            self.record_error_audit(
+                action_op_name(&req),
+                Some(app_id),
+                Some(ChannelKind::Ax),
+                0,
+                ActionErrorCode::TargetNotFound,
+                action_locator_kind(&req),
+                &msg,
+            );
             return DaemonResponse::Error {
                 code: ActionErrorCode::TargetNotFound,
-                message: "application, PID and window identity do not match".into(),
+                message: msg,
                 missing_permission: None,
                 suggested_action: Some("list_targets".into()),
             };
@@ -2372,6 +2426,7 @@ impl AnyCuEngine {
         DaemonResponse::Action(receipt)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn ground_action(
         &self,
         target: &TargetId,
@@ -2425,6 +2480,9 @@ impl AnyCuEngine {
             ActionRequest::TypeText { locator, .. }
             | ActionRequest::Paste { locator, .. }
             | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
+            ActionRequest::BrowserTab {
+                tab_action: BrowserTabAction::UploadFile { locator, .. },
+            } => Some(locator),
             _ => None,
         };
 
@@ -2486,10 +2544,22 @@ impl AnyCuEngine {
                 css,
             } => {
                 if matches!(target, TargetId::BrowserTab { .. }) {
+                    let snapshots = self.snapshots.lock().await;
                     if css.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        if snapshots.latest_snapshot(target).is_none()
+                            && snapshots.latest_screenshot(target).is_none()
+                        {
+                            return Err(DaemonResponse::Error {
+                                code: ActionErrorCode::StaleSnapshot,
+                                message:
+                                    "no fresh browser snapshot or screenshot for CSS locator; call observe first"
+                                        .into(),
+                                missing_permission: None,
+                                suggested_action: Some("re_observe".into()),
+                            });
+                        }
                         return Ok((None, None, None));
                     }
-                    let snapshots = self.snapshots.lock().await;
                     let Some(rec) = snapshots.latest_snapshot(target) else {
                         return Err(DaemonResponse::Error {
                             code: ActionErrorCode::StaleSnapshot,
@@ -2706,7 +2776,7 @@ impl AnyCuEngine {
         timeout_ms: Option<u64>,
         session_id: Option<&str>,
     ) -> DaemonResponse {
-        let _wake_guard = self.refresh_active_wake_lease("anyCu run_script");
+        self.refresh_active_wake_lease("anyCu run_script");
         let parsed_scope = ScriptScope::from_opt(scope);
         let t0 = Instant::now();
 
@@ -3219,6 +3289,22 @@ fn action_coords_rect(req: &ActionRequest, resolved_rect: Option<Rect>) -> Optio
     })
 }
 
+fn browser_tab_action_target(tab_action: &BrowserTabAction) -> Option<&TargetId> {
+    match tab_action {
+        BrowserTabAction::Open { .. } | BrowserTabAction::Attach { .. } => None,
+        BrowserTabAction::Goto { target, .. }
+        | BrowserTabAction::Back { target }
+        | BrowserTabAction::Forward { target }
+        | BrowserTabAction::Reload { target, .. }
+        | BrowserTabAction::Close { target }
+        | BrowserTabAction::WaitFor { target, .. }
+        | BrowserTabAction::HandleDialog { target, .. }
+        | BrowserTabAction::UploadFile { target, .. }
+        | BrowserTabAction::SetDownloadBehavior { target, .. }
+        | BrowserTabAction::Cdp { target, .. } => Some(target),
+    }
+}
+
 fn action_target(req: &ActionRequest) -> Option<&TargetId> {
     match req {
         ActionRequest::Click { target, .. }
@@ -3285,6 +3371,9 @@ fn action_locator_kind(req: &ActionRequest) -> Option<String> {
         ActionRequest::TypeText { locator, .. }
         | ActionRequest::Paste { locator, .. }
         | ActionRequest::Scroll { locator, .. } => locator.as_ref(),
+        ActionRequest::BrowserTab {
+            tab_action: BrowserTabAction::UploadFile { locator, .. },
+        } => Some(locator),
         ActionRequest::Drag { .. } => return Some("coords".into()),
         _ => None,
     }?;
@@ -3491,5 +3580,230 @@ mod tests {
             detector.classify_and_record(&sparse_obs),
             (Some("sparse_ax_no_ocr".into()), None)
         );
+    }
+
+    struct DenyOwnerDesktopBackend;
+
+    #[async_trait]
+    impl DesktopBackend for DenyOwnerDesktopBackend {
+        async fn list_apps(
+            &self,
+            _running_only: bool,
+        ) -> Result<Vec<anycu_core::AppInfo>, PlatformError> {
+            Ok(vec![])
+        }
+
+        async fn list_windows(
+            &self,
+            _app_id: Option<&str>,
+        ) -> Result<Vec<anycu_core::WindowInfo>, PlatformError> {
+            Ok(vec![])
+        }
+
+        async fn launch_app_background(&self, _app_id: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        async fn observe_window(
+            &self,
+            _pid: u32,
+            _window_id: u64,
+            _mode: ObservationMode,
+            _crop: Option<Rect>,
+            _include_raw_rgba: bool,
+        ) -> Result<anycu_platform::DesktopObserveData, PlatformError> {
+            panic!("observe_window must not be called when matches_window_owner returns false");
+        }
+
+        async fn execute_action(
+            &self,
+            _req: &ActionRequest,
+            _resolved_backend_key: Option<&str>,
+            _resolved_rect: Option<Rect>,
+        ) -> ActionReceipt {
+            panic!("execute_action must not be called when matches_window_owner returns false");
+        }
+
+        fn check_permissions(&self) -> SystemPermissionsReport {
+            SystemPermissionsReport { items: vec![] }
+        }
+
+        fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn request_system_permission(&self, _kind: PermissionKind) -> bool {
+            true
+        }
+
+        fn is_system_settings_active(&self) -> bool {
+            false
+        }
+
+        fn matches_window_owner(&self, _app_id: &str, _pid: u32, _window_id: u64) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn matches_window_owner_rejects_observe_and_non_click_actions() {
+        let engine = AnyCuEngine::new(
+            Arc::new(DenyOwnerDesktopBackend),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::DesktopWindow {
+            app_id: "com.example.App".into(),
+            pid: 1234,
+            window_id: 56,
+        };
+
+        let obs = engine
+            .dispatch(DaemonRequest::Observe {
+                target: target.clone(),
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: None,
+                rect: None,
+                disable_diff: false,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+            })
+            .await;
+        assert!(matches!(
+            obs,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+
+        let key_resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::PressKey {
+                    target,
+                    keys: "Enter".into(),
+                },
+            })
+            .await;
+        assert!(matches!(
+            key_resp,
+            DaemonResponse::Error {
+                code: ActionErrorCode::TargetNotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn browser_tab_upload_file_validates_grounding() {
+        let engine = AnyCuEngine::new(
+            Arc::from(anycu_platform::create_desktop_backend()),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::BrowserTab {
+            browser_id: "b1".into(),
+            tab_id: "t1".into(),
+        };
+        let resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::BrowserTab {
+                    tab_action: BrowserTabAction::UploadFile {
+                        target,
+                        locator: TargetLocator::Ref {
+                            ref_id: "e1".into(),
+                            snapshot_id: anycu_core::SnapshotId("stale-snap".into()),
+                        },
+                        files: vec!["/tmp/a.txt".into()],
+                    },
+                },
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error {
+                code: ActionErrorCode::StaleSnapshot,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn browser_tab_non_navigation_actions_acquire_target_lock() {
+        let engine = AnyCuEngine::new(
+            Arc::from(anycu_platform::create_desktop_backend()),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::BrowserTab {
+            browser_id: "test".into(),
+            tab_id: "locked".into(),
+        };
+        let held = engine.lock_for_target(&target).await.lock_owned().await;
+        let queued = engine.handle_action(
+            ActionRequest::BrowserTab {
+                tab_action: BrowserTabAction::Close {
+                    target: target.clone(),
+                },
+            },
+            None,
+        );
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("Close bypassed an in-flight tab lock"),
+            _ = std::future::ready(()) => {}
+        }
+        engine.paused.store(true, Ordering::Relaxed);
+        drop(held);
+        assert!(matches!(
+            queued.await,
+            DaemonResponse::Error {
+                code: ActionErrorCode::PausedByUser,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn browser_tab_semantic_css_requires_fresh_snapshot() {
+        let engine = AnyCuEngine::new(
+            Arc::from(anycu_platform::create_desktop_backend()),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::BrowserTab {
+            browser_id: "b1".into(),
+            tab_id: "t1".into(),
+        };
+        let resp = engine
+            .dispatch(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Click {
+                    target,
+                    locator: TargetLocator::Semantic {
+                        role: None,
+                        name: None,
+                        label: None,
+                        placeholder: None,
+                        css: Some("button.submit".into()),
+                    },
+                    button: anycu_core::MouseButton::Left,
+                    count: 1,
+                    hold_ms: 25,
+                    channel_pref: anycu_core::ActionChannelPreference::Auto,
+                },
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error {
+                code: ActionErrorCode::StaleSnapshot,
+                ..
+            }
+        ));
     }
 }

@@ -17,6 +17,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CHECKSUMS_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 10;
 
 /// Result of checking GitHub Releases for a newer version of `anycu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +171,7 @@ pub fn extract_binary_from_zip(zip_bytes: &[u8], binary_name: &str) -> Result<Ve
         zip::ZipArchive::new(cursor).map_err(|e| format!("failed to open zip archive: {e}"))?;
 
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("failed to read zip entry {idx}: {e}"))?;
         if entry.is_dir() {
@@ -180,10 +184,26 @@ pub fn extract_binary_from_zip(zip_bytes: &[u8], binary_name: &str) -> Result<Ve
             continue;
         };
         if fname.eq_ignore_ascii_case(binary_name) {
-            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(format!(
+                    "zip entry '{fname}' exceeds maximum allowed size ({} bytes)",
+                    MAX_EXTRACTED_BINARY_BYTES
+                ));
+            }
+            let mut buf = Vec::new();
+            let prealloc = entry.size().min(MAX_METADATA_BYTES) as usize;
+            buf.try_reserve(prealloc)
+                .map_err(|e| format!("failed to allocate extraction buffer for {fname}: {e}"))?;
             entry
+                .take(MAX_EXTRACTED_BINARY_BYTES + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("failed to extract {fname}: {e}"))?;
+            if buf.len() as u64 > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(format!(
+                    "extracted binary {fname} exceeds maximum allowed size ({} bytes)",
+                    MAX_EXTRACTED_BINARY_BYTES
+                ));
+            }
             if buf.is_empty() {
                 return Err(format!("extracted binary {fname} is empty"));
             }
@@ -192,6 +212,83 @@ pub fn extract_binary_from_zip(zip_bytes: &[u8], binary_name: &str) -> Result<Ve
     }
 
     Err(format!("binary '{binary_name}' not found inside zip archive"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn create_exclusive_temp_dir() -> Result<PathBuf, String> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..64u32 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u32(attempt);
+        let token = hasher.finish();
+        let candidate = base.join(format!("anycu-upd-{pid}-{token:016x}"));
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp dir failed: {e}")),
+        }
+    }
+    Err("failed to allocate unique temp directory after 64 attempts".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_regular_file_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat extracted binary failed: {e}")),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(format!(
+            "refusing to read symlink from tar.gz archive: {}",
+            path.display()
+        ));
+    }
+    if !ft.is_file() {
+        return Ok(None);
+    }
+    if meta.len() == 0 {
+        return Err(format!("extracted binary {} is empty", path.display()));
+    }
+    if meta.len() > MAX_EXTRACTED_BINARY_BYTES {
+        return Err(format!(
+            "extracted binary {} exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            MAX_EXTRACTED_BINARY_BYTES
+        ));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve(meta.len() as usize)
+        .map_err(|e| format!("failed to allocate extraction buffer: {e}"))?;
+    fs::File::open(path)
+        .map_err(|e| format!("open extracted binary failed: {e}"))?
+        .take(MAX_EXTRACTED_BINARY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read extracted binary failed: {e}"))?;
+    if buf.len() as u64 > MAX_EXTRACTED_BINARY_BYTES {
+        return Err(format!(
+            "extracted binary {} exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            MAX_EXTRACTED_BINARY_BYTES
+        ));
+    }
+    if buf.is_empty() {
+        return Err(format!("extracted binary {} is empty", path.display()));
+    }
+    Ok(Some(buf))
 }
 
 /// Extracts `binary_name` from a `.tar.gz` archive (supported on Unix hosts via system `tar`).
@@ -204,12 +301,7 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8], binary_name: &str) -> Res
         }
     }
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let work_dir = std::env::temp_dir().join(format!("anycu-upd-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
+    let work_dir = create_exclusive_temp_dir()?;
     let _guard = TempDirGuard(work_dir.clone());
 
     let archive_path = work_dir.join("release.tar.gz");
@@ -218,6 +310,8 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8], binary_name: &str) -> Res
     let status = std::process::Command::new("tar")
         .arg("-xzf")
         .arg(&archive_path)
+        .arg("--no-same-owner")
+        .arg("--no-same-permissions")
         .arg("-C")
         .arg(&work_dir)
         .status()
@@ -227,17 +321,17 @@ pub fn extract_binary_from_targz(archive_bytes: &[u8], binary_name: &str) -> Res
     }
 
     let direct = work_dir.join(binary_name);
-    if direct.is_file() {
-        return fs::read(&direct).map_err(|e| format!("read extracted binary failed: {e}"));
+    if let Some(bytes) = read_regular_file_bounded(&direct)? {
+        return Ok(bytes);
     }
     for entry in fs::read_dir(&work_dir).map_err(|e| format!("scan extracted dir failed: {e}"))? {
         let p = entry.map_err(|e| e.to_string())?.path();
-        if p.is_file()
-            && p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == binary_name)
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == binary_name)
+            && let Some(bytes) = read_regular_file_bounded(&p)?
         {
-            return fs::read(&p).map_err(|e| format!("read extracted binary failed: {e}"));
+            return Ok(bytes);
         }
     }
     Err(format!("binary '{binary_name}' not found inside tar.gz archive"))
@@ -288,8 +382,14 @@ pub fn install_binary_safely(current_exe: &Path, new_binary: &[u8]) -> Result<Pa
     #[cfg(windows)]
     {
         let old_path = parent.join(format!("{file_name}.old"));
-        if old_path.exists() {
-            let _ = fs::remove_file(&old_path);
+        if old_path.exists()
+            && let Err(e) = fs::remove_file(&old_path)
+        {
+            let _ = fs::remove_file(&new_path);
+            return Err(format!(
+                "failed to remove stale backup {}: {e}",
+                old_path.display()
+            ));
         }
         if current_exe.exists()
             && let Err(e) = fs::rename(current_exe, &old_path)
@@ -301,10 +401,16 @@ pub fn install_binary_safely(current_exe: &Path, new_binary: &[u8]) -> Result<Pa
             ));
         }
         if let Err(e) = fs::rename(&new_path, current_exe) {
-            if old_path.exists() {
-                let _ = fs::rename(&old_path, current_exe);
-            }
             let _ = fs::remove_file(&new_path);
+            if old_path.exists()
+                && let Err(rollback_err) = fs::rename(&old_path, current_exe)
+            {
+                return Err(format!(
+                    "failed to place updated executable {}: {e}; rollback failed ({rollback_err}) — restore manually from {}",
+                    current_exe.display(),
+                    old_path.display()
+                ));
+            }
             return Err(format!(
                 "failed to place updated executable {}: {e}",
                 current_exe.display()
@@ -336,17 +442,116 @@ fn release_api_url() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASES_API_URL.to_string())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+        || host.eq_ignore_ascii_case("localhost")
+}
+
+fn validate_update_url(raw: &str, label: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|e| format!("invalid {label} URL '{raw}': {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if scheme.eq_ignore_ascii_case("http")
+        && parsed.host_str().is_some_and(is_loopback_host)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing insecure {label} URL '{raw}': HTTPS is required (HTTP only allowed for loopback)"
+    ))
+}
+
+fn check_redirect_allowed(
+    had_https: bool,
+    next_scheme: &str,
+    next_host: Option<&str>,
+    hops_so_far: usize,
+) -> Result<(), &'static str> {
+    if hops_so_far >= MAX_REDIRECT_HOPS {
+        return Err("too many redirects");
+    }
+    if had_https && !next_scheme.eq_ignore_ascii_case("https") {
+        return Err("refusing HTTPS downgrade redirect");
+    }
+    if next_scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if next_scheme.eq_ignore_ascii_case("http") && next_host.is_some_and(is_loopback_host) {
+        return Ok(());
+    }
+    Err("refusing non-HTTPS redirect")
+}
+
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let had_https = attempt
+            .previous()
+            .iter()
+            .any(|u| u.scheme().eq_ignore_ascii_case("https"));
+        let next = attempt.url();
+        match check_redirect_allowed(
+            had_https,
+            next.scheme(),
+            next.host_str(),
+            attempt.previous().len(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            )),
+        }
+    });
     reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(policy)
         .user_agent(format!("anyCu/{CURRENT_VERSION}"))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    if let Some(len) = resp.content_length() {
+        let cap = usize::try_from(len).unwrap_or(0).min(8 * 1024 * 1024);
+        let _ = buf.try_reserve(cap);
+    }
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read {label}: {e}"))?
+    {
+        let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(format!(
+                "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Queries GitHub Releases for the latest non-draft release and compares against `CURRENT_VERSION`.
 pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let url = release_api_url();
+    validate_update_url(&url, "release API")?;
     let client = build_http_client(REQUEST_TIMEOUT)?;
     let resp = client
         .get(&url)
@@ -362,10 +567,7 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         ));
     }
 
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("failed to read update metadata: {e}"))?;
+    let body = read_response_bytes_bounded(resp, MAX_METADATA_BYTES, "update metadata").await?;
     let release: GithubReleaseDto =
         serde_json::from_slice(&body).map_err(|e| format!("invalid release JSON: {e}"))?;
 
@@ -442,12 +644,14 @@ pub async fn download_and_install_update(
         .asset_url
         .as_deref()
         .ok_or_else(|| "release asset download URL missing".to_string())?;
+    validate_update_url(asset_url, "release asset")?;
 
     let client = build_http_client(DOWNLOAD_TIMEOUT)?;
 
     let expected_sha256 = if let Some(ref digest) = check.expected_sha256 {
         digest.clone()
     } else if let Some(ref sums_url) = check.checksums_url {
+        validate_update_url(sums_url, "SHA256SUMS.txt")?;
         let sums_resp = client
             .get(sums_url)
             .send()
@@ -459,10 +663,8 @@ pub async fn download_and_install_update(
                 sums_resp.status()
             ));
         }
-        let sums_bytes = sums_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
+        let sums_bytes =
+            read_response_bytes_bounded(sums_resp, MAX_CHECKSUMS_BYTES, "SHA256SUMS.txt").await?;
         let sums_text = String::from_utf8_lossy(&sums_bytes);
         parse_sha256sums(&sums_text, asset_name)
             .ok_or_else(|| format!("SHA256SUMS.txt does not list '{asset_name}'"))?
@@ -483,10 +685,8 @@ pub async fn download_and_install_update(
             dl_resp.status()
         ));
     }
-    let archive_bytes = dl_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("failed to read downloaded archive {asset_name}: {e}"))?;
+    let archive_bytes =
+        read_response_bytes_bounded(dl_resp, MAX_EXTRACTED_BINARY_BYTES, asset_name).await?;
 
     if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
         return Err(format!(
@@ -590,5 +790,66 @@ mod tests {
             let backup = dir.path().join("anycu.exe.old");
             assert_eq!(fs::read(&backup).unwrap(), b"old-binary");
         }
+    }
+
+    #[test]
+    fn extract_binary_from_zip_rejects_oversized_uncompressed_size_header() {
+        // Craft a minimal valid zip whose central directory and local header claim an
+        // uncompressed size exceeding MAX_EXTRACTED_BINARY_BYTES so extraction rejects it
+        // before attempting to allocate or decompress.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("anycu.exe", opts).unwrap();
+            zw.write_all(b"small").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut archive = cursor.into_inner();
+        let fake_size: u32 = u32::try_from(MAX_EXTRACTED_BINARY_BYTES + 1).unwrap();
+        let fake_le = fake_size.to_le_bytes();
+        // Local file header uncompressed size sits at offset 22..26.
+        assert_eq!(&archive[0..4], b"PK\x03\x04");
+        archive[22..26].copy_from_slice(&fake_le);
+        // Central directory header uncompressed size sits at cd_offset + 24..28.
+        let cd_pos = archive
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header present");
+        archive[cd_pos + 24..cd_pos + 28].copy_from_slice(&fake_le);
+
+        let err = extract_binary_from_zip(&archive, "anycu.exe").unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_update_url_enforces_https_except_loopback() {
+        assert!(validate_update_url("https://api.github.com/repos/a/b", "api").is_ok());
+        assert!(validate_update_url("http://127.0.0.1:8080/release.json", "api").is_ok());
+        assert!(validate_update_url("http://localhost:8080/release.json", "api").is_ok());
+        assert!(validate_update_url("http://[::1]:8080/release.json", "api").is_ok());
+
+        assert!(validate_update_url("http://example.com/release.json", "api").is_err());
+        assert!(validate_update_url("http://192.168.1.1/release.json", "api").is_err());
+        assert!(validate_update_url("file:///etc/passwd", "api").is_err());
+        assert!(validate_update_url("not-a-url", "api").is_err());
+    }
+
+    #[test]
+    fn redirect_policy_blocks_https_downgrade_non_loopback_http_and_excess_hops() {
+        assert!(check_redirect_allowed(true, "https", Some("objects.githubusercontent.com"), 1).is_ok());
+        assert!(check_redirect_allowed(false, "http", Some("127.0.0.1"), 1).is_ok());
+        assert!(check_redirect_allowed(false, "http", Some("[::1]"), 1).is_ok());
+
+        assert!(check_redirect_allowed(true, "http", Some("127.0.0.1"), 1).is_err());
+        assert!(check_redirect_allowed(true, "http", Some("example.com"), 1).is_err());
+        assert!(check_redirect_allowed(false, "http", Some("example.com"), 1).is_err());
+        assert!(
+            check_redirect_allowed(true, "https", Some("example.com"), MAX_REDIRECT_HOPS).is_err()
+        );
     }
 }

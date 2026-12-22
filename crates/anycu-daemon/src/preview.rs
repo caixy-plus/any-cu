@@ -32,6 +32,16 @@ impl Default for PreviewHub {
     }
 }
 
+impl Drop for PreviewHub {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
 impl PreviewHub {
     pub fn new() -> Self {
         Self {
@@ -49,11 +59,15 @@ impl PreviewHub {
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers.load(Ordering::Relaxed)
+        self.subscribers.load(Ordering::SeqCst)
     }
 
     pub async fn is_streaming(&self) -> bool {
-        self.task.lock().await.is_some()
+        self.task
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
     }
 
     pub fn set_zoomed_target(&self, target_key: Option<String>) {
@@ -136,20 +150,29 @@ impl PreviewHub {
         hud_tx: broadcast::Sender<HudEvent>,
     ) {
         if enabled {
-            self.subscribers.fetch_add(1, Ordering::Relaxed);
+            self.subscribers.fetch_add(1, Ordering::SeqCst);
             if let Some(t) = target {
                 self.upsert_target(t).await;
             }
             self.ensure_task_started(desktop, browser, hud_tx).await;
         } else {
-            let prev = self.subscribers.load(Ordering::Relaxed);
-            if prev > 0 {
-                let next = self.subscribers.fetch_sub(1, Ordering::Relaxed) - 1;
-                if next == 0 {
-                    self.stop_task().await;
-                    self.active_targets.lock().await.clear();
-                    self.set_zoomed_target(None);
+            let mut cur = self.subscribers.load(Ordering::SeqCst);
+            let prev = loop {
+                if cur == 0 {
+                    break 0;
                 }
+                match self.subscribers.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(p) => break p,
+                    Err(actual) => cur = actual,
+                }
+            };
+            if prev == 1 {
+                self.stop_if_no_subscribers().await;
             }
         }
     }
@@ -167,9 +190,15 @@ impl PreviewHub {
         }
     }
 
-    async fn stop_task(&self) {
-        if let Some(handle) = self.task.lock().await.take() {
-            handle.abort();
+    async fn stop_if_no_subscribers(&self) {
+        let mut guard = self.task.lock().await;
+        if self.subscribers.load(Ordering::SeqCst) == 0 {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+            self.highlights.lock().await.clear();
+            self.active_targets.lock().await.clear();
+            self.set_zoomed_target(None);
         }
     }
 
@@ -180,7 +209,10 @@ impl PreviewHub {
         hud_tx: broadcast::Sender<HudEvent>,
     ) {
         let mut guard = self.task.lock().await;
-        if guard.is_some() {
+        if self.subscribers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
         let handle_opt = self
@@ -193,15 +225,19 @@ impl PreviewHub {
             tracing::warn!("PreviewHub::ensure_task_started called without Tokio runtime handle");
             return;
         };
-        let hub = Arc::clone(self);
+        let hub_weak = Arc::downgrade(self);
         let handle = rt.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(220));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_browser_capture: HashMap<String, Instant> = HashMap::new();
             let mut permission_notified = false;
             let mut bg_rr_idx: usize = 0;
 
             loop {
                 interval.tick().await;
+                let Some(hub) = hub_weak.upgrade() else {
+                    break;
+                };
                 if hub.subscriber_count() == 0 {
                     break;
                 }
@@ -391,5 +427,57 @@ mod tests {
 
         hub.set_highlight(None, None).await;
         assert_eq!(hub.highlight_for_target(k1).await, None);
+    }
+
+    #[tokio::test]
+    async fn preview_hub_concurrent_unsubscribe_saturates_stops_and_restarts() {
+        let hub = Arc::new(PreviewHub::new());
+        let desktop: Arc<dyn DesktopBackend> = Arc::from(anycu_platform::create_desktop_backend());
+        let browser = Arc::new(BrowserManager::new());
+        let (hud_tx, _rx) = broadcast::channel(8);
+
+        hub.set_subscription(
+            None,
+            true,
+            Arc::clone(&desktop),
+            Arc::clone(&browser),
+            hud_tx.clone(),
+        )
+        .await;
+        hub.set_highlight(
+            Some("win:1".into()),
+            Some(Rect {
+                x: 0.1,
+                y: 0.1,
+                width: 0.1,
+                height: 0.1,
+            }),
+        )
+        .await;
+        assert_eq!(hub.subscriber_count(), 1);
+        assert!(hub.is_streaming().await);
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let h = Arc::clone(&hub);
+            let d = Arc::clone(&desktop);
+            let b = Arc::clone(&browser);
+            let tx = hud_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                h.set_subscription(None, false, d, b, tx).await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(hub.subscriber_count(), 0);
+        assert!(!hub.is_streaming().await);
+        assert_eq!(hub.highlight_for_target("win:1").await, None);
+
+        // Re-subscribing after reaching zero restarts streaming cleanly.
+        hub.set_subscription(None, true, desktop, browser, hud_tx)
+            .await;
+        assert_eq!(hub.subscriber_count(), 1);
+        assert!(hub.is_streaming().await);
     }
 }

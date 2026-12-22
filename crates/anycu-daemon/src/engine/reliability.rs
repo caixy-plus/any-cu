@@ -23,6 +23,7 @@ fn unavailable(message: &str) -> DaemonResponse {
 
 impl AnyCuEngine {
     /// Called under the action lock. Resolve before consulting location-only anchor caches.
+    #[allow(clippy::result_large_err)]
     pub(super) async fn ground_toggle(
         &self,
         req: &ActionRequest,
