@@ -59,9 +59,9 @@ impl CapturedRegion {
         if pixels == 0 || rgba.len() != pixels.checked_mul(4)? {
             return None;
         }
-        let coverage = rgba.chunks_exact(4).any(|p| p[3] == 0).then(|| {
+        let coverage = rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0).then(|| {
             let mut bits = vec![0; pixels.div_ceil(8)];
-            for (i, p) in rgba.chunks_exact(4).enumerate() {
+            for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 if p[3] != 0 {
                     bits[i / 8] |= 1 << (i % 8);
                 }
@@ -142,6 +142,12 @@ impl ScreenshotRecord {
         if let Some(vb) = self.view_bounds
             && self.width > 0
             && self.height > 0
+            && vb.width > 0.0
+            && vb.height > 0.0
+            && vb.x.is_finite()
+            && vb.y.is_finite()
+            && vb.width.is_finite()
+            && vb.height.is_finite()
         {
             Point {
                 x: vb.x + x * (vb.width / f64::from(self.width)),
@@ -153,6 +159,15 @@ impl ScreenshotRecord {
     }
 }
 
+fn is_valid_bounds(r: Rect) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width > 0.0
+        && r.height > 0.0
+}
+
 /// Adjusts a captured `Rect` when a window translated cleanly between snapshot/capture time and
 /// action execution time without resizing (e.g. edge-tucked or restored via `AXPosition`).
 pub fn rebase_rect_for_window_move(
@@ -161,6 +176,8 @@ pub fn rebase_rect_for_window_move(
     live_bounds: Option<Rect>,
 ) -> Rect {
     if let (Some(sb), Some(lb)) = (snap_bounds, live_bounds)
+        && is_valid_bounds(sb)
+        && is_valid_bounds(lb)
         && (lb.width - sb.width).abs() < 4.0
         && (lb.height - sb.height).abs() < 4.0
     {
@@ -184,6 +201,8 @@ pub fn rebase_point_for_window_move(
     live_bounds: Option<Rect>,
 ) -> Point {
     if let (Some(sb), Some(lb)) = (snap_bounds, live_bounds)
+        && is_valid_bounds(sb)
+        && is_valid_bounds(lb)
         && (lb.width - sb.width).abs() < 4.0
         && (lb.height - sb.height).abs() < 4.0
     {
@@ -414,6 +433,10 @@ impl SnapshotStore {
             .retain(|_, v| now.saturating_duration_since(v.created_at) <= ttl);
         self.screenshots
             .retain(|_, v| now.saturating_duration_since(v.created_at) <= ttl);
+        self.latest_snapshot_by_target
+            .retain(|_, id| self.snapshots.contains_key(id));
+        self.latest_screenshot_by_target
+            .retain(|_, id| self.screenshots.contains_key(id));
     }
 }
 
@@ -577,5 +600,40 @@ mod tests {
         let resized_b = Some(Rect { x: 1510.0, y: 980.0, width: 920.0, height: 600.0 });
         assert_eq!(rebase_rect_for_window_move(r, snap_b, resized_b), r);
         assert_eq!(rebase_rect_for_window_move(r, None, moved_b), r);
+        let zero_b = Some(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 });
+        assert_eq!(rebase_rect_for_window_move(r, zero_b, moved_b), r);
+    }
+
+    #[test]
+    fn prune_expired_cleans_latest_target_maps_and_map_point_rejects_zero_view_bounds() {
+        let mut store = SnapshotStore::new(Duration::from_millis(20));
+        let target = target_a();
+        let _ = store.insert_snapshot(
+            target.clone(),
+            crate::tree::UiTree {
+                title: "t".into(),
+                url: None,
+                roots: vec![],
+            },
+        );
+        let _ = store.insert_screenshot(target.clone(), 100, 100, 1.0, None);
+        std::thread::sleep(Duration::from_millis(35));
+        store.prune_expired(Instant::now());
+        assert!(store.latest_snapshot_by_target.is_empty());
+        assert!(store.latest_screenshot_by_target.is_empty());
+
+        let rec = ScreenshotRecord {
+            id: ScreenshotId("shot_zero".into()),
+            target,
+            width: 100,
+            height: 100,
+            scale_factor: 1.0,
+            crop: None,
+            view_bounds: Some(Rect { x: 10.0, y: 20.0, width: 0.0, height: 100.0 }),
+            window_bounds: None,
+            regions: vec![],
+            created_at: Instant::now(),
+        };
+        assert_eq!(rec.map_point(40.0, 50.0), Point { x: 40.0, y: 50.0 });
     }
 }

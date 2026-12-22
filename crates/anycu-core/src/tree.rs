@@ -110,29 +110,23 @@ pub struct UiTree {
 impl UiTree {
     pub fn find_by_ref(&self, ref_id: &str) -> Option<&UiNode> {
         let normalized = ref_id.strip_prefix('@').unwrap_or(ref_id);
-        fn walk<'a>(nodes: &'a [UiNode], target: &str) -> Option<&'a UiNode> {
-            for node in nodes {
-                if node.ref_id == target {
-                    return Some(node);
-                }
-                if let Some(found) = walk(&node.children, target) {
-                    return Some(found);
-                }
+        let mut stack: Vec<&UiNode> = self.roots.iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if node.ref_id == normalized {
+                return Some(node);
             }
-            None
+            stack.extend(node.children.iter().rev());
         }
-        walk(&self.roots, normalized)
+        None
     }
 
     pub fn flatten(&self) -> Vec<&UiNode> {
         let mut out = Vec::new();
-        fn walk<'a>(nodes: &'a [UiNode], out: &mut Vec<&'a UiNode>) {
-            for node in nodes {
-                out.push(node);
-                walk(&node.children, out);
-            }
+        let mut stack: Vec<&UiNode> = self.roots.iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            stack.extend(node.children.iter().rev());
         }
-        walk(&self.roots, &mut out);
         out
     }
 }
@@ -240,6 +234,7 @@ struct TreeFilter<'a> {
 
 impl<'a> TreeFilter<'a> {
     fn parse(mut text: &'a str) -> Self {
+        text = text.trim_start();
         let mut f = Self::default();
         loop {
             let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
@@ -255,11 +250,10 @@ impl<'a> TreeFilter<'a> {
             text = rest.trim_start();
         }
         if let Some(literal) = text.strip_prefix("literal:") {
-            f.literal = literal.to_ascii_lowercase();
+            f.literal = literal.to_lowercase();
         } else {
-            let pattern = text
-                .strip_prefix("re:")
-                .or_else(|| text.contains('|').then_some(text));
+            let stripped_re = text.strip_prefix("re:");
+            let pattern = stripped_re.or_else(|| text.contains('|').then_some(text));
             f.regex = pattern.and_then(|p| {
                 regex::RegexBuilder::new(p)
                     .case_insensitive(true)
@@ -267,7 +261,7 @@ impl<'a> TreeFilter<'a> {
                     .build()
                     .ok()
             });
-            f.literal = text.to_ascii_lowercase();
+            f.literal = stripped_re.unwrap_or(text).to_lowercase();
         }
         f
     }
@@ -278,7 +272,7 @@ impl<'a> TreeFilter<'a> {
             && match &self.regex {
                 Some(re) => re.is_match(line),
                 None => {
-                    self.literal.is_empty() || line.to_ascii_lowercase().contains(&self.literal)
+                    self.literal.is_empty() || line.to_lowercase().contains(&self.literal)
                 }
             }
     }
@@ -369,7 +363,7 @@ pub fn render_tree(
     let diff = if offset == 0 && filter.is_none() {
         base.map(|(base_id, base_tree)| {
             let base_lines = render_tree_lines(base_tree, view, None);
-            diff_line_slices(base_id, &base_lines, &lines[start..end])
+            diff_line_slices(base_id, &base_lines, &lines)
         })
     } else {
         None
@@ -400,7 +394,27 @@ pub fn diff_trees(base_id: &SnapshotId, base: &UiTree, current: &UiTree, view: O
 }
 
 fn normalize_line_for_diff(line: &str) -> String {
-    let Some(open) = line.find('[') else {
+    // Skip any quoted node name/value segment before looking for trailing `[ref=..., ...]` metadata.
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut open = None;
+    for (idx, ch) in line.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '[' {
+            open = Some(idx);
+            break;
+        }
+    }
+    let Some(open) = open else {
         return line.to_string();
     };
     let Some(rel_close) = line[open..].find(']') else {
@@ -852,5 +866,64 @@ mod tests {
         assert!(diff.patch_text.contains("+   - AXButton \"Banner\" [ref=e2, @(10,10,100x30)]"));
         assert!(!diff.patch_text.contains("MsgA"));
         assert!(!diff.patch_text.contains("MsgB"));
+    }
+
+    #[test]
+    fn paginated_render_tree_diffs_against_full_lines_without_false_deletions() {
+        let mk_btn = |r: &str, name: &str, y: f64| UiNode {
+            ref_id: r.into(),
+            role: "AXButton".into(),
+            name: Some(name.into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect { x: 10.0, y, width: 80.0, height: 24.0 }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec!["press".into()],
+            backend_key: None,
+            children: vec![],
+        };
+        let tree = UiTree {
+            title: "Paged".into(),
+            url: None,
+            roots: (1..=10)
+                .map(|i| mk_btn(&format!("e{i}"), &format!("Item {i}"), i as f64 * 30.0))
+                .collect(),
+        };
+        let out = render_tree(
+            &tree,
+            ObservationView::Compact,
+            None,
+            0,
+            5,
+            Some((&SnapshotId("snap_prev".into()), &tree)),
+        );
+        let diff = out.diff.unwrap();
+        assert!(diff.unchanged, "unchanged paginated tree must report unchanged=true");
+        assert_eq!(diff.removed_count, 0);
+        assert!(out.has_more);
+        assert_eq!(out.tree_text, "[unchanged since snap_prev]");
+    }
+
+    #[test]
+    fn normalize_line_for_diff_ignores_brackets_inside_quoted_name() {
+        let a = r#"button "[Draft] Save" [ref=e4, @(10,20,80x30)]"#;
+        let b = r#"button "[Draft] Save" [ref=e9, @(10,20,80x30)]"#;
+        assert_eq!(normalize_line_for_diff(a), normalize_line_for_diff(b));
+    }
+
+    #[test]
+    fn tree_filter_trims_leading_space_and_strips_failed_re_prefix() {
+        let f = TreeFilter::parse("  re:[unclosed");
+        assert!(f.regex.is_none());
+        assert_eq!(f.literal, "[unclosed");
+        let g = TreeFilter::parse("  dialog:true role:button Save");
+        assert!(g.dialog);
+        assert_eq!(g.role, Some("button"));
+        assert_eq!(g.literal, "save");
     }
 }

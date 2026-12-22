@@ -95,7 +95,17 @@ impl AnchorCache {
         patch_hash_8x8: Option<u64>,
         backend_key: Option<String>,
     ) {
-        if window_bounds.width <= 1.0 || window_bounds.height <= 1.0 {
+        if !(window_bounds.width > 1.0
+            && window_bounds.height > 1.0
+            && window_bounds.x.is_finite()
+            && window_bounds.y.is_finite()
+            && window_bounds.width.is_finite()
+            && window_bounds.height.is_finite()
+            && target_screen_rect.x.is_finite()
+            && target_screen_rect.y.is_finite()
+            && target_screen_rect.width.is_finite()
+            && target_screen_rect.height.is_finite())
+        {
             return;
         }
         let key = AnchorKey::from_query(app_id, window_bounds, normalized_query);
@@ -137,8 +147,8 @@ impl AnchorCache {
         self.entries.get(&key)
     }
 
-    /// Resolves a cached anchor in 1-2ms; if `live_patch_hash` is provided, requires Hamming distance
-    /// `<= MAX_PATCH_HAMMING_DISTANCE` (else auto-invalidates stale layout anchor).
+    /// Resolves a cached anchor in 1-2ms; requires a verified visual patch match
+    /// (`<= MAX_PATCH_HAMMING_DISTANCE`) and fails closed when visual verification is unavailable.
     pub fn resolve_verified(
         &mut self,
         app_id: &str,
@@ -153,7 +163,7 @@ impl AnchorCache {
                 (Some(expected), Some(actual)) => {
                     hamming_distance_64(expected, actual) <= MAX_PATCH_HAMMING_DISTANCE
                 }
-                _ => true,
+                (Some(_), None) | (None, _) => false,
             }
         };
 
@@ -228,5 +238,29 @@ mod tests {
                 .is_none()
         );
         assert!(cache.is_empty());
+
+        // Missing live patch hash must fail closed (never blind-hit).
+        cache.record(
+            "com.tencent.xinWeChat",
+            win,
+            "name=文件传输助手",
+            target,
+            Some(fp),
+            Some("ocr".into()),
+        );
+        assert!(
+            cache
+                .resolve_verified("com.tencent.xinWeChat", win, "name=文件传输助手", None)
+                .is_none()
+        );
+        // NaN window bounds must be rejected by record().
+        let nan_win = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::NAN,
+            height: 700.0,
+        };
+        cache.record("com.tencent.xinWeChat", nan_win, "name=bad", target, Some(fp), None);
+        assert!(cache.peek("com.tencent.xinWeChat", nan_win, "name=bad").is_none());
     }
 }

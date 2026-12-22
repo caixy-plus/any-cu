@@ -43,18 +43,54 @@ fn fill_rect(
 }
 
 fn draw_box(buf: &mut [u8], width: usize, height: usize, r: Rect, rgba: [u8; 4]) {
-    let x0 = r.x.round() as i32;
-    let y0 = r.y.round() as i32;
-    let x1 = (r.x + r.width).round() as i32;
-    let y1 = (r.y + r.height).round() as i32;
-    for t in 0..2 {
-        for x in x0..=x1 {
-            set_px(buf, width, height, x, y0 + t, rgba);
-            set_px(buf, width, height, x, y1 - t, rgba);
+    if !(r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width >= 0.0
+        && r.height >= 0.0)
+        || width == 0
+        || height == 0
+    {
+        return;
+    }
+    let w_i64 = width as i64;
+    let h_i64 = height as i64;
+    let x0 = r.x.round() as i64;
+    let y0 = r.y.round() as i64;
+    let x1 = (r.x + r.width).round() as i64;
+    let y1 = (r.y + r.height).round() as i64;
+    if x1 < 0 || y1 < 0 || x0 >= w_i64 || y0 >= h_i64 {
+        return;
+    }
+    let cx0 = x0.max(0);
+    let cx1 = x1.min(w_i64 - 1);
+    let cy0 = y0.max(0);
+    let cy1 = y1.min(h_i64 - 1);
+    for t in 0..2i64 {
+        let top = y0.saturating_add(t);
+        let bottom = y1.saturating_sub(t);
+        if (0..h_i64).contains(&top) || (0..h_i64).contains(&bottom) {
+            for x in cx0..=cx1 {
+                if (0..h_i64).contains(&top) {
+                    set_px(buf, width, height, x as i32, top as i32, rgba);
+                }
+                if (0..h_i64).contains(&bottom) {
+                    set_px(buf, width, height, x as i32, bottom as i32, rgba);
+                }
+            }
         }
-        for y in y0..=y1 {
-            set_px(buf, width, height, x0 + t, y, rgba);
-            set_px(buf, width, height, x1 - t, y, rgba);
+        let left = x0.saturating_add(t);
+        let right = x1.saturating_sub(t);
+        if (0..w_i64).contains(&left) || (0..w_i64).contains(&right) {
+            for y in cy0..=cy1 {
+                if (0..w_i64).contains(&left) {
+                    set_px(buf, width, height, left as i32, y as i32, rgba);
+                }
+                if (0..w_i64).contains(&right) {
+                    set_px(buf, width, height, right as i32, y as i32, rgba);
+                }
+            }
         }
     }
 }
@@ -110,14 +146,22 @@ pub fn render_som_annotated_jpeg(
 
     let mut annotated = rgba[..expected].to_vec();
     for &(label_num, rect) in candidates {
+        if !(rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite())
+        {
+            continue;
+        }
         draw_box(&mut annotated, w, h, rect, [10, 102, 255, 255]);
-        let bx = (rect.x.round() as i32).clamp(0, (w as i32).saturating_sub(24));
-        let by = ((rect.y.round() as i32) - 16).max(0);
+        let bx = (rect.x.round().clamp(0.0, (w as f64 - 1.0).max(0.0)) as i32)
+            .clamp(0, (w as i32).saturating_sub(24));
+        let by = ((rect.y.round().clamp(-1e6, 1e6) as i32).saturating_sub(16)).max(0);
         draw_number_badge(&mut annotated, w, h, label_num, bx, by);
     }
 
     let mut rgb = Vec::with_capacity(w * h * 3);
-    for px in annotated.chunks_exact(4) {
+    for px in annotated.as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
@@ -166,5 +210,20 @@ mod tests {
         // Valid JPEG SOI marker FF D8 FF and EOI marker FF D9.
         assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
         assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn som_renderer_clips_extreme_and_non_finite_boxes_without_overflow_or_hang() {
+        let w = 64u32;
+        let h = 48u32;
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let candidates = vec![
+            (1, Rect { x: 1e9, y: 1e9, width: 1e9, height: 1e9 }),
+            (2, Rect { x: -3e9, y: -3e9, width: 4e9, height: 4e9 }),
+            (3, Rect { x: f64::NAN, y: 10.0, width: 20.0, height: 20.0 }),
+            (4, Rect { x: 2_147_483_647.0, y: 2_147_483_647.0, width: 50.0, height: 50.0 }),
+        ];
+        let jpeg = render_som_annotated_jpeg(&rgba, w, h, &candidates).unwrap();
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
     }
 }

@@ -21,6 +21,7 @@ pub const HARD_DENIED_APP_IDS: &[&str] = &[
     "com.bitwarden.desktop",
     "consent.exe",
     "CredentialUIBroker.exe",
+    "anycu.exe",
 ];
 
 const DEFAULT_ASK_APP_IDS: &[&str] = &["com.apple.Terminal", "com.googlecode.iterm2"];
@@ -81,14 +82,52 @@ impl AppPolicyStore {
 
     pub fn load_default() -> Self {
         let path = dirs::config_dir().map(|d| d.join("anycu").join("policy.json"));
-        let config = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<AppPolicyConfig>(&raw).ok())
-            .unwrap_or(AppPolicyConfig {
+        Self::load_from_optional_path(path)
+    }
+
+    pub fn load_from_optional_path(path: Option<PathBuf>) -> Self {
+        let config = match path.as_ref() {
+            None => AppPolicyConfig {
                 default_rule: Some(PermissionRule::AlwaysAllow),
                 apps: HashMap::new(),
-            });
+            },
+            Some(p) => match std::fs::read_to_string(p) {
+                Ok(raw) => match serde_json::from_str::<AppPolicyConfig>(&raw) {
+                    Ok(mut cfg) => {
+                        cfg.apps = cfg
+                            .apps
+                            .into_iter()
+                            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+                            .collect();
+                        cfg
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "anycu policy warning: failed to parse {}: {e}; defaulting to deny (fail-closed)",
+                            p.display()
+                        );
+                        AppPolicyConfig {
+                            default_rule: Some(PermissionRule::Deny),
+                            apps: HashMap::new(),
+                        }
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppPolicyConfig {
+                    default_rule: Some(PermissionRule::AlwaysAllow),
+                    apps: HashMap::new(),
+                },
+                Err(e) => {
+                    eprintln!(
+                        "anycu policy warning: failed to read {}: {e}; defaulting to deny (fail-closed)",
+                        p.display()
+                    );
+                    AppPolicyConfig {
+                        default_rule: Some(PermissionRule::Deny),
+                        apps: HashMap::new(),
+                    }
+                }
+            },
+        };
         Self {
             config_path: path,
             config,
@@ -96,27 +135,44 @@ impl AppPolicyStore {
     }
 
     pub fn set_app_rule(&mut self, app_id: impl Into<String>, rule: PermissionRule) {
-        self.config.apps.insert(app_id.into(), rule);
+        let key = app_id.into().trim().to_ascii_lowercase();
+        self.config.apps.insert(key, rule);
         if let Some(path) = &self.config_path {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(json) = serde_json::to_string_pretty(&self.config) {
-                let _ = std::fs::write(path, json);
+                let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, &json).is_ok() {
+                    if std::fs::rename(&tmp, path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        eprintln!(
+                            "anycu policy warning: failed to atomically replace {}",
+                            path.display()
+                        );
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    eprintln!(
+                        "anycu policy warning: failed to write temp policy file {}",
+                        tmp.display()
+                    );
+                }
             }
         }
     }
 
     pub fn rule_for(&self, app_id: &str) -> PermissionRule {
-        if is_hard_denied_app(app_id) {
+        let normalized = app_id.trim().to_ascii_lowercase();
+        if is_hard_denied_app(&normalized) {
             return PermissionRule::Deny;
         }
-        if let Some(explicit) = self.config.apps.get(app_id).copied() {
+        if let Some(explicit) = self.config.apps.get(&normalized).copied() {
             return explicit;
         }
         if DEFAULT_ASK_APP_IDS
             .iter()
-            .any(|id| id.eq_ignore_ascii_case(app_id))
+            .any(|id| id.eq_ignore_ascii_case(&normalized))
         {
             return PermissionRule::Ask;
         }
@@ -126,6 +182,8 @@ impl AppPolicyStore {
     }
 
     pub fn evaluate(&self, req: &ActionRequest) -> PolicyDecision {
+        use crate::protocol::{BrowserTabAction, WorkspaceAction};
+
         let target = match req {
             ActionRequest::Click { target, .. }
             | ActionRequest::TypeText { target, .. }
@@ -136,7 +194,20 @@ impl AppPolicyStore {
             | ActionRequest::Select { target, .. }
             | ActionRequest::Drag { target, .. }
             | ActionRequest::BrowserEval { target, .. } => Some(target),
-            ActionRequest::BrowserTab { .. } | ActionRequest::Workspace { .. } => None,
+            ActionRequest::BrowserTab { tab_action } => match tab_action {
+                BrowserTabAction::Goto { target, .. }
+                | BrowserTabAction::Back { target }
+                | BrowserTabAction::Forward { target }
+                | BrowserTabAction::Reload { target, .. }
+                | BrowserTabAction::Close { target }
+                | BrowserTabAction::WaitFor { target, .. }
+                | BrowserTabAction::HandleDialog { target, .. }
+                | BrowserTabAction::UploadFile { target, .. }
+                | BrowserTabAction::SetDownloadBehavior { target, .. }
+                | BrowserTabAction::Cdp { target, .. } => Some(target),
+                BrowserTabAction::Open { .. } | BrowserTabAction::Attach { .. } => None,
+            },
+            ActionRequest::Workspace { .. } => None,
         };
 
         if let Some(TargetId::DesktopWindow { pid, .. }) = target
@@ -147,18 +218,29 @@ impl AppPolicyStore {
             };
         }
 
-        let app_id = match req {
-            ActionRequest::Click { target, .. }
-            | ActionRequest::TypeText { target, .. }
-            | ActionRequest::SetValue { target, .. }
-            | ActionRequest::Paste { target, .. }
-            | ActionRequest::PressKey { target, .. }
-            | ActionRequest::Scroll { target, .. }
-            | ActionRequest::Select { target, .. }
-            | ActionRequest::Drag { target, .. }
-            | ActionRequest::BrowserEval { target, .. } => target.app_identifier(),
-            ActionRequest::BrowserTab { .. } => "browser",
-            ActionRequest::Workspace { .. } => "workspace",
+        let app_id: &str = match req {
+            ActionRequest::Click { .. }
+            | ActionRequest::TypeText { .. }
+            | ActionRequest::SetValue { .. }
+            | ActionRequest::Paste { .. }
+            | ActionRequest::PressKey { .. }
+            | ActionRequest::Scroll { .. }
+            | ActionRequest::Select { .. }
+            | ActionRequest::Drag { .. }
+            | ActionRequest::BrowserEval { .. } => target.expect("target").app_identifier(),
+            ActionRequest::BrowserTab { .. } => {
+                target.map_or("browser", TargetId::app_identifier)
+            }
+            ActionRequest::Workspace { workspace_action } => match workspace_action {
+                WorkspaceAction::Launch { command, .. } => command
+                    .trim()
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("workspace"),
+                _ => "workspace",
+            },
         };
 
         if is_hard_denied_app(app_id) {
@@ -277,5 +359,52 @@ mod tests {
             store.evaluate(&term_req),
             PolicyDecision::Allow
         ));
+    }
+
+    #[test]
+    fn policy_matches_case_insensitively_and_fails_closed_on_corrupt_file() {
+        let mut store = AppPolicyStore::in_memory(PermissionRule::AlwaysAllow);
+        store.set_app_rule("notepad.exe", PermissionRule::Deny);
+        let req = ActionRequest::PressKey {
+            target: TargetId::DesktopWindow {
+                app_id: "Notepad.exe".into(),
+                pid: 1234,
+                window_id: 1,
+            },
+            keys: "a".into(),
+        };
+        assert!(matches!(store.evaluate(&req), PolicyDecision::Deny { .. }));
+
+        // Corrupt file must fail closed.
+        let tmp = std::env::temp_dir().join(format!("anycu-policy-corrupt-{}.json", std::process::id()));
+        std::fs::write(&tmp, "{not valid json").unwrap();
+        let loaded = AppPolicyStore::load_from_optional_path(Some(tmp.clone()));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(matches!(loaded.evaluate(&req), PolicyDecision::Deny { .. }));
+
+        // BrowserTab & Workspace Launch honor per-target/command rules.
+        let mut bstore = AppPolicyStore::in_memory(PermissionRule::AlwaysAllow);
+        bstore.set_app_rule("chrome-native", PermissionRule::Deny);
+        let goto_req = ActionRequest::BrowserTab {
+            tab_action: crate::protocol::BrowserTabAction::Goto {
+                target: TargetId::BrowserTab {
+                    browser_id: "chrome-native".into(),
+                    tab_id: "t1".into(),
+                },
+                url: "https://example.com".into(),
+                wait_for_settle: false,
+                timeout_ms: None,
+            },
+        };
+        assert!(matches!(bstore.evaluate(&goto_req), PolicyDecision::Deny { .. }));
+
+        let launch_denied = ActionRequest::Workspace {
+            workspace_action: crate::protocol::WorkspaceAction::Launch {
+                workspace_id: "ws1".into(),
+                command: r"C:\Windows\System32\consent.exe".into(),
+                args: vec![],
+            },
+        };
+        assert!(matches!(bstore.evaluate(&launch_denied), PolicyDecision::Deny { .. }));
     }
 }

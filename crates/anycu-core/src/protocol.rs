@@ -561,19 +561,33 @@ pub fn normalize_scroll_axes(
     dy: Option<f64>,
 ) -> Result<NormalizedScrollAxes, String> {
     let Some(dir_raw) = direction.map(str::trim).filter(|s| !s.is_empty()) else {
+        if page.is_some_and(|v| !v.is_finite())
+            || dx.is_some_and(|v| !v.is_finite())
+            || dy.is_some_and(|v| !v.is_finite())
+        {
+            return Err("scroll values must be finite numbers".into());
+        }
         return Ok((page, dx, dy));
     };
-    let mag = dy
-        .or(dx)
+    let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite());
+    let dx = clean_opt(dx);
+    let dy = clean_opt(dy);
+    let page = clean_opt(page);
+    let vertical_mag = dy
+        .map(f64::abs)
+        .filter(|v| *v > 0.0)
+        .or_else(|| page.map(|p| p.abs() * 400.0).filter(|v| *v > 0.0))
+        .unwrap_or(480.0);
+    let horizontal_mag = dx
         .map(f64::abs)
         .filter(|v| *v > 0.0)
         .or_else(|| page.map(|p| p.abs() * 400.0).filter(|v| *v > 0.0))
         .unwrap_or(480.0);
     match dir_raw.to_ascii_lowercase().as_str() {
-        "up" => Ok((None, Some(dx.unwrap_or(0.0)), Some(-mag))),
-        "down" => Ok((None, Some(dx.unwrap_or(0.0)), Some(mag))),
-        "left" => Ok((None, Some(-mag), Some(dy.unwrap_or(0.0)))),
-        "right" => Ok((None, Some(mag), Some(dy.unwrap_or(0.0)))),
+        "up" => Ok((None, Some(dx.unwrap_or(0.0)), Some(-vertical_mag))),
+        "down" => Ok((None, Some(dx.unwrap_or(0.0)), Some(vertical_mag))),
+        "left" => Ok((None, Some(-horizontal_mag), Some(dy.unwrap_or(0.0)))),
+        "right" => Ok((None, Some(horizontal_mag), Some(dy.unwrap_or(0.0)))),
         other => Err(format!(
             "invalid scroll direction `{other}`: expected \"up\", \"down\", \"left\", or \"right\""
         )),
@@ -604,16 +618,19 @@ fn is_valid_base64_str(s: &str) -> bool {
             }
         }
     }
-    if padding > 0 && !bytes.len().is_multiple_of(4) {
-        return false;
-    }
-    true
+    !(padding > 0 && !bytes.len().is_multiple_of(4))
 }
+
+/// Maximum accepted raw inline image string length (32 MiB) to guard against OOM allocations.
+const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 32 * 1024 * 1024;
 
 /// Strip optional `data:<mime>;base64,` URI prefixes and ASCII whitespace, validate base64 syntax,
 /// and verify the image magic header, returning `(clean_base64, mime_type)`.
 pub fn sanitize_inline_image_base64(raw: &str) -> Option<(String, &'static str)> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_INLINE_IMAGE_BASE64_BYTES {
+        return None;
+    }
     let trimmed_bytes = trimmed.as_bytes();
     let (declared_mime, payload) =
         if trimmed_bytes.len() >= 5 && trimmed_bytes[..5].eq_ignore_ascii_case(b"data:") {
@@ -689,6 +706,16 @@ mod tests {
             (Some(1.0), None, None)
         );
         assert!(normalize_scroll_axes(Some("diagonal"), None, None, None).is_err());
+        // Horizontal magnitude must not leak into vertical axis or be dropped when dy=0.
+        assert_eq!(
+            normalize_scroll_axes(Some("left"), None, Some(300.0), Some(0.0)).unwrap(),
+            (None, Some(-300.0), Some(0.0))
+        );
+        assert_eq!(
+            normalize_scroll_axes(Some("up"), None, Some(120.0), None).unwrap(),
+            (None, Some(120.0), Some(-480.0))
+        );
+        assert!(normalize_scroll_axes(None, None, None, Some(f64::INFINITY)).is_err());
     }
 
     #[test]

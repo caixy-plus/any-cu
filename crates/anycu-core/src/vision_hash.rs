@@ -178,7 +178,7 @@ mod tests {
         let w = 1280u32;
         let h = 720u32;
         let mut frame_a = vec![40u8; (w * h * 4) as usize];
-        for px in frame_a.chunks_exact_mut(4) {
+        for px in frame_a.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let mut frame_b = frame_a.clone();

@@ -80,12 +80,16 @@ pub enum PermissionHandoffAction {
     OfferSettings,
 }
 
+/// Default maximum duration to keep polling System Settings during a permission handoff.
+pub const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Routes a permission-gated operation through either the native system prompt
 /// or the floating drag-to-grant settings guide when System Settings is active.
 #[derive(Debug, Default)]
 pub struct PermissionHandoffFlow {
     pub is_waiting_for_settings: bool,
     pub target_kind: Option<PermissionKind>,
+    waiting_since: Option<Instant>,
 }
 
 impl PermissionHandoffFlow {
@@ -113,6 +117,20 @@ impl PermissionHandoffFlow {
     pub fn wait_for_settings(&mut self, kind: PermissionKind) {
         self.is_waiting_for_settings = true;
         self.target_kind = Some(kind);
+        self.waiting_since = Some(Instant::now());
+    }
+
+    /// Cancels a stalled handoff wait once `max_wait` has elapsed so background polling stops.
+    pub fn cancel_if_expired(&mut self, max_wait: Duration) -> bool {
+        if self.is_waiting_for_settings
+            && self
+                .waiting_since
+                .is_some_and(|t| t.elapsed() >= max_wait)
+        {
+            self.cancel_handoff();
+            return true;
+        }
+        false
     }
 
     pub fn should_show_guide(
@@ -120,6 +138,9 @@ impl PermissionHandoffFlow {
         is_system_settings_active: bool,
         is_authorized: bool,
     ) -> Option<PermissionKind> {
+        if self.cancel_if_expired(DEFAULT_HANDOFF_TIMEOUT) {
+            return None;
+        }
         if !self.is_waiting_for_settings || !is_system_settings_active {
             return None;
         }
@@ -131,6 +152,7 @@ impl PermissionHandoffFlow {
     pub fn cancel_handoff(&mut self) {
         self.is_waiting_for_settings = false;
         self.target_kind = None;
+        self.waiting_since = None;
     }
 }
 
@@ -218,5 +240,16 @@ mod tests {
         assert!(!tracker.should_notify_at(kind, deadline - Duration::from_nanos(1)));
         assert!(tracker.should_notify_at(kind, deadline));
         assert!(!tracker.should_notify_at(kind, deadline));
+    }
+
+    #[test]
+    fn handoff_flow_cancels_when_expired() {
+        let mut flow = PermissionHandoffFlow::new();
+        flow.wait_for_settings(PermissionKind::Accessibility);
+        assert!(!flow.cancel_if_expired(Duration::from_secs(60)));
+        assert!(flow.is_waiting_for_settings);
+        assert!(flow.cancel_if_expired(Duration::ZERO));
+        assert!(!flow.is_waiting_for_settings);
+        assert_eq!(flow.target_kind, None);
     }
 }

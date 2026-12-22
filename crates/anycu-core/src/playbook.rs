@@ -58,20 +58,38 @@ pub fn load_playbook_from(dir: &std::path::Path, name: &str) -> Result<PlaybookS
         .map_err(|e| format!("parse playbook `{}` failed: {e}", path.display()))
 }
 
+fn substitute_str_single_pass(s: &str, params: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("}}") {
+            let key = &after_open[..end];
+            if let Some(val) = params.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+            rest = &after_open[end + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn substitute_playbook_params(
     val: &serde_json::Value,
     params: &HashMap<String, String>,
 ) -> serde_json::Value {
     match val {
         serde_json::Value::String(s) => {
-            let mut out = s.clone();
-            for (k, v) in params {
-                let placeholder = format!("{{{{{k}}}}}");
-                if out.contains(&placeholder) {
-                    out = out.replace(&placeholder, v);
-                }
-            }
-            serde_json::Value::String(out)
+            serde_json::Value::String(substitute_str_single_pass(s, params))
         }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
@@ -86,5 +104,20 @@ pub fn substitute_playbook_params(
             serde_json::Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitute_playbook_params_is_single_pass_without_chaining() {
+        let mut params = HashMap::new();
+        params.insert("greeting".into(), "Hi {{name}}".into());
+        params.insert("name".into(), "ALICE".into());
+        let input = serde_json::json!("{{greeting}} -> {{name}} ({{missing}})");
+        let out = substitute_playbook_params(&input, &params);
+        assert_eq!(out, serde_json::json!("Hi {{name}} -> ALICE ({{missing}})"));
     }
 }
