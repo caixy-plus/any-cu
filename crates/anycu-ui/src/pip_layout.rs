@@ -452,7 +452,7 @@ pub fn encode_rgba_to_bmp_with_pointer(
     out.extend_from_slice(&0u32.to_le_bytes());
 
     // RGBA -> BGRA
-    for chunk in rgba[..pixel_bytes].chunks_exact(4) {
+    for chunk in rgba[..pixel_bytes].as_chunks::<4>().0 {
         out.push(chunk[2]);
         out.push(chunk[1]);
         out.push(chunk[0]);
@@ -745,15 +745,21 @@ mod tests {
             true,
         );
         let white_pixels_zoom = bmp_zoom[54..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 235 && px[1] > 235 && px[2] > 235)
             .count();
         let dark_pixels_zoom = bmp_zoom[54..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] < 60 && px[1] < 40 && px[2] < 30)
             .count();
         let white_pixels_small = bmp_small[54..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 235 && px[1] > 235 && px[2] > 235)
             .count();
 

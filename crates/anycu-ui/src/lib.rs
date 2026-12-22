@@ -178,7 +178,10 @@ fn spawn_hud_event_bridge(app: AppHandle<Wry>, engine: Arc<AnyCuEngine>) {
         loop {
             let state = app.state::<AppUiState>();
             let needs_timer = {
-                let guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard
+                    .handoff_flow
+                    .cancel_if_expired(anycu_core::permissions::DEFAULT_HANDOFF_TIMEOUT);
                 guard.visibility.visible || guard.handoff_flow.target_kind.is_some()
             };
 

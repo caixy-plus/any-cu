@@ -288,7 +288,13 @@ pub fn toggle_pip_enabled_impl(app: &AppHandle<Wry>, state: &AppUiState) -> bool
 
 pub fn tick_handoff_impl(app: &AppHandle<Wry>, state: &AppUiState) {
     let target_kind = {
-        let guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .handoff_flow
+            .cancel_if_expired(anycu_core::permissions::DEFAULT_HANDOFF_TIMEOUT)
+        {
+            return;
+        }
         guard.handoff_flow.target_kind
     };
     let Some(target_kind) = target_kind else {
@@ -715,7 +721,16 @@ pub fn trigger_hud_permission_guide(
                 let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
                 guard.handoff_flow.wait_for_settings(kind);
             }
-            let _ = state.engine.desktop_backend().open_permission_settings(kind);
+            if state
+                .engine
+                .desktop_backend()
+                .open_permission_settings(kind)
+                .is_err()
+            {
+                let mut guard = state.hud.lock().unwrap_or_else(|e| e.into_inner());
+                guard.handoff_flow.cancel_handoff();
+                return;
+            }
             show_permission_guide_window(&app, kind);
         }
     }
@@ -763,7 +778,7 @@ pub fn copy_text(text: String) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = text;
-        Ok(())
+        Err("native clipboard copy is not supported on this platform; use browser clipboard fallback".into())
     }
 }
 

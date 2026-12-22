@@ -56,7 +56,7 @@ export function DashboardApp({
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [tabSlideClass, setTabSlideClass] = useState("");
   const [isMacOs, setIsMacOs] = useState(true);
-  const [currentVersion, setCurrentVersion] = useState("0.1.5");
+  const [currentVersion, setCurrentVersion] = useState("0.2.0");
   const [exePath, setExePath] = useState("anycu");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -202,33 +202,40 @@ export function DashboardApp({
     handleRefreshTargets();
     handleCheckUpdates(false);
 
+    let disposed = false;
     const unlisteners: (() => void)[] = [];
+    const registerUnlisten = (fn: () => void) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    };
+
     listenEvent<HudSnapshot>("anycu://hud-status", (payload) => {
       setPaused(payload.paused);
       setHudState(payload.state);
       setRecentRows(payload.recent_rows ?? []);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     listenEvent<SystemPermissionsReport>("anycu://permissions-updated", (rep) => {
       setPermissions(rep);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     listenEvent<boolean>("anycu://privacy-curtain", (enabled) => {
       setPrivacyCurtainActive(Boolean(enabled));
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     listenEvent<DashboardTab | null>("anycu://select-tab", (tab) => {
       if (tab) {
         switchTab(tab);
       }
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     listenEvent<unknown>("anycu://trigger-update-check", () => {
       handleCheckUpdates(true);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     return () => {
       mounted = false;
+      disposed = true;
       unlisteners.forEach((fn) => fn());
       noticeTimerRef.current.forEach((t) => window.clearTimeout(t));
     };
@@ -332,7 +339,7 @@ export function DashboardApp({
     (text: string, msg: string) => {
       copyText(text)
         .then(() => showNotice(msg))
-        .catch(() => {});
+        .catch((err) => showNotice(`复制失败: ${String(err)}`));
     },
     [showNotice]
   );

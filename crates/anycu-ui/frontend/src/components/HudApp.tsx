@@ -38,7 +38,13 @@ export function HudApp() {
       })
       .catch(() => {});
 
+    let disposed = false;
     const unlisteners: (() => void)[] = [];
+    const registerUnlisten = (fn: () => void) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    };
+
     listenEvent<HudSnapshot>("anycu://hud-status", (payload) => {
       setHud((prev) => {
         if (!prev.expanded && payload.expanded) {
@@ -49,14 +55,15 @@ export function HudApp() {
       if (!payload.expanded) {
         setPreview(null);
       }
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     listenEvent<PreviewFramePayload>("anycu://preview-frame", (frame) => {
       setPreview(frame);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(registerUnlisten);
 
     return () => {
       mounted = false;
+      disposed = true;
       unlisteners.forEach((fn) => fn());
     };
   }, []);

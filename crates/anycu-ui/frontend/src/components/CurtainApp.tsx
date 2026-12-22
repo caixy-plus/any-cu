@@ -15,22 +15,27 @@ export function CurtainApp() {
   const relockingRef = useRef(false);
 
   useEffect(() => {
+    let disposed = false;
     getBootstrapState()
       .then((boot) => {
-        if (boot.summary) setSummary(boot.summary);
+        if (!disposed && boot.summary) setSummary(boot.summary);
       })
       .catch(() => {});
 
     const unlisteners: (() => void)[] = [];
     listenEvent<HudSnapshot>("anycu://hud-status", (snap) => {
       if (snap.summary) setSummary(snap.summary);
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     const armTimer = window.setTimeout(() => {
       setArmed(true);
     }, 650);
 
     return () => {
+      disposed = true;
       window.clearTimeout(armTimer);
       unlisteners.forEach((fn) => fn());
     };

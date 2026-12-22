@@ -23,7 +23,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       is_macos: true,
-      current_version: "0.1.5",
+      current_version: "0.2.0",
       exe_path: "/usr/local/bin/anycu",
       ipc_socket: "~/.anycu/anycu.sock",
       paused: false,
@@ -124,10 +124,22 @@ export async function emergencyStop(): Promise<void> {
 
 export async function copyText(text: string): Promise<void> {
   if (isTauriRuntime()) {
-    await invoke("copy_text", { text });
-  } else if (navigator.clipboard) {
-    await navigator.clipboard.writeText(text);
+    try {
+      await invoke("copy_text", { text });
+      return;
+    } catch (err) {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      throw err;
+    }
   }
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error("Clipboard API unavailable in this environment");
 }
 
 export async function previewTarget(target: TargetId): Promise<void> {
@@ -157,8 +169,8 @@ export async function triggerCurtainRelock(): Promise<void> {
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "0.1.5",
-      latest_version: "0.1.5",
+      current_version: "0.2.0",
+      latest_version: "0.2.0",
       update_available: false,
       release_url: "https://github.com/caixy-plus/any-cu/releases",
       release_notes: "",
