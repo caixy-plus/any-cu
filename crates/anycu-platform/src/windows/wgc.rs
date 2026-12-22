@@ -135,10 +135,16 @@ struct ActiveWgcSlot {
 unsafe impl Send for ActiveWgcSlot {}
 unsafe impl Sync for ActiveWgcSlot {}
 
-impl ActiveWgcSlot {
-    fn close(self) {
+impl Drop for ActiveWgcSlot {
+    fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+impl ActiveWgcSlot {
+    fn close(self) {
+        drop(self);
     }
 }
 
@@ -471,15 +477,31 @@ fn readback_surface_rgba<P: Interface>(
     unsafe { d3d.immediate.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
         .map_err(|e| PlatformError::Internal(format!("D3D11 Map staging texture failed: {e}")))?;
 
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let row_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| PlatformError::Internal("WGC row byte size overflow".into()))?;
+    let total_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| PlatformError::Internal("WGC frame byte size overflow".into()))?;
     let pitch = mapped.RowPitch as usize;
     let src_ptr = mapped.pData as *const u8;
-    if !src_ptr.is_null() && pitch >= (w as usize) * 4 {
-        for y in 0..(h as usize) {
-            let row_src = unsafe { std::slice::from_raw_parts(src_ptr.add(y * pitch), (w as usize) * 4) };
-            let row_dst = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            crate::windows_logic::copy_bgra_as_rgba(row_src, row_dst, true);
-        }
+    let span_ok = (h as usize)
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(pitch))
+        .and_then(|off| off.checked_add(row_bytes))
+        .is_some();
+    if src_ptr.is_null() || pitch < row_bytes || !span_ok {
+        unsafe { d3d.immediate.Unmap(&dst_res, 0) };
+        return Err(PlatformError::Internal(format!(
+            "invalid WGC mapped staging buffer (null={}, pitch={pitch}, row_bytes={row_bytes})",
+            src_ptr.is_null()
+        )));
+    }
+    let mut rgba = vec![0u8; total_bytes];
+    for y in 0..(h as usize) {
+        let row_src = unsafe { std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes) };
+        let row_dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+        crate::windows_logic::copy_bgra_as_rgba(row_src, row_dst, true);
     }
     unsafe { d3d.immediate.Unmap(&dst_res, 0) };
 
@@ -653,7 +675,7 @@ pub fn encode_rgba_with_options(
 
     let (bytes, mime) = if fast_jpeg {
         let mut rgb = Vec::with_capacity((final_w as usize) * (final_h as usize) * 3);
-        for px in rgba_slice.chunks_exact(4) {
+        for px in rgba_slice.as_chunks::<4>().0 {
             rgb.extend_from_slice(&px[..3]);
         }
         let mut jpeg_bytes = Vec::new();

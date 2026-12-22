@@ -6,9 +6,9 @@ use std::sync::mpsc;
 use tokio::sync::oneshot;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, OpenDesktopW, SetThreadDesktop,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, HDESK, OpenDesktopW, SetThreadDesktop,
 };
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::PCWSTR;
 
 use crate::PlatformError;
@@ -39,6 +39,29 @@ impl DesktopWorker {
                 let mut wide: Vec<u16> = name_owned.encode_utf16().collect();
                 wide.push(0);
 
+                struct HdeskGuard(HDESK);
+                impl Drop for HdeskGuard {
+                    fn drop(&mut self) {
+                        let _ = unsafe { CloseDesktop(self.0) };
+                    }
+                }
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+                struct RoGuard(bool);
+                impl Drop for RoGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { RoUninitialize() };
+                        }
+                    }
+                }
+
                 let hdesk = match unsafe {
                     OpenDesktopW(
                         PCWSTR(wide.as_ptr()),
@@ -53,15 +76,15 @@ impl DesktopWorker {
                         return;
                     }
                 };
+                let hdesk_guard = HdeskGuard(hdesk);
 
-                if let Err(e) = unsafe { SetThreadDesktop(hdesk) } {
-                    let _ = unsafe { CloseDesktop(hdesk) };
+                if let Err(e) = unsafe { SetThreadDesktop(hdesk_guard.0) } {
                     let _ = ready_tx.send(Err(format!("SetThreadDesktop failed: {e}")));
                     return;
                 }
 
-                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                let _com_guard = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+                let _ro_guard = RoGuard(unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok());
                 let _ = ready_tx.send(Ok(()));
 
                 while let Ok(cmd) = rx.recv() {
@@ -70,11 +93,6 @@ impl DesktopWorker {
                         WorkerCmd::Shutdown => break,
                     }
                 }
-
-                if com_ok {
-                    unsafe { CoUninitialize() };
-                }
-                let _ = unsafe { CloseDesktop(hdesk) };
             })
             .map_err(|e| PlatformError::Internal(format!("spawn desktop worker failed: {e}")))?;
 

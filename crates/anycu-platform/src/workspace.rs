@@ -63,10 +63,20 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
     async fn create_workspace(&self, name: Option<&str>) -> Result<WorkspaceInfo, PlatformError> {
         let id = {
             let mut seq = self.next_id.lock().unwrap();
-            let id = name
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("ws-{}", *seq));
-            *seq += 1;
+            let id = match name {
+                Some(raw) => sanitize_workspace_name(raw)?,
+                None => {
+                    let generated = format!("ws-{}", *seq);
+                    *seq += 1;
+                    generated
+                }
+            };
+            let existing = self.workspaces.lock().unwrap();
+            if existing.contains_key(&id) {
+                return Err(PlatformError::Internal(format!(
+                    "workspace `{id}` already exists"
+                )));
+            }
             id
         };
 
@@ -260,11 +270,12 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
         #[cfg(target_os = "windows")]
         {
             let _ = &backend;
-            let cmd_line = if args.is_empty() {
-                command.to_string()
-            } else {
-                format!("{command} {}", args.join(" "))
-            };
+            let mut parts = Vec::with_capacity(args.len() + 1);
+            parts.push(quote_windows_arg(command));
+            for arg in args {
+                parts.push(quote_windows_arg(arg));
+            }
+            let cmd_line = parts.join(" ");
             let ep_opt = {
                 let guard = self.workspaces.lock().unwrap();
                 guard
@@ -313,16 +324,22 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
     }
 
     async fn stop_workspace(&self, workspace_id: &str) -> Result<(), PlatformError> {
-        let mut guard = self.workspaces.lock().unwrap();
-        let Some(mut ws) = guard.remove(workspace_id) else {
-            return Err(PlatformError::NotFound(format!("workspace {workspace_id}")));
+        let mut ws = {
+            let mut guard = self.workspaces.lock().unwrap();
+            let Some(ws) = guard.remove(workspace_id) else {
+                return Err(PlatformError::NotFound(format!("workspace {workspace_id}")));
+            };
+            ws
         };
         for mut ch in ws.children.drain(..) {
             let _ = ch.kill();
+            let _ = ch.wait();
         }
         if let Some(mut comp) = ws.compositor_child.take() {
             let _ = comp.kill();
+            let _ = comp.wait();
         }
+        drop(ws);
         Ok(())
     }
 
@@ -511,7 +528,7 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
             if let Some(worker) = worker_opt {
                 return worker
                     .run(move || {
-                        crate::windows::win32::observe_window_with_options_sync(
+                        crate::windows::win32::observe_window_on_current_thread_sync(
                             window_id,
                             mode,
                             crop,
@@ -845,10 +862,105 @@ fn rewrite_workspace_target_to_desktop(req: &ActionRequest, pid: u32) -> ActionR
     }
 }
 
+pub fn sanitize_workspace_name(raw: &str) -> Result<String, PlatformError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::Internal(
+            "workspace name must not be empty".into(),
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(PlatformError::Internal(format!(
+            "invalid workspace name `{trimmed}`: must not contain '/', '\\', '..', or NUL"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Quotes a single command or argument following Win32 `CommandLineToArgvW` rules.
+#[cfg(any(target_os = "windows", test))]
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(target_os = "linux")]
 fn which_exists(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_windows_arg_matches_command_line_to_argv_rules() {
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("notepad.exe"), "notepad.exe");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\App\app.exe"),
+            "\"C:\\Program Files\\App\\app.exe\""
+        );
+        assert_eq!(
+            quote_windows_arg(r#"say "hi""#),
+            "\"say \\\"hi\\\"\""
+        );
+        assert_eq!(
+            quote_windows_arg(r"C:\dir with space\"),
+            "\"C:\\dir with space\\\\\""
+        );
+        assert_eq!(
+            quote_windows_arg(r#"a\"b"#),
+            "\"a\\\\\\\"b\""
+        );
+    }
+
+    #[test]
+    fn sanitize_workspace_name_rejects_traversal_and_separators() {
+        assert_eq!(sanitize_workspace_name("ws-1").unwrap(), "ws-1");
+        assert_eq!(sanitize_workspace_name("  agent_2  ").unwrap(), "agent_2");
+        assert!(sanitize_workspace_name("").is_err());
+        assert!(sanitize_workspace_name("   ").is_err());
+        assert!(sanitize_workspace_name("a/b").is_err());
+        assert!(sanitize_workspace_name(r"a\b").is_err());
+        assert!(sanitize_workspace_name("../escape").is_err());
+        assert!(sanitize_workspace_name("a..b").is_err());
+    }
 }

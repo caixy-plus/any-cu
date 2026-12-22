@@ -153,7 +153,7 @@ pub fn recognize_window_text_nodes_with_winrt(
 
     // Convert RGBA8 -> BGRA8 with opaque alpha (WinRT OCR recommends Bgra8 + BitmapAlphaMode::Ignore).
     let mut bgra = Vec::with_capacity(expected);
-    for px in rgba[..expected].chunks_exact(4) {
+    for px in rgba[..expected].as_chunks::<4>().0 {
         bgra.push(px[2]);
         bgra.push(px[1]);
         bgra.push(px[0]);

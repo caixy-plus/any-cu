@@ -210,13 +210,26 @@ impl BurstWindowStreamPool {
                     let w = guard.width();
                     let h = guard.height();
                     let stride = guard.bytes_per_row();
-                    if w == 0 || h == 0 || stride < w * 4 {
+                    let Some(row_bytes) = w.checked_mul(4) else {
+                        return;
+                    };
+                    let Some(total_bytes) = row_bytes.checked_mul(h) else {
+                        return;
+                    };
+                    let Some(min_src_len) = h
+                        .checked_sub(1)
+                        .and_then(|last_row| last_row.checked_mul(stride))
+                        .and_then(|offset| offset.checked_add(row_bytes))
+                    else {
+                        return;
+                    };
+                    if w == 0 || h == 0 || stride < row_bytes || min_src_len > src.len() {
                         return;
                     }
-                    let mut rgba = vec![0u8; w * h * 4];
+                    let mut rgba = vec![0u8; total_bytes];
                     for y in 0..h {
-                        let row_src = &src[y * stride..y * stride + w * 4];
-                        let row_dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                        let row_src = &src[y * stride..y * stride + row_bytes];
+                        let row_dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                         for (dst_px, src_px) in
                             row_dst.chunks_exact_mut(4).zip(row_src.chunks_exact(4))
                         {

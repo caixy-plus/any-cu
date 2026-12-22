@@ -414,7 +414,7 @@ pub fn topmost_popup_containing(
 
 /// Convert a BGRA row into RGBA. A plain BI_RGB DIB reserves the fourth byte; WGC supplies alpha.
 pub fn copy_bgra_as_rgba(src: &[u8], dst: &mut [u8], preserve_alpha: bool) {
-    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (src, dst) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
         dst.copy_from_slice(&[
             src[2],
             src[1],

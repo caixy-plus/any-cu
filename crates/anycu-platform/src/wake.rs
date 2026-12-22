@@ -10,7 +10,11 @@ pub struct WakeAssertionGuard {
     #[cfg(target_os = "macos")]
     system_id: Option<u32>,
     #[cfg(target_os = "windows")]
-    active: bool,
+    request_handle: isize,
+    #[cfg(target_os = "windows")]
+    display_active: bool,
+    #[cfg(target_os = "windows")]
+    system_active: bool,
 }
 
 impl WakeAssertionGuard {
@@ -21,8 +25,7 @@ impl WakeAssertionGuard {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = reason;
-            windows_wake::acquire()
+            windows_wake::acquire(reason)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -38,7 +41,7 @@ impl WakeAssertionGuard {
         }
         #[cfg(target_os = "windows")]
         {
-            self.active
+            self.request_handle != 0 && (self.display_active || self.system_active)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -55,10 +58,14 @@ impl Drop for WakeAssertionGuard {
         }
         #[cfg(target_os = "windows")]
         {
-            if self.active {
-                windows_wake::release();
-                self.active = false;
-            }
+            windows_wake::release(
+                self.request_handle,
+                self.display_active,
+                self.system_active,
+            );
+            self.request_handle = 0;
+            self.display_active = false;
+            self.system_active = false;
         }
     }
 }
@@ -193,26 +200,72 @@ mod macos_wake {
 
 #[cfg(target_os = "windows")]
 mod windows_wake {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Power::{
-        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
+        PowerRequestSystemRequired, PowerSetRequest,
     };
+    use windows::Win32::System::Threading::{
+        POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+    };
+    use windows::core::PWSTR;
 
     use super::WakeAssertionGuard;
 
-    pub fn acquire() -> WakeAssertionGuard {
-        // SAFETY: Standard Win32 thread execution state API.
-        let prev = unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+    const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+
+    pub fn acquire(reason: &str) -> WakeAssertionGuard {
+        let mut reason_w: Vec<u16> = reason.encode_utf16().collect();
+        reason_w.push(0);
+        let ctx = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: PWSTR(reason_w.as_mut_ptr()),
+            },
         };
+        // SAFETY: `ctx` and `reason_w` remain live for the duration of `PowerCreateRequest`.
+        let Ok(handle) = (unsafe { PowerCreateRequest(&ctx) }) else {
+            return WakeAssertionGuard {
+                request_handle: 0,
+                display_active: false,
+                system_active: false,
+            };
+        };
+        let display_active = unsafe { PowerSetRequest(handle, PowerRequestDisplayRequired) }.is_ok();
+        let system_active = unsafe { PowerSetRequest(handle, PowerRequestSystemRequired) }.is_ok();
+        if !display_active && !system_active {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return WakeAssertionGuard {
+                request_handle: 0,
+                display_active: false,
+                system_active: false,
+            };
+        }
         WakeAssertionGuard {
-            active: prev.0 != 0,
+            request_handle: handle.0 as isize,
+            display_active,
+            system_active,
         }
     }
 
-    pub fn release() {
-        // SAFETY: Clears display/system sleep overrides while keeping thread state clean.
+    pub fn release(request_handle: isize, display_active: bool, system_active: bool) {
+        if request_handle == 0 {
+            return;
+        }
+        let handle = HANDLE(request_handle as *mut core::ffi::c_void);
+        // SAFETY: Process-scoped Power Request handle created by `PowerCreateRequest` may be
+        // cleared and closed safely from any thread.
         unsafe {
-            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            if display_active {
+                let _ = PowerClearRequest(handle, PowerRequestDisplayRequired);
+            }
+            if system_active {
+                let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+            }
+            let _ = CloseHandle(handle);
         }
     }
 }
@@ -226,6 +279,20 @@ mod tests {
         let guard = WakeAssertionGuard::acquire("anycu unit test wake assertion");
         #[cfg(target_os = "macos")]
         assert!(guard.is_active(), "IOPMAssertion should acquire on macOS");
+        #[cfg(target_os = "windows")]
+        assert!(guard.is_active(), "PowerCreateRequest should acquire on Windows");
         drop(guard);
+    }
+
+    #[test]
+    fn wake_assertion_guard_supports_cross_thread_drop_and_repeat() {
+        for i in 0..2 {
+            let guard = WakeAssertionGuard::acquire(&format!("anycu cross-thread test {i}"));
+            std::thread::spawn(move || {
+                drop(guard);
+            })
+            .join()
+            .expect("cross-thread WakeAssertionGuard drop must not panic");
+        }
     }
 }

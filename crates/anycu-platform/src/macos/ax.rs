@@ -26,6 +26,8 @@ use crate::macos::permissions::{
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    fn AXUIElementGetTypeID() -> core_foundation::base::CFTypeID;
+    fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
     fn _AXUIElementGetWindow(element: AXUIElementRef, out_wid: *mut u32) -> AXError;
     fn AXUIElementCopyMultipleAttributeValues(
         element: AXUIElementRef,
@@ -33,6 +35,14 @@ unsafe extern "C" {
         options: u32,
         values: *mut CFArrayRef,
     ) -> AXError;
+}
+
+fn is_ax_element(raw: core_foundation::base::CFTypeRef) -> bool {
+    !raw.is_null() && unsafe { core_foundation::base::CFGetTypeID(raw) == AXUIElementGetTypeID() }
+}
+
+fn is_ax_value(raw: core_foundation::base::CFTypeRef) -> bool {
+    !raw.is_null() && unsafe { core_foundation::base::CFGetTypeID(raw) == AXValueGetTypeID() }
 }
 
 struct OwnedAxElement(AXUIElementRef);
@@ -106,9 +116,12 @@ fn copy_i64_attr(elem: AXUIElementRef, attr: &str) -> Option<i64> {
 fn copy_rect_attr(elem: AXUIElementRef) -> Option<Rect> {
     let pos_raw = copy_attr_raw(elem, "AXPosition")?;
     let size_raw = copy_attr_raw(elem, "AXSize")?;
+    if !is_ax_value(pos_raw.as_CFTypeRef()) || !is_ax_value(size_raw.as_CFTypeRef()) {
+        return None;
+    }
     let mut pt = CGPoint::new(0.0, 0.0);
     let mut sz = CGSize::new(0.0, 0.0);
-    // SAFETY: Validates AXValue type before writing into `pt` and `sz`.
+    // SAFETY: Verified CFTypeID == AXValueGetTypeID() before casting to AXValueRef.
     let ok_pt = unsafe {
         AXValueGetValue(
             pos_raw.as_CFTypeRef() as AXValueRef,
@@ -152,8 +165,11 @@ fn copy_children(elem: AXUIElementRef) -> Vec<OwnedAxElement> {
 
 fn copy_single_element_attr(elem: AXUIElementRef, attr: &str) -> Option<OwnedAxElement> {
     let raw = copy_attr_raw(elem, attr)?;
-    let ptr = raw.as_CFTypeRef() as AXUIElementRef;
-    unsafe { OwnedAxElement::from_borrowed(ptr) }
+    let cf = raw.as_CFTypeRef();
+    if !is_ax_element(cf) {
+        return None;
+    }
+    unsafe { OwnedAxElement::from_borrowed(cf as AXUIElementRef) }
 }
 
 fn copy_single_element_attr_checked(
@@ -163,8 +179,11 @@ fn copy_single_element_attr_checked(
     let Some(raw) = copy_attr_raw_checked(elem, attr)? else {
         return Ok(None);
     };
-    let ptr = raw.as_CFTypeRef() as AXUIElementRef;
-    Ok(unsafe { OwnedAxElement::from_borrowed(ptr) })
+    let cf = raw.as_CFTypeRef();
+    if !is_ax_element(cf) {
+        return Ok(None);
+    }
+    Ok(unsafe { OwnedAxElement::from_borrowed(cf as AXUIElementRef) })
 }
 
 /// Checks if a running PID exposes at least one menu bar status item via `AXExtrasMenuBar`.
@@ -324,8 +343,10 @@ fn copy_children_by_attr_checked(
     };
     let mut out = Vec::with_capacity(arr.len() as usize);
     for item in arr.iter() {
-        let ptr = (*item) as AXUIElementRef;
-        if let Some(owned) = unsafe { OwnedAxElement::from_borrowed(ptr) } {
+        let cf = *item;
+        if is_ax_element(cf)
+            && let Some(owned) = unsafe { OwnedAxElement::from_borrowed(cf as AXUIElementRef) }
+        {
             out.push(owned);
         }
     }
@@ -435,9 +456,12 @@ fn toggle_frame(elem: AXUIElementRef, role: &str, frame: Option<Rect>) -> Option
 }
 
 fn cftype_pair_as_rect(pos_raw: &CFType, size_raw: &CFType) -> Option<Rect> {
+    if !is_ax_value(pos_raw.as_CFTypeRef()) || !is_ax_value(size_raw.as_CFTypeRef()) {
+        return None;
+    }
     let mut pt = CGPoint::new(0.0, 0.0);
     let mut sz = CGSize::new(0.0, 0.0);
-    // SAFETY: AXValueGetValue verifies runtime CFTypeID + AXValueType before writing into `pt` and `sz`.
+    // SAFETY: Verified CFTypeID == AXValueGetTypeID() before calling AXValueGetValue.
     let ok_pt = unsafe {
         AXValueGetValue(
             pos_raw.as_CFTypeRef() as AXValueRef,

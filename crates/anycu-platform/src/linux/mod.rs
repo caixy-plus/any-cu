@@ -205,6 +205,27 @@ impl DesktopBackend for LinuxBackend {
     fn window_bounds(&self, window_id: u64) -> Option<Rect> {
         x11::window_bounds(None, window_id)
     }
+
+    fn matches_window_owner(&self, app_id: &str, pid: u32, window_id: u64) -> bool {
+        if window_id == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(windows) = x11::list_x11_windows(None, None, None) else {
+            return false;
+        };
+        windows.iter().any(|w| {
+            matches!(
+                &w.target,
+                TargetId::DesktopWindow {
+                    app_id: live_app_id,
+                    pid: live_pid,
+                    window_id: live_wid,
+                } if *live_wid == window_id
+                    && *live_pid == pid
+                    && live_app_id.eq_ignore_ascii_case(app_id.trim())
+            )
+        })
+    }
 }
 
 pub async fn execute_on_display(

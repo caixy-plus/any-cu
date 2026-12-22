@@ -239,7 +239,10 @@ pub fn capture_x11_window(
 
     let w = u32::from(geom.width);
     let h = u32::from(geom.height);
-    let expected = (w as usize) * (h as usize) * 4;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| PlatformError::Internal("X11 frame dimension overflow".into()))?;
     if img_reply.data.len() < expected {
         return Err(PlatformError::Internal("unexpected X11 ZPixmap pixel depth".into()));
     }
@@ -253,10 +256,21 @@ pub fn capture_x11_window(
     }
 
     let (fw, fh, final_rgba) = if let Some(c) = crop {
-        let sx = (c.x.round() as i64).clamp(0, w as i64) as u32;
-        let sy = (c.y.round() as i64).clamp(0, h as i64) as u32;
-        let sw = (c.width.round() as u32).clamp(1, w.saturating_sub(sx).max(1));
-        let sh = (c.height.round() as u32).clamp(1, h.saturating_sub(sy).max(1));
+        let x0 = c.x.round() as i64;
+        let y0 = c.y.round() as i64;
+        let x1 = (c.x + c.width).round() as i64;
+        let y1 = (c.y + c.height).round() as i64;
+        let sx = x0.clamp(0, i64::from(w)) as u32;
+        let sy = y0.clamp(0, i64::from(h)) as u32;
+        let ex = x1.clamp(0, i64::from(w)) as u32;
+        let ey = y1.clamp(0, i64::from(h)) as u32;
+        if sx >= w || sy >= h || ex <= sx || ey <= sy {
+            return Err(PlatformError::NotFound(
+                "crop outside captured window".into(),
+            ));
+        }
+        let sw = ex - sx;
+        let sh = ey - sy;
         let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba)
             .ok_or_else(|| PlatformError::Internal("invalid X11 buffer dimensions".into()))?;
         (sw, sh, image::imageops::crop_imm(&buf, sx, sy, sw, sh).to_image().into_raw())
@@ -546,7 +560,8 @@ pub fn send_x11_key_sequence(
 fn map_x11_keycode(key: &str) -> Option<u8> {
     let code = match key.to_ascii_lowercase().as_str() {
         "esc" | "escape" => 9,
-        "backspace" | "delete" => 22,
+        "backspace" => 22,
+        "delete" => 119,
         "tab" => 23,
         "return" | "enter" => 36,
         "space" => 65,

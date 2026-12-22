@@ -22,6 +22,51 @@ enum ClipboardBackup {
     PlainText(Option<String>),
 }
 
+struct ClipboardRestoreGuard<'a> {
+    pb: &'a NSPasteboard,
+    before_change_count: isize,
+    after_write_count: Option<isize>,
+    backup: Option<ClipboardBackup>,
+}
+
+impl<'a> ClipboardRestoreGuard<'a> {
+    fn new(pb: &'a NSPasteboard, backup: ClipboardBackup) -> Self {
+        Self {
+            pb,
+            before_change_count: pb.changeCount(),
+            after_write_count: None,
+            backup: Some(backup),
+        }
+    }
+
+    fn mark_written(&mut self, after_write_count: isize) {
+        self.after_write_count = Some(after_write_count);
+    }
+
+    fn restore_now(&mut self) -> bool {
+        let Some(backup) = self.backup.take() else {
+            return false;
+        };
+        let curr = self.pb.changeCount();
+        let should_restore = match self.after_write_count {
+            Some(expected) => curr == expected,
+            None => curr != self.before_change_count,
+        };
+        if should_restore {
+            restore_clipboard(self.pb, backup);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for ClipboardRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
 /// Waits for `duration` while pumping the current thread's `CFRunLoop` so macOS `pboard` XPC
 /// callbacks never stall if called on a thread with pasteboard runloop sources.
 fn settle_with_runloop(duration: Duration) {
@@ -179,13 +224,17 @@ pub fn clipboard_safe_paste_to_pid(
     let _pb_guard = PASTEBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pb = NSPasteboard::generalPasteboard();
     let backup = snapshot_pasteboard(&pb);
+    let mut restore_guard = ClipboardRestoreGuard::new(&pb, backup);
     // SAFETY: `NSPasteboardTypeString` is a constant Apple framework NSString.
     let string_type = unsafe { NSPasteboardTypeString };
 
-    pb.clearContents();
+    let after_clear = pb.clearContents();
+    restore_guard.mark_written(after_clear);
     let types = NSArray::from_slice(&[string_type]);
     let null_owner: Option<&AnyObject> = None;
-    let _: isize = unsafe { objc2::msg_send![&*pb, declareTypes: &*types, owner: null_owner] };
+    let after_declare: isize =
+        unsafe { objc2::msg_send![&*pb, declareTypes: &*types, owner: null_owner] };
+    restore_guard.mark_written(after_declare);
     let ns_text = NSString::from_str(text);
     let ok = pb.setString_forType(&ns_text, string_type);
     if !ok {
@@ -194,18 +243,14 @@ pub fn clipboard_safe_paste_to_pid(
         ));
     }
     let after_write_count = pb.changeCount();
+    restore_guard.mark_written(after_write_count);
     let before_hot = burst_stream::peek_hot_burst_frame(window_id);
     let before_seq = before_hot.as_ref().map(|f| f.seq);
     let before_sig = before_hot
         .as_ref()
         .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
-    if let Err(err) = post_key_sequence_to_pid(pid, window_id, "cmd+v") {
-        if pb.changeCount() == after_write_count {
-            restore_clipboard(&pb, backup);
-        }
-        return Err(err);
-    }
+    post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
     settle_paste_with_early_exit(
         window_id,
         Duration::from_millis(45),
@@ -215,18 +260,21 @@ pub fn clipboard_safe_paste_to_pid(
     );
 
     // Only restore if the user did not perform a new copy during the settle window.
-    if pb.changeCount() == after_write_count {
-        restore_clipboard(&pb, backup);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(restore_guard.restore_now())
 }
 
 /// Writes concrete file URL and legacy `NSFilenamesPboardType` payloads eagerly onto `pb`.
 pub(crate) fn write_files_to_pasteboard(
     pb: &NSPasteboard,
     paths: &[PathBuf],
+) -> Result<(), PlatformError> {
+    write_files_to_pasteboard_with_hook(pb, paths, |_| {})
+}
+
+fn write_files_to_pasteboard_with_hook(
+    pb: &NSPasteboard,
+    paths: &[PathBuf],
+    mut on_clear: impl FnMut(isize),
 ) -> Result<(), PlatformError> {
     if paths.is_empty() {
         return Err(PlatformError::NotFound(
@@ -272,11 +320,13 @@ pub(crate) fn write_files_to_pasteboard(
     let ns_path_array = NSArray::from_retained_slice(&ns_paths);
     let null_owner: Option<&AnyObject> = None;
 
-    pb.clearContents();
+    let after_clear = pb.clearContents();
+    on_clear(after_clear);
     // SAFETY: `declareTypes:owner:nil` registers eager concrete flavors flushed directly to macOS
     // `pboard` without lazy runloop promise callbacks.
-    let _: isize =
+    let after_declare: isize =
         unsafe { objc2::msg_send![pb, declareTypes: &*file_types, owner: null_owner] };
+    on_clear(after_declare);
     let url_ok = if let Some(first_url) = url_strings.first() {
         pb.setString_forType(first_url, &file_url_type)
     } else {
@@ -310,21 +360,20 @@ pub fn clipboard_safe_paste_files_to_pid(
     let _pb_guard = PASTEBOARD_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pb = NSPasteboard::generalPasteboard();
     let backup = snapshot_pasteboard(&pb);
+    let mut restore_guard = ClipboardRestoreGuard::new(&pb, backup);
 
-    write_files_to_pasteboard(&pb, paths)?;
+    write_files_to_pasteboard_with_hook(&pb, paths, |after_clear| {
+        restore_guard.mark_written(after_clear);
+    })?;
     let after_write_count = pb.changeCount();
+    restore_guard.mark_written(after_write_count);
     let before_hot = burst_stream::peek_hot_burst_frame(window_id);
     let before_seq = before_hot.as_ref().map(|f| f.seq);
     let before_sig = before_hot
         .as_ref()
         .and_then(|f| compute_grid_signature(&f.rgba, f.width, f.height));
 
-    if let Err(err) = post_key_sequence_to_pid(pid, window_id, "cmd+v") {
-        if pb.changeCount() == after_write_count {
-            restore_clipboard(&pb, backup);
-        }
-        return Err(err);
-    }
+    post_key_sequence_to_pid(pid, window_id, "cmd+v")?;
     settle_paste_with_early_exit(
         window_id,
         Duration::from_millis(90),
@@ -333,12 +382,7 @@ pub fn clipboard_safe_paste_files_to_pid(
         before_sig.as_ref(),
     );
 
-    if pb.changeCount() == after_write_count {
-        restore_clipboard(&pb, backup);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(restore_guard.restore_now())
 }
 
 #[cfg(test)]

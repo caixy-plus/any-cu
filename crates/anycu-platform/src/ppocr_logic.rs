@@ -93,7 +93,7 @@ pub fn preprocess_det_rgba(
         for y in 0..rh {
             let row_src = &src_slice[y * rw * 4..(y + 1) * rw * 4];
             let dst_row = y * pw;
-            for (x, px) in row_src.chunks_exact(4).enumerate() {
+            for (x, px) in row_src.as_chunks::<4>().0.iter().enumerate() {
                 let idx = dst_row + x;
                 ch_b[idx] = f32::from(px[2]) * scale_b + bias_b;
                 ch_g[idx] = f32::from(px[1]) * scale_g + bias_g;
@@ -690,7 +690,7 @@ mod tests {
     fn det_preprocess_preserves_aspect_ratio_pads_to_32_and_normalizes_bgr() {
         // Non-multiple-of-32 image: 200x100 solid RGB(255, 128, 0) -> BGR(0, 128, 255).
         let mut rgba = vec![0u8; 200 * 100 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 255;
             px[1] = 128;
             px[2] = 0;

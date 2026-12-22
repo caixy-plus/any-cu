@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -274,6 +274,9 @@ fn ensure_ort_directml_dlls(
     Ok(rt_dir.join(ORT_DLL_FILENAME))
 }
 
+const MAX_MODEL_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn download_verified_bytes(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -287,8 +290,15 @@ fn download_verified_bytes(
         return Err(PlatformError::Internal(format!("HTTP status {}", resp.status())));
     }
     let mut bytes = Vec::new();
-    resp.read_to_end(&mut bytes)
+    resp.by_ref()
+        .take(MAX_MODEL_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| PlatformError::Internal(format!("HTTP body read failed: {e}")))?;
+    if bytes.len() as u64 > MAX_MODEL_DOWNLOAD_BYTES {
+        return Err(PlatformError::Internal(format!(
+            "HTTP body exceeded {MAX_MODEL_DOWNLOAD_BYTES} bytes for {url}"
+        )));
+    }
     let actual = sha256_hex(&bytes);
     if actual != expected_sha256 {
         return Err(PlatformError::Internal(format!(
@@ -299,19 +309,29 @@ fn download_verified_bytes(
 }
 
 fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
-    let tmp = dest.with_extension("tmp");
-    {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let tmp = dest.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), PlatformError> {
         let mut file = fs::File::create(&tmp)
             .map_err(|e| PlatformError::Internal(format!("create {}: {e}", tmp.display())))?;
         file.write_all(bytes)
             .map_err(|e| PlatformError::Internal(format!("write {}: {e}", tmp.display())))?;
-        let _ = file.sync_all();
+        file.sync_all()
+            .map_err(|e| PlatformError::Internal(format!("sync {}: {e}", tmp.display())))?;
+        drop(file);
+        fs::rename(&tmp, dest).map_err(|e| {
+            PlatformError::Internal(format!("rename {} -> {}: {e}", tmp.display(), dest.display()))
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&tmp, dest)
-        .map_err(|e| PlatformError::Internal(format!("rename {} -> {}: {e}", tmp.display(), dest.display())))
+    write_res
 }
 
 fn verify_file_sha256_any(path: &Path, expected_hashes: &[&str]) -> bool {

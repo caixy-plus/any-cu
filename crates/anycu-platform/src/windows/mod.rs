@@ -204,6 +204,10 @@ impl DesktopBackend for WindowsBackend {
         win32::window_bounds_by_hwnd(window_id)
     }
 
+    fn matches_window_owner(&self, app_id: &str, pid: u32, window_id: u64) -> bool {
+        win32::matches_window_owner(app_id, pid, window_id)
+    }
+
     fn active_ocr_engine(&self) -> Option<String> {
         Some(ocr::current_ocr_engine_label().to_string())
     }

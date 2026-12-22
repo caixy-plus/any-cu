@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use anycu_core::{
     AppInfo, MouseButton, Point, Rect, TargetId, UiNode, UiTree, WindowInfo,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -22,10 +24,12 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_ACCESS_FLAGS, EnumDesktopWindows,
     GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, UOI_NAME,
@@ -66,7 +70,10 @@ const DESKTOP_ENUMERATE_U32: u32 = 0x0040;
 const DESKTOP_WRITEOBJECTS_U32: u32 = 0x0080;
 const DESKTOP_SWITCHDESKTOP_U32: u32 = 0x0100;
 
+const CF_TEXT_U32: u32 = 1;
+const CF_OEMTEXT_U32: u32 = 7;
 const CF_UNICODETEXT_U32: u32 = 13;
+const CF_LOCALE_U32: u32 = 16;
 const MK_LBUTTON_U16: usize = 0x0001;
 const PW_RENDERFULLCONTENT_VAL: u32 = 2;
 
@@ -199,6 +206,23 @@ fn to_wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
+}
+
+pub fn matches_window_owner(app_id: &str, pid: u32, window_id: u64) -> bool {
+    if pid == 0 || window_id == 0 {
+        return false;
+    }
+    let Ok(hwnd) = hwnd_from_u64(window_id) else {
+        return false;
+    };
+    let mut owner_pid = 0u32;
+    // SAFETY: Standard Win32 read-only window owner query.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+    if owner_pid == 0 || owner_pid != pid {
+        return false;
+    }
+    let (live_app_id, _) = process_image_name(owner_pid);
+    live_app_id.eq_ignore_ascii_case(app_id.trim())
 }
 
 pub fn hwnd_from_u64(raw: u64) -> Result<HWND, PlatformError> {
@@ -657,7 +681,8 @@ fn read_process_token_info(process: HANDLE) -> Result<ProcessTokenInfo, Platform
     let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
     let mut integrity_rid = SECURITY_MANDATORY_MEDIUM_RID;
     if needed > 0 {
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
         if unsafe {
             GetTokenInformation(
                 token,
@@ -668,6 +693,7 @@ fn read_process_token_info(process: HANDLE) -> Result<ProcessTokenInfo, Platform
             )
         }
         .is_ok()
+            && (needed as usize) >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>()
         {
             let tml = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
             let sid = tml.Label.Sid;
@@ -879,16 +905,19 @@ pub fn capture_window_print_window(
     )
 }
 
-fn screen_to_client_lparam(hwnd: HWND, pt: Point) -> LPARAM {
+fn screen_to_client_lparam(hwnd: HWND, pt: Point) -> Result<LPARAM, PlatformError> {
     let mut p = POINT {
         x: pt.x.round() as i32,
         y: pt.y.round() as i32,
     };
-    unsafe {
-        let _ = ScreenToClient(hwnd, &mut p);
+    let ok = unsafe { ScreenToClient(hwnd, &mut p) };
+    if !ok.as_bool() {
+        return Err(PlatformError::Internal(
+            "ScreenToClient failed for target window".into(),
+        ));
     }
     let packed = ((p.x as i16 as u16) as isize) | (((p.y as i16 as u16) as isize) << 16);
-    LPARAM(packed)
+    Ok(LPARAM(packed))
 }
 
 pub fn post_click(
@@ -905,7 +934,7 @@ pub fn post_click(
     } else {
         top_hwnd
     };
-    let lp = screen_to_client_lparam(hwnd, pt);
+    let lp = screen_to_client_lparam(hwnd, pt)?;
     let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
 
     let (down_msg, up_msg, dbl_msg, btn_flag) = match button {
@@ -939,7 +968,7 @@ pub fn post_drag(
 ) -> Result<(), PlatformError> {
     check_uipi_access(hwnd_u64)?;
     let hwnd = hwnd_from_u64(hwnd_u64)?;
-    let lp_start = screen_to_client_lparam(hwnd, from);
+    let lp_start = screen_to_client_lparam(hwnd, from)?;
     unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp_start) }
         .map_err(|e| PlatformError::Internal(e.to_string()))?;
     unsafe { PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON_U16), lp_start) }
@@ -958,12 +987,13 @@ pub fn post_drag(
             x: from.x + (to.x - from.x) * e,
             y: from.y + (to.y - from.y) * e,
         };
-        let lp = screen_to_client_lparam(hwnd, pt);
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(MK_LBUTTON_U16), lp) };
+        if let Ok(lp) = screen_to_client_lparam(hwnd, pt) {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(MK_LBUTTON_U16), lp) };
+        }
         thread::sleep(Duration::from_millis(8));
     }
 
-    let lp_end = screen_to_client_lparam(hwnd, to);
+    let lp_end = screen_to_client_lparam(hwnd, to)?;
     unsafe { PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lp_end) }
         .map_err(|e| PlatformError::Internal(e.to_string()))?;
     Ok(())
@@ -997,8 +1027,25 @@ pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError>
         }
         let vk = map_vk(main_key)
             .ok_or_else(|| PlatformError::Internal(format!("unsupported Win32 key `{main_key}`")))?;
+        struct ModReleaseGuard {
+            hwnd: HWND,
+            pressed: Vec<usize>,
+        }
+        impl Drop for ModReleaseGuard {
+            fn drop(&mut self) {
+                for &m in self.pressed.iter().rev() {
+                    let _ = unsafe { PostMessageW(Some(self.hwnd), WM_KEYUP, WPARAM(m), LPARAM(0)) };
+                }
+            }
+        }
+        let mut mod_guard = ModReleaseGuard {
+            hwnd,
+            pressed: Vec::with_capacity(mods.len()),
+        };
         for &m in &mods {
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(m), LPARAM(0)) };
+            unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(m), LPARAM(0)) }
+                .map_err(|e| PlatformError::Internal(e.to_string()))?;
+            mod_guard.pressed.push(m);
         }
         unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk), LPARAM(1)) }
             .map_err(|e| PlatformError::Internal(e.to_string()))?;
@@ -1018,9 +1065,7 @@ pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError>
             }
             return Err(PlatformError::Internal(e.to_string()));
         }
-        for &m in mods.iter().rev() {
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(m), LPARAM(0)) };
-        }
+        drop(mod_guard);
     }
     Ok(())
 }
@@ -1032,8 +1077,9 @@ pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<String,
     let target_class = window_class_name(target_hwnd);
 
     // Refresh Chromium/child hover hit-test at `pt` without moving the physical cursor.
-    let lp_client = screen_to_client_lparam(target_hwnd, pt);
-    let _ = unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEMOVE, WPARAM(0), lp_client) };
+    if let Ok(lp_client) = screen_to_client_lparam(target_hwnd, pt) {
+        let _ = unsafe { PostMessageW(Some(target_hwnd), WM_MOUSEMOVE, WPARAM(0), lp_client) };
+    }
 
     // WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry physical screen coordinates in lParam.
     let lp_screen = LPARAM(
@@ -1066,66 +1112,138 @@ pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<String,
     Ok(format!("scroll delivered via PostMessageW -> {cls_note}"))
 }
 
+fn is_allowed_text_clipboard_format(fmt: u32) -> bool {
+    matches!(fmt, CF_TEXT_U32 | CF_OEMTEXT_U32 | CF_UNICODETEXT_U32 | CF_LOCALE_U32)
+}
+
+unsafe fn write_clipboard_utf16(wide: &[u16]) -> Result<(), PlatformError> {
+    let bytes = wide
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| PlatformError::Internal("clipboard text size overflow".into()))?;
+    let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+        .map_err(|e| PlatformError::Internal(format!("GlobalAlloc failed: {e}")))?;
+    let dst = unsafe { GlobalLock(hg) } as *mut u16;
+    if dst.is_null() {
+        let _ = unsafe { GlobalFree(Some(hg)) };
+        return Err(PlatformError::Internal("GlobalLock failed".into()));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hg);
+    }
+    if let Err(e) =
+        unsafe { SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hg.0))) }
+    {
+        let _ = unsafe { GlobalFree(Some(hg)) };
+        return Err(PlatformError::Internal(format!(
+            "SetClipboardData failed: {e}"
+        )));
+    }
+    Ok(())
+}
+
+struct ClipboardRestoreGuard {
+    hwnd: HWND,
+    seq_after_write: u32,
+    prev_text: Option<String>,
+    armed: bool,
+}
+
+impl ClipboardRestoreGuard {
+    fn restore_now(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.armed = false;
+        unsafe {
+            if GetClipboardSequenceNumber() != self.seq_after_write
+                || OpenClipboard(Some(self.hwnd)).is_err()
+            {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            if let Some(old) = self.prev_text.take() {
+                let old_wide = to_wide(&old);
+                let _ = write_clipboard_utf16(&old_wide);
+            }
+            let _ = CloseClipboard();
+            true
+        }
+    }
+}
+
+impl Drop for ClipboardRestoreGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
 pub fn clipboard_safe_paste(hwnd_u64: u64, text: &str) -> Result<bool, PlatformError> {
     check_uipi_access(hwnd_u64)?;
     let hwnd = hwnd_from_u64(hwnd_u64)?;
     let wide = to_wide(text);
-    // SAFETY: Snapshots CF_UNICODETEXT, posts WM_PASTE, and restores if clipboard sequence unchanged.
+    // SAFETY: Snapshots CF_UNICODETEXT, refuses non-text clipboards, posts WM_PASTE,
+    // and guarantees restoration via RAII guard if clipboard sequence is unchanged.
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return Err(PlatformError::Internal("OpenClipboard failed".into()));
         }
+
+        let mut fmt = EnumClipboardFormats(0);
+        while fmt != 0 {
+            if !is_allowed_text_clipboard_format(fmt) {
+                let _ = CloseClipboard();
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "clipboard contains non-text format {fmt}; refusing to overwrite user clipboard for paste"
+                )));
+            }
+            fmt = EnumClipboardFormats(fmt);
+        }
+
         let prev_text = GetClipboardData(CF_UNICODETEXT_U32).ok().and_then(|h| {
-            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            let hg = HGLOBAL(h.0);
+            let max_units = GlobalSize(hg) / 2;
+            if max_units == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hg) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 1_000_000 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-            let _ = GlobalUnlock(HGLOBAL(h.0));
+            let _ = GlobalUnlock(hg);
             Some(s)
         });
 
         let _ = EmptyClipboard();
-        let bytes = wide.len() * 2;
-        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let dst = GlobalLock(hg) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hg);
-                let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(windows::Win32::Foundation::HANDLE(hg.0)));
+        if let Err(err) = write_clipboard_utf16(&wide) {
+            if let Some(old) = prev_text {
+                let old_wide = to_wide(&old);
+                let _ = write_clipboard_utf16(&old_wide);
             }
+            let _ = CloseClipboard();
+            return Err(err);
         }
-        let _ = CloseClipboard();
         let seq_after_write = GetClipboardSequenceNumber();
+        let _ = CloseClipboard();
+
+        let mut restore_guard = ClipboardRestoreGuard {
+            hwnd,
+            seq_after_write,
+            prev_text,
+            armed: true,
+        };
 
         PostMessageW(Some(hwnd), WM_PASTE, WPARAM(0), LPARAM(0))
             .map_err(|e| PlatformError::Internal(format!("WM_PASTE failed: {e}")))?;
         thread::sleep(Duration::from_millis(80));
 
-        if GetClipboardSequenceNumber() == seq_after_write && OpenClipboard(Some(hwnd)).is_ok() {
-            let _ = EmptyClipboard();
-            if let Some(old) = prev_text {
-                let old_wide = to_wide(&old);
-                if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, old_wide.len() * 2) {
-                    let dst = GlobalLock(hg) as *mut u16;
-                    if !dst.is_null() {
-                        std::ptr::copy_nonoverlapping(old_wide.as_ptr(), dst, old_wide.len());
-                        let _ = GlobalUnlock(hg);
-                        let _ = SetClipboardData(
-                            CF_UNICODETEXT_U32,
-                            Some(windows::Win32::Foundation::HANDLE(hg.0)),
-                        );
-                    }
-                }
-            }
-            let _ = CloseClipboard();
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(restore_guard.restore_now())
     }
 }
 
@@ -1207,6 +1325,47 @@ pub fn observe_window_with_options_sync(
     options: DesktopObserveOptions,
     allow_wgc: bool,
 ) -> Result<DesktopObserveData, PlatformError> {
+    observe_window_with_mode_sync(
+        hwnd_u64,
+        mode,
+        crop,
+        include_raw_rgba,
+        options,
+        allow_wgc,
+        false,
+    )
+}
+
+/// Runs observation serially on the calling thread so isolated `DesktopWorker` threads
+/// keep their `SetThreadDesktop` assignment for both UIA and `PrintWindow`.
+pub(crate) fn observe_window_on_current_thread_sync(
+    hwnd_u64: u64,
+    mode: anycu_core::ObservationMode,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+    options: DesktopObserveOptions,
+    allow_wgc: bool,
+) -> Result<DesktopObserveData, PlatformError> {
+    observe_window_with_mode_sync(
+        hwnd_u64,
+        mode,
+        crop,
+        include_raw_rgba,
+        options,
+        allow_wgc,
+        true,
+    )
+}
+
+fn observe_window_with_mode_sync(
+    hwnd_u64: u64,
+    mode: anycu_core::ObservationMode,
+    crop: Option<Rect>,
+    include_raw_rgba: bool,
+    options: DesktopObserveOptions,
+    allow_wgc: bool,
+    same_thread: bool,
+) -> Result<DesktopObserveData, PlatformError> {
     ensure_per_monitor_v2_dpi_awareness();
     let locked = is_workstation_locked();
     let max_width = if crop.is_none() && options.fast_jpeg {
@@ -1229,30 +1388,44 @@ pub fn observe_window_with_options_sync(
     let mut capture_ms: Option<u64> = None;
     let mut tree: Option<UiTree> = None;
     let mut geometry = None;
+    let mut window_minimized = false;
     let (png_bytes, image_mime, mut rgba_bytes, mut width, mut height) = match mode {
         anycu_core::ObservationMode::Full if !locked => {
-            let (tree_res, cap_res, t_ax_done, t_cap_done) = std::thread::scope(|s| {
-                let ax_h = s.spawn(|| {
-                    let t0 = Instant::now();
-                    let r = super::uia::observe_uia_tree(hwnd_u64);
-                    (r, t0.elapsed().as_millis() as u64)
-                });
-                let cap_h = s.spawn(|| {
-                    let t0 = Instant::now();
-                    let r = super::wgc::capture_with_popups_or_fallback_rgba(
-                        hwnd_u64, max_width, allow_wgc,
-                    )
-                    .and_then(|capture| capture.encode(crop, need_rgba, options.fast_jpeg));
-                    (r, t0.elapsed().as_millis() as u64)
-                });
-                let (tr, ax_d) = ax_h.join().map_err(|_| {
-                    PlatformError::Internal("UIA observe thread panicked".into())
-                })?;
-                let (cr, cap_d) = cap_h.join().map_err(|_| {
-                    PlatformError::Internal("capture thread panicked".into())
-                })?;
-                Ok::<_, PlatformError>((tr, cr, ax_d, cap_d))
-            })?;
+            let (tree_res, cap_res, t_ax_done, t_cap_done) = if same_thread {
+                let t0 = Instant::now();
+                let tr = super::uia::observe_uia_tree(hwnd_u64);
+                let ax_d = t0.elapsed().as_millis() as u64;
+                let t1 = Instant::now();
+                let cr = super::wgc::capture_with_popups_or_fallback_rgba(
+                    hwnd_u64, max_width, allow_wgc,
+                )
+                .and_then(|capture| capture.encode(crop, need_rgba, options.fast_jpeg));
+                let cap_d = t1.elapsed().as_millis() as u64;
+                (tr, cr, ax_d, cap_d)
+            } else {
+                std::thread::scope(|s| {
+                    let ax_h = s.spawn(|| {
+                        let t0 = Instant::now();
+                        let r = super::uia::observe_uia_tree(hwnd_u64);
+                        (r, t0.elapsed().as_millis() as u64)
+                    });
+                    let cap_h = s.spawn(|| {
+                        let t0 = Instant::now();
+                        let r = super::wgc::capture_with_popups_or_fallback_rgba(
+                            hwnd_u64, max_width, allow_wgc,
+                        )
+                        .and_then(|capture| capture.encode(crop, need_rgba, options.fast_jpeg));
+                        (r, t0.elapsed().as_millis() as u64)
+                    });
+                    let (tr, ax_d) = ax_h.join().map_err(|_| {
+                        PlatformError::Internal("UIA observe thread panicked".into())
+                    })?;
+                    let (cr, cap_d) = cap_h.join().map_err(|_| {
+                        PlatformError::Internal("capture thread panicked".into())
+                    })?;
+                    Ok::<_, PlatformError>((tr, cr, ax_d, cap_d))
+                })?
+            };
             ax_ms = Some(t_ax_done);
             tree = Some(tree_res?);
             match cap_res {
@@ -1270,6 +1443,7 @@ pub fn observe_window_with_options_sync(
                     )
                 }
                 Err(e) => {
+                    window_minimized = matches!(e, PlatformError::WindowMinimized);
                     tracing::debug!("WGC/PrintWindow fallback during full observe: {e}");
                     (None, None, None, 0, 0)
                 }
@@ -1286,22 +1460,29 @@ pub fn observe_window_with_options_sync(
             tree = Some(super::uia::observe_uia_tree(hwnd_u64)?);
             ax_ms = Some(t_ax.elapsed().as_millis() as u64);
             let t_cap = Instant::now();
-            if want_auto_ocr
-                && let Ok(capture) = super::wgc::capture_with_popups_or_fallback_rgba(
+            if want_auto_ocr {
+                match super::wgc::capture_with_popups_or_fallback_rgba(
                     hwnd_u64,
                     Some(1600),
                     allow_wgc,
-                )
-            {
-                capture_ms = Some(t_cap.elapsed().as_millis() as u64);
-                let (rgba_arc, w, h) = capture.frame;
-                geometry = Some(crate::CapturedFrame {
-                    window: capture.window,
-                    view: capture.window,
-                    regions: capture.regions,
-                });
-                let buf = Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
-                (None, None, Some(buf), w, h)
+                ) {
+                    Ok(capture) => {
+                        capture_ms = Some(t_cap.elapsed().as_millis() as u64);
+                        let (rgba_arc, w, h) = capture.frame;
+                        geometry = Some(crate::CapturedFrame {
+                            window: capture.window,
+                            view: capture.window,
+                            regions: capture.regions,
+                        });
+                        let buf =
+                            Arc::try_unwrap(rgba_arc).unwrap_or_else(|shared| (*shared).clone());
+                        (None, None, Some(buf), w, h)
+                    }
+                    Err(e) => {
+                        window_minimized = matches!(e, PlatformError::WindowMinimized);
+                        (None, None, None, 0, 0)
+                    }
+                }
             } else {
                 (None, None, None, 0, 0)
             }
@@ -1370,7 +1551,7 @@ pub fn observe_window_with_options_sync(
         width,
         height,
         screen_locked: locked,
-        window_minimized: false,
+        window_minimized,
         timings: Some(DesktopObserveTimings {
             ax_ms,
             capture_ms,
@@ -1421,4 +1602,19 @@ fn map_vk(key: &str) -> Option<usize> {
         _ => return None,
     };
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_text_clipboard_formats_reject_images_and_files() {
+        assert!(is_allowed_text_clipboard_format(CF_TEXT_U32));
+        assert!(is_allowed_text_clipboard_format(CF_OEMTEXT_U32));
+        assert!(is_allowed_text_clipboard_format(CF_UNICODETEXT_U32));
+        assert!(is_allowed_text_clipboard_format(CF_LOCALE_U32));
+        assert!(!is_allowed_text_clipboard_format(2)); // CF_BITMAP
+        assert!(!is_allowed_text_clipboard_format(15)); // CF_HDROP
+    }
 }
