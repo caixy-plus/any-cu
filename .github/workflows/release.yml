@@ -13,6 +13,7 @@ env:
 
 jobs:
   build:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -161,16 +162,47 @@ jobs:
           </plist>
           EOF
 
+          notarize_with_retry() {
+            local file="$1"
+            local out_json="$2"
+            local label="$3"
+            local attempt
+            for attempt in 1 2 3; do
+              echo "Notarizing ${label} (attempt ${attempt}/3)..."
+              rm -f "$out_json"
+              if python3 - "$out_json" 300 xcrun notarytool submit "$file" "${creds[@]}" --wait --timeout 5m --output-format json <<'PY'
+          import subprocess, sys
+          out_path, timeout_s, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+          try:
+              with open(out_path, "wb") as f:
+                  res = subprocess.run(cmd, stdout=f, stderr=sys.stderr, timeout=timeout_s)
+              sys.exit(res.returncode)
+          except subprocess.TimeoutExpired:
+              print(f"::warning::notarytool submit timed out after {timeout_s}s", file=sys.stderr)
+              sys.exit(124)
+          PY
+              then
+                return 0
+              fi
+              echo "::warning::Notarization attempt ${attempt}/3 failed for ${label}"
+              sleep 5
+            done
+            echo "::error::Notarization failed after 3 attempts for ${label}"
+            return 1
+          }
+
+          echo "Signing app bundle..."
           codesign --force --deep --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$app"
           printf '%s\n' "$MAC_NOTARY_API_KEY" > "$stage/notary.p8"
           creds=(--key "$stage/notary.p8" --key-id "$MAC_NOTARY_KEY_ID" --issuer "$MAC_NOTARY_ISSUER_ID")
           ditto -c -k --keepParent "$app" "$stage/app.zip"
-          xcrun notarytool submit "$stage/app.zip" "${creds[@]}" --wait --timeout 30m --output-format json > "$stage/app-notary.json"
+          notarize_with_retry "$stage/app.zip" "$stage/app-notary.json" "anyCu.app"
           if [[ "$(plutil -extract status raw "$stage/app-notary.json")" != "Accepted" ]]; then
             sub_id="$(plutil -extract id raw "$stage/app-notary.json" 2>/dev/null || true)"
             [[ -n "$sub_id" ]] && xcrun notarytool log "$sub_id" "${creds[@]}" || true
             exit 1
           fi
+          echo "Stapling and verifying app bundle..."
           xcrun stapler staple "$app"
           xcrun stapler validate "$app"
           codesign --verify --deep --strict "$app"
@@ -186,18 +218,20 @@ jobs:
           spctl --assess --type execute --verbose=4 "$app"
           cp "$app/Contents/MacOS/anycu" "${{ matrix.bin }}"
 
+          echo "Creating and signing DMG..."
           mkdir -p "$stage/dmg" dist
           cp -R "$app" "$stage/dmg/anyCu.app"
           ln -s /Applications "$stage/dmg/Applications"
           dmg="dist/anyCu-${GITHUB_REF_NAME}-${{ matrix.platform }}.dmg"
           hdiutil create -volname "anyCu" -srcfolder "$stage/dmg" -format UDZO "$dmg"
           codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$dmg"
-          xcrun notarytool submit "$dmg" "${creds[@]}" --wait --timeout 30m --output-format json > "$stage/dmg-notary.json"
+          notarize_with_retry "$dmg" "$stage/dmg-notary.json" "$(basename "$dmg")"
           if [[ "$(plutil -extract status raw "$stage/dmg-notary.json")" != "Accepted" ]]; then
             sub_id="$(plutil -extract id raw "$stage/dmg-notary.json" 2>/dev/null || true)"
             [[ -n "$sub_id" ]] && xcrun notarytool log "$sub_id" "${creds[@]}" || true
             exit 1
           fi
+          echo "Stapling and verifying DMG..."
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
@@ -227,6 +261,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    timeout-minutes: 10
     needs: [build]
     runs-on: ubuntu-latest
     steps:
