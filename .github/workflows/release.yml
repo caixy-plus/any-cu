@@ -86,7 +86,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p anycu
 
-      - name: Sign, notarize and package macOS app DMG (when secrets configured)
+      - name: Sign, notarize and package macOS app DMG (required)
         if: matrix.platform == 'macos-arm64'
         shell: bash
         env:
@@ -97,9 +97,15 @@ jobs:
           MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          if [[ -z "${MAC_CSC_LINK:-}" || -z "${MAC_CSC_KEY_PASSWORD:-}" || -z "${MAC_NOTARY_API_KEY:-}" || -z "${MAC_NOTARY_KEY_ID:-}" || -z "${MAC_NOTARY_ISSUER_ID:-}" ]]; then
-            echo "::notice::MAC_CSC_* / MAC_NOTARY_* secrets not configured; falling back to unsigned tarball for macos-arm64"
-            exit 0
+          missing=()
+          [[ -z "${MAC_CSC_LINK:-}" ]] && missing+=(MAC_CSC_LINK)
+          [[ -z "${MAC_CSC_KEY_PASSWORD:-}" ]] && missing+=(MAC_CSC_KEY_PASSWORD)
+          [[ -z "${MAC_NOTARY_API_KEY:-}" ]] && missing+=(MAC_NOTARY_API_KEY)
+          [[ -z "${MAC_NOTARY_KEY_ID:-}" ]] && missing+=(MAC_NOTARY_KEY_ID)
+          [[ -z "${MAC_NOTARY_ISSUER_ID:-}" ]] && missing+=(MAC_NOTARY_ISSUER_ID)
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Refusing to publish unsigned macOS release; missing GitHub secrets: ${missing[*]}"
+            exit 1
           fi
           umask 077
           stage="$(mktemp -d)"
@@ -168,6 +174,15 @@ jobs:
           xcrun stapler staple "$app"
           xcrun stapler validate "$app"
           codesign --verify --deep --strict "$app"
+          cs_info="$(codesign -dvv "$app" 2>&1)"
+          cs_id="$(printf '%s\n' "$cs_info" | sed -n 's/^Identifier=//p' | head -n 1)"
+          cs_team="$(printf '%s\n' "$cs_info" | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
+          cs_auth="$(printf '%s\n' "$cs_info" | sed -n 's/^Authority=\(Developer ID Application:.*\)/\1/p' | head -n 1)"
+          if [[ "$cs_id" != "com.anycu.app" || -z "$cs_team" || "$cs_team" == "not set" || -z "$cs_auth" ]]; then
+            echo "::error::macOS app failed Developer ID identity check (id=$cs_id team=$cs_team auth=$cs_auth)"
+            exit 1
+          fi
+          echo "Verified macOS Developer ID identity: id=$cs_id team=$cs_team auth=$cs_auth"
           spctl --assess --type execute --verbose=4 "$app"
           cp "$app/Contents/MacOS/anycu" "${{ matrix.bin }}"
 

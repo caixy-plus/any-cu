@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DEST="${ANYCU_APP_DEST:-/Applications/anyCu.app}"
 BUILD_UI=false
 NOTARIZE=true
+ALLOW_ADHOC=false
 if [[ "${ANYCU_SKIP_NOTARIZE:-}" == "1" ]]; then
   NOTARIZE=false
 fi
@@ -18,14 +19,18 @@ for arg in "$@"; do
     --no-notarize)
       NOTARIZE=false
       ;;
+    --allow-adhoc)
+      ALLOW_ADHOC=true
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/install-macos-app.sh [--build-ui] [--no-notarize]
+Usage: scripts/install-macos-app.sh [--build-ui] [--no-notarize] [--allow-adhoc]
 
 Builds the release `anycu` binary, packages, Developer ID signs, Apple notarizes
 and staples `/Applications/anyCu.app` (overridable via ANYCU_APP_DEST,
-ANYCU_CODESIGN_IDENTITY, APPLE_KEYCHAIN_PROFILE, or --no-notarize), stops any
-running background/GUI `anycu` daemon, and launches the installed bundle.
+ANYCU_CODESIGN_IDENTITY, APPLE_KEYCHAIN_PROFILE, --no-notarize, or
+--allow-adhoc for local throwaway builds only), stops any running background/GUI
+`anycu` daemon, and launches the installed bundle.
 EOF
       exit 0
       ;;
@@ -159,8 +164,28 @@ if [[ -n "$SIGN_ID" ]]; then
     echo "[anycu] Skipping Apple notarization (--no-notarize / ANYCU_SKIP_NOTARIZE=1)"
   fi
 else
-  echo "[anycu] Warning: no Developer ID Application identity found; falling back to ad-hoc signing (-)"
+  if [[ "$ALLOW_ADHOC" != "true" ]]; then
+    echo "[anycu] Error: no Developer ID Application identity found. Refusing ad-hoc fallback to preserve macOS TCC permissions (pass --allow-adhoc only for throwaway local builds)." >&2
+    exit 1
+  fi
+  echo "[anycu] Warning: no Developer ID Application identity found; falling back to ad-hoc signing (-) due to --allow-adhoc"
   codesign --force --deep --sign - "$STAGED_APP"
+fi
+
+if [[ "$ALLOW_ADHOC" != "true" && -d "$APP_DEST" ]]; then
+  EXISTING_INFO="$(codesign -dvv "$APP_DEST" 2>&1 || true)"
+  EXISTING_TEAM="$(printf '%s\n' "$EXISTING_INFO" | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
+  STAGED_INFO="$(codesign -dvv "$STAGED_APP" 2>&1 || true)"
+  STAGED_ID="$(printf '%s\n' "$STAGED_INFO" | sed -n 's/^Identifier=//p' | head -n 1)"
+  STAGED_TEAM="$(printf '%s\n' "$STAGED_INFO" | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
+  if [[ "$STAGED_ID" != "com.anycu.app" ]]; then
+    echo "[anycu] Error: staged bundle identifier '$STAGED_ID' != 'com.anycu.app'; refusing overwrite." >&2
+    exit 1
+  fi
+  if [[ -n "$EXISTING_TEAM" && "$EXISTING_TEAM" != "not set" && "$EXISTING_TEAM" != "$STAGED_TEAM" ]]; then
+    echo "[anycu] Error: staged TeamIdentifier '$STAGED_TEAM' differs from installed '$EXISTING_TEAM'; refusing overwrite to preserve macOS TCC permissions." >&2
+    exit 1
+  fi
 fi
 
 # Stop any running background/GUI daemon without touching `anycu mcp` or Chrome processes.

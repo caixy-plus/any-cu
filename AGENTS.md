@@ -38,5 +38,11 @@ anyCu is a cross-platform (Windows / macOS / Linux) Rust + Tauri zero-hijack Com
     assets or version manifests changed) to sync `target/release/anycu`,
     Developer ID sign (`--options runtime --timestamp`), Apple notarize
     (`xcrun notarytool`), staple (`xcrun stapler`), verify (`spctl --assess`),
-    and restart the background daemon. Always notarize macOS local installs
-    and releases by default.
+    and restart the background daemon.
+  - macOS TCC preservation invariant: local installs and GitHub Releases must
+    use the same Apple Developer ID Application certificate (`com.anycu.app`)
+    and fail closed instead of falling back to unsigned or ad-hoc builds;
+    in-app updates must swap the whole `.app` bundle from a verified signed
+    `.dmg` matching the installed `TeamIdentifier` (never overwrite
+    `Contents/MacOS/anycu` in place), and daemon relaunch/auto-launch must go
+    through the signed `.app` bundle via LaunchServices (`open`).
