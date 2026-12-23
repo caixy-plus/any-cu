@@ -521,7 +521,7 @@ impl IosBackend {
                     });
                 }
             }
-            return Ok(apps);
+            Ok(apps)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -557,7 +557,7 @@ impl IosBackend {
         #[cfg(target_os = "macos")]
         {
             self.run_simctl(&["launch", _id, _pkg], TIMEOUT_ACTION).await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -578,7 +578,7 @@ impl IosBackend {
         {
             self.run_simctl(&["terminate", _id, _pkg], TIMEOUT_ACTION)
                 .await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -611,7 +611,7 @@ impl IosBackend {
                 .ok_or_else(|| MobileError::InvalidInput("non-UTF8 canonical path".into()))?;
             self.run_simctl(&["install", _id, safe_str], TIMEOUT_INSTALL)
                 .await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -633,7 +633,7 @@ impl IosBackend {
         {
             self.run_simctl(&["uninstall", _id, _pkg], TIMEOUT_ACTION)
                 .await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -650,7 +650,7 @@ impl IosBackend {
         {
             self.run_simctl(&["openurl", _id, _valid_url], TIMEOUT_ACTION)
                 .await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -704,7 +704,7 @@ impl IosBackend {
             let coords = format!("{lat},{lon}");
             self.run_simctl(&["location", _id, "set", &coords], TIMEOUT_ACTION)
                 .await?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -746,7 +746,7 @@ impl IosBackend {
             if lines.len() > clamped {
                 lines.drain(0..lines.len() - clamped);
             }
-            return Ok(lines);
+            Ok(lines)
         }
         #[cfg(not(target_os = "macos"))]
         {
