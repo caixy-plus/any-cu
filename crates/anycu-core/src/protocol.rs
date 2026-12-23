@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::permissions::{PermissionKind, SystemPermissionsReport};
 use crate::tree::{ObservationOutput, UiTree};
 use crate::types::{
-    AppInfo, ChannelKind, ObservationMode, ObservationView, Point, Rect, ScreenshotId, SnapshotId,
-    TargetId, TargetSummary,
+    AppInfo, ChannelKind, MobileEnvironmentStatus, MobilePlatform, ObservationMode,
+    ObservationView, Point, Rect, ScreenshotId, SnapshotId, TargetId, TargetSummary,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -105,6 +107,8 @@ pub enum ActionRequest {
         page: Option<f64>,
         dx: Option<f64>,
         dy: Option<f64>,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
     },
     Select {
         target: TargetId,
@@ -118,6 +122,8 @@ pub enum ActionRequest {
         screenshot_id: ScreenshotId,
         #[serde(default = "default_drag_steps")]
         steps: u16,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
     },
     BrowserTab {
         tab_action: BrowserTabAction,
@@ -128,6 +134,9 @@ pub enum ActionRequest {
     },
     Workspace {
         workspace_action: WorkspaceAction,
+    },
+    Mobile {
+        mobile_action: MobileAction,
     },
 }
 
@@ -211,6 +220,183 @@ pub enum WorkspaceAction {
     Create { name: Option<String> },
     Launch { workspace_id: String, command: String, args: Vec<String> },
     Stop { workspace_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MobileBatchStep {
+    Click {
+        locator: TargetLocator,
+        #[serde(default = "default_one")]
+        count: u8,
+        #[serde(default = "default_hold_ms")]
+        hold_ms: u64,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
+    },
+    TypeText {
+        text: String,
+        locator: Option<TargetLocator>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        submit: bool,
+    },
+    PressButton {
+        button: String,
+    },
+    Swipe {
+        direction: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        screenshot_id: Option<ScreenshotId>,
+        distance: Option<f64>,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
+    },
+    Drag {
+        from: Point,
+        to: Point,
+        screenshot_id: ScreenshotId,
+        #[serde(default = "default_drag_steps")]
+        steps: u16,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
+    },
+    LaunchApp {
+        package_name: String,
+    },
+    TerminateApp {
+        package_name: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Delay {
+        milliseconds: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "sub_action", rename_all = "snake_case")]
+pub enum MobileAction {
+    ListDevices,
+    Connect {
+        address: String,
+    },
+    Disconnect {
+        address: String,
+    },
+    LaunchEmulator {
+        name: String,
+        platform: Option<MobilePlatform>,
+        headless: Option<bool>,
+    },
+    LinkWindow {
+        device_id: String,
+        window_target: Option<TargetId>,
+        viewport: Option<Rect>,
+    },
+    ListApps {
+        device_id: String,
+    },
+    ForegroundApp {
+        device_id: String,
+    },
+    LaunchApp {
+        device_id: String,
+        package_name: String,
+        locale: Option<String>,
+        arguments: Option<Vec<String>>,
+        environment: Option<BTreeMap<String, String>>,
+    },
+    TerminateApp {
+        device_id: String,
+        package_name: String,
+    },
+    ClearAppData {
+        device_id: String,
+        package_name: String,
+    },
+    InstallApp {
+        device_id: String,
+        path: String,
+    },
+    UninstallApp {
+        device_id: String,
+        package_name: String,
+    },
+    OpenUrl {
+        device_id: String,
+        url: String,
+    },
+    PressButton {
+        device_id: String,
+        button: String,
+    },
+    Swipe {
+        device_id: String,
+        direction: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        screenshot_id: Option<ScreenshotId>,
+        distance: Option<f64>,
+        #[serde(default)]
+        channel_pref: ActionChannelPreference,
+    },
+    GetOrientation {
+        device_id: String,
+    },
+    SetOrientation {
+        device_id: String,
+        orientation: String,
+    },
+    Fold {
+        device_id: String,
+        posture: Option<String>,
+        angle: Option<f64>,
+    },
+    SetLocation {
+        device_id: String,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    },
+    Clipboard {
+        device_id: String,
+        text: Option<String>,
+    },
+    GetLogs {
+        device_id: String,
+        limit: Option<usize>,
+        filter: Option<Vec<String>>,
+        save_to: Option<String>,
+    },
+    SaveScreenshot {
+        device_id: String,
+        save_to: String,
+        max_size: Option<u32>,
+    },
+    StartRecording {
+        device_id: String,
+        output: Option<String>,
+        time_limit: Option<u64>,
+    },
+    StopRecording {
+        device_id: String,
+    },
+    ListCrashes {
+        device_id: String,
+    },
+    GetCrash {
+        device_id: String,
+        id: String,
+    },
+    Batch {
+        device_id: String,
+        steps: Vec<MobileBatchStep>,
+        stop_on_error: Option<bool>,
+        observe_after: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +655,8 @@ pub enum DaemonResponse {
     Targets {
         apps: Vec<AppInfo>,
         targets: Vec<TargetSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mobile: Option<MobileEnvironmentStatus>,
     },
     Launched {
         ok: bool,
@@ -752,5 +940,76 @@ mod tests {
         assert_eq!(sanitize_inline_image_base64("AAAAAAAA"), None);
         assert_eq!(sanitize_inline_image_base64("data:image/png,iVBORw0KGgo="), None);
         assert_eq!(sanitize_inline_image_base64("   "), None);
+    }
+
+    #[test]
+    fn mobile_protocol_round_trips_and_backward_compat_deserialization() {
+        use super::*;
+        use crate::types::{MobilePlatform, TargetId};
+
+        // Backward-compatible Scroll/Drag without channel_pref
+        let legacy_scroll = r#"{"action":"scroll","target":{"kind":"desktop_window","app_id":"a","pid":1,"window_id":2},"locator":null,"page":1.0,"dx":null,"dy":null}"#;
+        let parsed_scroll: ActionRequest = serde_json::from_str(legacy_scroll).unwrap();
+        assert!(matches!(
+            parsed_scroll,
+            ActionRequest::Scroll {
+                channel_pref: ActionChannelPreference::Auto,
+                ..
+            }
+        ));
+
+        let legacy_drag = r#"{"action":"drag","target":{"kind":"desktop_window","app_id":"a","pid":1,"window_id":2},"from":{"x":1.0,"y":2.0},"to":{"x":3.0,"y":4.0},"screenshot_id":"scr_1"}"#;
+        let parsed_drag: ActionRequest = serde_json::from_str(legacy_drag).unwrap();
+        assert!(matches!(
+            parsed_drag,
+            ActionRequest::Drag {
+                channel_pref: ActionChannelPreference::Auto,
+                steps: 12,
+                ..
+            }
+        ));
+
+        // Legacy Targets without mobile field
+        let legacy_targets = r#"{"resp":"targets","apps":[],"targets":[]}"#;
+        let parsed_targets: DaemonResponse = serde_json::from_str(legacy_targets).unwrap();
+        assert!(matches!(
+            parsed_targets,
+            DaemonResponse::Targets { mobile: None, .. }
+        ));
+
+        // MobileAction::Batch round-trip
+        let batch_req = ActionRequest::Mobile {
+            mobile_action: MobileAction::Batch {
+                device_id: "emulator-5554".into(),
+                steps: vec![
+                    MobileBatchStep::LaunchApp {
+                        package_name: "com.android.settings".into(),
+                    },
+                    MobileBatchStep::Swipe {
+                        direction: "up".into(),
+                        x: Some(500.0),
+                        y: Some(1200.0),
+                        screenshot_id: Some(ScreenshotId("scr_9".into())),
+                        distance: Some(400.0),
+                        channel_pref: ActionChannelPreference::BgMsg,
+                    },
+                    MobileBatchStep::Delay { milliseconds: 250 },
+                ],
+                stop_on_error: Some(true),
+                observe_after: Some(true),
+            },
+        };
+        let json = serde_json::to_string(&batch_req).unwrap();
+        let round: ActionRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, batch_req);
+
+        let target = TargetId::MobileDevice {
+            device_id: "emulator-5554".into(),
+            platform: MobilePlatform::Android,
+        };
+        assert_eq!(target.key(), "mobile:android:emulator-5554");
+        assert_eq!(target.app_identifier(), "emulator-5554");
+        assert_eq!(ChannelKind::Adb.badge(), "ADB");
+        assert_eq!(ChannelKind::Mobile.badge(), "MOBILE");
     }
 }

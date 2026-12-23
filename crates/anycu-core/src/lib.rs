@@ -21,9 +21,10 @@ pub use playbook::{
 pub use policy::{AppPolicyStore, PermissionRule, PolicyDecision};
 pub use protocol::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, BrowserTabAction,
-    DaemonEvent, DaemonRequest, DaemonResponse, HudEvent, HudStateKind, MouseButton, ObserveResult,
-    PasteFormat, PreviewFrame, ScriptMeta, ScriptReceipt, TargetLocator, WorkspaceAction,
-    normalize_scroll_axes, sanitize_inline_image_base64,
+    DaemonEvent, DaemonRequest, DaemonResponse, HudEvent, HudStateKind, MobileAction,
+    MobileBatchStep, MouseButton, ObserveResult, PasteFormat, PreviewFrame, ScriptMeta,
+    ScriptReceipt, TargetLocator, WorkspaceAction, normalize_scroll_axes,
+    sanitize_inline_image_base64,
 };
 pub use snapshot::{
     CapturedRegion, SnapshotError, SnapshotStore, rebase_point_for_window_move,
@@ -35,8 +36,10 @@ pub use tree::{
     render_tree,
 };
 pub use types::{
-    AppInfo, ChannelKind, ObservationMode, ObservationView, Point, Rect, ScreenshotId, SnapshotId,
-    TargetId, TargetSummary, WindowInfo,
+    AppInfo, ChannelKind, EmulatorKind, LinkedEmulatorWindow, MobileDeviceInfo, MobileDeviceType,
+    MobileEnvironmentStatus, MobilePlatform, ObservationMode, ObservationView,
+    OfflineEmulatorProfile, Point, Rect, ScreenshotId, SnapshotId, TargetId, TargetSummary,
+    WindowInfo,
 };
 pub use vision_hash::{
     GridSignature, compute_grid_signature, diff_dirty_roi, diff_dirty_roi_with_ratio,

@@ -88,6 +88,15 @@ pub fn render_mcp_config_json(client: McpClientKind, binary_path: &Path) -> Stri
     }
 }
 
+pub fn render_mcp_config_for_client_str(client: &str, binary_path: &Path) -> Result<String, String> {
+    let kind = McpClientKind::from_cli(client.trim()).ok_or_else(|| {
+        format!(
+            "unsupported MCP client `{client}`; expected one of: antigravity, claude, cursor, codex, opencode"
+        )
+    })?;
+    Ok(render_mcp_config_json(kind, binary_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +117,8 @@ mod tests {
             assert!(out.contains("mcp"));
             assert!(client.config_hint_path().is_some());
         }
+        assert!(render_mcp_config_for_client_str("antigravity", bin).is_ok());
+        assert!(render_mcp_config_for_client_str("claude-code", bin).is_ok());
+        assert!(render_mcp_config_for_client_str("unknown_client", bin).is_err());
     }
 }

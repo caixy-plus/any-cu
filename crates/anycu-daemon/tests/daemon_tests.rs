@@ -878,6 +878,7 @@ async fn workspace_popup_actions(x: f64) -> Vec<DaemonResponse> {
             page: Some(1.),
             dx: None,
             dy: None,
+            channel_pref: Default::default(),
         },
         ActionRequest::Drag {
             target,
@@ -885,6 +886,7 @@ async fn workspace_popup_actions(x: f64) -> Vec<DaemonResponse> {
             to: Point { x: 400., y: 30. },
             screenshot_id,
             steps: 10,
+            channel_pref: Default::default(),
         },
     ] {
         responses.push(
@@ -1556,6 +1558,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
                 page: Some(1.0),
                 dx: None,
                 dy: Some(300.0),
+                channel_pref: Default::default(),
             },
         })
         .await;
@@ -1600,6 +1603,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
                 to: Point { x: 400.0, y: 300.0 },
                 screenshot_id: crop_shot,
                 steps: 10,
+                channel_pref: Default::default(),
             },
         })
         .await;
@@ -1665,6 +1669,7 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
             to: Point { x: 600., y: 500. },
             screenshot_id,
             steps: 10,
+            channel_pref: Default::default(),
         },
     ] {
         let response = engine

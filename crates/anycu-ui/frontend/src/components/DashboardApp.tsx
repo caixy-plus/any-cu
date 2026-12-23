@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   checkForUpdates,
+  connectMobileAdb,
   connectNativeBrowser,
   copyText,
+  disconnectMobileDevice,
+  EMPTY_MOBILE_ENV,
   emergencyStop,
   getBootstrapState,
   hideDashboard,
   installUpdate,
+  launchMobileEmulator,
   launchStealthBrowser,
   listenEvent,
   openPermissionGuide,
@@ -28,6 +32,9 @@ import type {
   BrowserActionResult,
   DashboardTab,
   DetectedBrowserSummary,
+  MobileEnvironmentStatus,
+  MobilePlatform,
+  MobileUiActionResult,
   PermissionKind,
   ProbeResultPayload,
   RecentActionRow,
@@ -75,6 +82,8 @@ export function DashboardApp({
   >({});
   const [probing, setProbing] = useState(false);
   const [browsers, setBrowsers] = useState<DetectedBrowserSummary[]>([]);
+  const [mobile, setMobile] = useState<MobileEnvironmentStatus>(EMPTY_MOBILE_ENV);
+  const [busyMobile, setBusyMobile] = useState(false);
   const [targets, setTargets] = useState<TargetSummary[]>([]);
   const [loadingTargets, setLoadingTargets] = useState(false);
   const [targetFilter, setTargetFilter] = useState<TargetFilter>("all");
@@ -125,6 +134,7 @@ export function DashboardApp({
       .then((res) => {
         setTargets(res.targets);
         setBrowsers(res.browsers);
+        setMobile(res.mobile);
       })
       .catch(() => {})
       .finally(() => setLoadingTargets(false));
@@ -194,6 +204,7 @@ export function DashboardApp({
         setHudState(boot.hud_state);
         setPermissions(boot.permissions);
         setBrowsers(boot.browsers);
+        setMobile(boot.mobile ?? EMPTY_MOBILE_ENV);
         setMcpConfigJson(boot.mcp_config_json);
         setRecentRows(boot.hud.recent_rows ?? []);
       })
@@ -245,6 +256,7 @@ export function DashboardApp({
     return targets.filter((t) => {
       if (targetFilter === "browser") return t.target.kind === "browser_tab";
       if (targetFilter === "desktop") return t.target.kind === "desktop_window";
+      if (targetFilter === "mobile") return t.target.kind === "mobile_device";
       return true;
     });
   }, [targets, targetFilter]);
@@ -335,6 +347,48 @@ export function DashboardApp({
     [showNotice]
   );
 
+  const applyMobileResult = useCallback(
+    (res: MobileUiActionResult) => {
+      setTargets(res.targets);
+      setMobile(res.mobile);
+      showNotice(res.detail);
+    },
+    [showNotice]
+  );
+
+  const handleConnectAdb = useCallback(
+    (address: string) => {
+      setBusyMobile(true);
+      connectMobileAdb(address)
+        .then(applyMobileResult)
+        .catch((err) => showNotice(`ADB 连接失败: ${String(err)}`))
+        .finally(() => setBusyMobile(false));
+    },
+    [applyMobileResult, showNotice]
+  );
+
+  const handleDisconnectMobile = useCallback(
+    (address: string) => {
+      setBusyMobile(true);
+      disconnectMobileDevice(address)
+        .then(applyMobileResult)
+        .catch((err) => showNotice(`断开设备失败: ${String(err)}`))
+        .finally(() => setBusyMobile(false));
+    },
+    [applyMobileResult, showNotice]
+  );
+
+  const handleLaunchEmulator = useCallback(
+    (name: string, platform?: MobilePlatform) => {
+      setBusyMobile(true);
+      launchMobileEmulator(name, platform)
+        .then(applyMobileResult)
+        .catch((err) => showNotice(`启动模拟器失败: ${String(err)}`))
+        .finally(() => setBusyMobile(false));
+    },
+    [applyMobileResult, showNotice]
+  );
+
   const handleCopyText = useCallback(
     (text: string, msg: string) => {
       copyText(text)
@@ -417,7 +471,13 @@ export function DashboardApp({
       if (activeTab === "targets" && ev.key === "Tab") {
         ev.preventDefault();
         setTargetFilter((f) =>
-          f === "all" ? "browser" : f === "browser" ? "desktop" : "all"
+          f === "all"
+            ? "browser"
+            : f === "browser"
+              ? "desktop"
+              : f === "desktop"
+                ? "mobile"
+                : "all"
         );
       }
     };
@@ -545,6 +605,7 @@ export function DashboardApp({
               privacyCurtain={privacyCurtainActive}
               permissions={permissions}
               browsers={browsers}
+              mobile={mobile}
               targetsCount={targets.length}
               recentRows={recentRows}
               updateInfo={updateInfo}
@@ -580,18 +641,24 @@ export function DashboardApp({
             <TargetsTab
               isMacos={isMacOs}
               browsers={browsers}
+              mobile={mobile}
               filteredTargets={filteredTargets}
               targetFilter={targetFilter}
               loadingTargets={loadingTargets}
+              busyMobile={busyMobile}
               onChangeFilter={(f) => setTargetFilter(f)}
               onRefresh={handleRefreshTargets}
               onConnectBrowser={handleConnectBrowser}
+              onConnectAdb={handleConnectAdb}
+              onDisconnectMobile={handleDisconnectMobile}
+              onLaunchEmulator={handleLaunchEmulator}
               onPreviewTarget={handlePreviewTarget}
             />
           )}
           {activeTab === "mcp" && (
             <McpTab
               configJson={mcpConfigJson}
+              exePath={exePath}
               onCopyConfig={(json) =>
                 handleCopyText(json, "已复制 MCP 配置到剪贴板 ✓")
               }

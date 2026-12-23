@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anycu-core.workspace = true
 anycu-browser.workspace = true
+anycu-mobile.workspace = true
 anycu-platform.workspace = true
 anycu-daemon.workspace = true
 anycu-mcp.workspace = true

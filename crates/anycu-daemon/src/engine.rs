@@ -6,14 +6,19 @@ use std::time::{Duration, Instant};
 use anycu_browser::{BrowserDiscovery, BrowserManager, LaunchMode, NativeDevToolsDiscovery};
 use anycu_core::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache,
-    AppPolicyStore, BrowserTabAction, ChannelKind, DaemonRequest, DaemonResponse, GridSignature,
-    HudEvent, HudStateKind, NodeQuery, ObservationMode, ObservationView, ObserveResult,
-    PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, PolicyDecision,
-    Rect, SnapshotError, SnapshotStore, SystemPermissionsReport, TargetId, TargetLocator,
-    TargetSummary, UiTree, WorkspaceAction, compute_grid_signature, default_playbooks_dir,
-    diff_dirty_roi, find_nodes, load_playbook_from, normalize_scroll_axes,
+    AppPolicyStore, BrowserTabAction, ChannelKind, DaemonRequest, DaemonResponse, EmulatorKind,
+    GridSignature, HudEvent, HudStateKind, LinkedEmulatorWindow, MobileAction, MobileBatchStep,
+    MobilePlatform, NodeQuery, ObservationMode, ObservationView, ObserveResult, PasteFormat,
+    PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, Point,
+    PolicyDecision, Rect, ScreenshotId, SnapshotError, SnapshotStore, SystemPermissionsReport,
+    TargetId, TargetLocator, TargetSummary, UiTree, WorkspaceAction, compute_grid_signature,
+    default_playbooks_dir, diff_dirty_roi, find_nodes, load_playbook_from, normalize_scroll_axes,
     rebase_point_for_window_move, rebase_rect_for_window_move, render_som_annotated_jpeg,
     render_tree, save_playbook_to, substitute_playbook_params,
+};
+use anycu_mobile::{
+    DefaultMobileDriver, MobileError, MobileManager, classify_window_emulator_kind,
+    device_to_desktop_screen, estimate_emulator_viewport, rebase_viewport,
 };
 use anycu_platform::{
     DesktopBackend, DesktopObserveOptions, IsolatedWorkspaceProvider, PlatformError,
@@ -273,6 +278,9 @@ pub struct AnyCuEngine {
     desktop: Arc<dyn DesktopBackend>,
     browser: Arc<BrowserManager>,
     workspaces: Arc<dyn IsolatedWorkspaceProvider>,
+    mobile: Arc<MobileManager>,
+    mobile_platforms: std::sync::Mutex<HashMap<String, MobilePlatform>>,
+    mobile_screen_sizes: std::sync::Mutex<HashMap<String, (u32, u32)>>,
     snapshots: Mutex<SnapshotStore>,
     anchors: std::sync::Mutex<AnchorCache>,
     ax_affinity: std::sync::Mutex<AxPressAffinityCache>,
@@ -300,11 +308,28 @@ impl AnyCuEngine {
         browser: Arc<BrowserManager>,
         workspaces: Arc<dyn IsolatedWorkspaceProvider>,
     ) -> Arc<Self> {
+        Self::new_with_mobile(
+            desktop,
+            browser,
+            workspaces,
+            Arc::new(MobileManager::noop()),
+        )
+    }
+
+    pub fn new_with_mobile(
+        desktop: Arc<dyn DesktopBackend>,
+        browser: Arc<BrowserManager>,
+        workspaces: Arc<dyn IsolatedWorkspaceProvider>,
+        mobile: Arc<MobileManager>,
+    ) -> Arc<Self> {
         let (hud_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             desktop,
             browser,
             workspaces,
+            mobile,
+            mobile_platforms: std::sync::Mutex::new(HashMap::new()),
+            mobile_screen_sizes: std::sync::Mutex::new(HashMap::new()),
             snapshots: Mutex::new(SnapshotStore::default()),
             anchors: std::sync::Mutex::new(AnchorCache::default()),
             ax_affinity: std::sync::Mutex::new(AxPressAffinityCache::default()),
@@ -397,10 +422,11 @@ impl AnyCuEngine {
     }
 
     pub fn new_default() -> Arc<Self> {
-        let engine = Self::new(
+        let engine = Self::new_with_mobile(
             Arc::from(anycu_platform::create_desktop_backend()),
             Arc::new(BrowserManager::new()),
             Arc::from(anycu_platform::create_workspace_provider()),
+            Arc::new(MobileManager::system()),
         );
         let recovered = engine.desktop.recover_tucked_windows_on_startup();
         if recovered > 0 {
@@ -497,6 +523,10 @@ impl AnyCuEngine {
 
     pub fn desktop_backend(&self) -> &Arc<dyn DesktopBackend> {
         &self.desktop
+    }
+
+    pub fn mobile_manager(&self) -> &Arc<MobileManager> {
+        &self.mobile
     }
 
     pub fn check_permissions(&self) -> SystemPermissionsReport {
@@ -791,6 +821,7 @@ impl AnyCuEngine {
                 if paused {
                     self.desktop.release_active_capture_sessions();
                     self.desktop.restore_tucked_windows();
+                    let _ = self.mobile.stop_all_recordings().await;
                 }
                 let _ = self.hud_tx.send(HudEvent::PausedChanged(paused));
                 let _ = self.hud_tx.send(HudEvent::StatusChanged {
@@ -840,6 +871,7 @@ impl AnyCuEngine {
                 self.paused.store(true, Ordering::Relaxed);
                 self.desktop.release_active_capture_sessions();
                 self.desktop.restore_tucked_windows();
+                let _ = self.mobile.stop_all_recordings().await;
                 let sessions = self.script_kernels.lock().await.take(None);
                 for k in sessions {
                     let _ = k.lock().await.reset().await;
@@ -865,6 +897,7 @@ impl AnyCuEngine {
                         enabled,
                         self.desktop.clone(),
                         self.browser.clone(),
+                        self.mobile.clone(),
                         self.hud_tx.clone(),
                     )
                     .await;
@@ -967,8 +1000,11 @@ impl AnyCuEngine {
         );
         let apps = apps_res.unwrap_or_default();
         let windows = windows_res.unwrap_or_default();
+        let mobile_env = self.mobile.discover_environment(&windows).await;
 
-        let mut targets = Vec::with_capacity(windows.len() + tabs.len() + workspaces.len());
+        let mut targets = Vec::with_capacity(
+            windows.len() + tabs.len() + workspaces.len() + mobile_env.devices.len(),
+        );
         targets.extend(tabs);
         for w in windows {
             targets.push(TargetSummary {
@@ -979,6 +1015,52 @@ impl AnyCuEngine {
                 url: None,
                 bounds: Some(w.bounds),
                 is_minimized: w.is_minimized,
+            });
+        }
+        for dev in &mobile_env.devices {
+            self.cache_mobile_device_meta(dev);
+            if dev.state != "online" {
+                continue;
+            }
+            let channel = mobile_channel_for_platform(dev.platform);
+            let plat_label = match dev.platform {
+                MobilePlatform::Android => "Android",
+                MobilePlatform::Ios => "iOS",
+            };
+            let title = if let Some(lw) = &dev.linked_window {
+                format!(
+                    "{} · {} {} · linked:{}",
+                    dev.device_id,
+                    plat_label,
+                    dev.os_version,
+                    lw.window_target.app_identifier()
+                )
+            } else {
+                format!("{} · {} {}", dev.device_id, plat_label, dev.os_version)
+            };
+            let bounds = dev
+                .linked_window
+                .as_ref()
+                .map(|lw| lw.window_bounds)
+                .or_else(|| {
+                    dev.screen_size.map(|(w, h)| Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: f64::from(w),
+                        height: f64::from(h),
+                    })
+                });
+            targets.push(TargetSummary {
+                target: TargetId::MobileDevice {
+                    device_id: dev.device_id.clone(),
+                    platform: dev.platform,
+                },
+                label: dev.name.clone(),
+                title,
+                channel,
+                url: None,
+                bounds,
+                is_minimized: false,
             });
         }
         for ws in workspaces {
@@ -1035,7 +1117,11 @@ impl AnyCuEngine {
             delivery_note: Some(format!("apps={} targets={}", apps.len(), targets.len())),
             ..Default::default()
         });
-        DaemonResponse::Targets { apps, targets }
+        DaemonResponse::Targets {
+            apps,
+            targets,
+            mobile: Some(mobile_env),
+        }
     }
 
     async fn handle_launch_app(&self, app_id: &str, isolated: bool) -> DaemonResponse {
@@ -1231,6 +1317,7 @@ impl AnyCuEngine {
         }
 
         let mut capture = None;
+        let mut mobile_full_bounds: Option<Rect> = None;
         let target_label = target.app_identifier().to_string();
         let (
             channel,
@@ -1493,6 +1580,59 @@ impl AnyCuEngine {
                     }
                 }
             }
+            TargetId::MobileDevice {
+                device_id,
+                platform,
+            } => {
+                self.cache_mobile_platform(device_id, *platform);
+                match self
+                    .observe_mobile_device(
+                        device_id,
+                        *platform,
+                        mode,
+                        rect,
+                        fast_jpeg,
+                        include_ocr,
+                        som,
+                    )
+                    .await
+                {
+                    Ok(obs) => {
+                        mobile_full_bounds = Some(obs.full_bounds);
+                        (
+                            obs.channel,
+                            obs.tree,
+                            obs.png_bytes,
+                            obs.image_mime,
+                            obs.rgba_bytes,
+                            obs.width,
+                            obs.height,
+                            None,
+                            false,
+                            false,
+                            obs.timings,
+                        )
+                    }
+                    Err((code, msg, suggested)) => {
+                        let ch = mobile_channel_for_platform(*platform);
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ch),
+                            t0.elapsed().as_millis() as u64,
+                            code,
+                            None,
+                            &msg,
+                        );
+                        return DaemonResponse::Error {
+                            code,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: suggested,
+                        };
+                    }
+                }
+            }
         };
 
         let dirty_roi_norm = if let Some(ref rgba) = rgba_bytes
@@ -1515,6 +1655,7 @@ impl AnyCuEngine {
                 TargetId::DesktopWindow { window_id, .. } => self.desktop.window_bounds(*window_id),
                 TargetId::BrowserTab { .. } => browser_view_bounds,
                 TargetId::WorkspaceWindow { .. } => None,
+                TargetId::MobileDevice { .. } => mobile_full_bounds,
             };
             (
                 base,
@@ -1681,13 +1822,16 @@ impl AnyCuEngine {
 
         if matches!(
             target,
-            TargetId::DesktopWindow { .. } | TargetId::BrowserTab { .. }
+            TargetId::DesktopWindow { .. }
+                | TargetId::BrowserTab { .. }
+                | TargetId::MobileDevice { .. }
         ) {
             self.preview
                 .set_active_target(
                     target.clone(),
                     self.desktop.clone(),
                     self.browser.clone(),
+                    self.mobile.clone(),
                     self.hud_tx.clone(),
                 )
                 .await;
@@ -1830,6 +1974,10 @@ impl AnyCuEngine {
 
         if let ActionRequest::Workspace { workspace_action } = &req {
             return self.handle_workspace_action(workspace_action).await;
+        }
+
+        if let ActionRequest::Mobile { mobile_action } = &req {
+            return self.handle_mobile_action(mobile_action).await;
         }
 
         if let ActionRequest::BrowserTab { tab_action } = &req {
@@ -2093,6 +2241,41 @@ impl AnyCuEngine {
                     )
                     .await
             }
+            (
+                TargetId::MobileDevice {
+                    device_id,
+                    platform,
+                },
+                _,
+            ) => {
+                self.cache_mobile_platform(device_id, *platform);
+                match self
+                    .execute_mobile_target_action(
+                        device_id,
+                        *platform,
+                        &req,
+                        resolved_rect,
+                        action_started,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err_resp) => {
+                        if let DaemonResponse::Error { code, message, .. } = &err_resp {
+                            self.record_error_audit(
+                                action_op_name(&req),
+                                Some(target.app_identifier()),
+                                Some(mobile_channel_for_platform(*platform)),
+                                action_started.elapsed().as_millis() as u64,
+                                *code,
+                                locator_kind.clone(),
+                                message,
+                            );
+                        }
+                        return err_resp;
+                    }
+                }
+            }
         };
 
         // Qt/CEF apps (e.g. WPS) may return `kAXErrorSuccess` on `AXPress` without triggering any
@@ -2195,13 +2378,16 @@ impl AnyCuEngine {
         } else if receipt.ok {
             if matches!(
                 target,
-                TargetId::DesktopWindow { .. } | TargetId::BrowserTab { .. }
+                TargetId::DesktopWindow { .. }
+                    | TargetId::BrowserTab { .. }
+                    | TargetId::MobileDevice { .. }
             ) {
                 self.preview
                     .set_active_target(
                         target.clone(),
                         self.desktop.clone(),
                         self.browser.clone(),
+                        self.mobile.clone(),
                         self.hud_tx.clone(),
                     )
                     .await;
@@ -2235,6 +2421,17 @@ impl AnyCuEngine {
                         let act_rect = action_coords_rect(&req, resolved_rect);
                         act_rect.and_then(|r| compute_highlight_norm(tb, r))
                     })
+                }
+                TargetId::MobileDevice { device_id, .. } => {
+                    let (dw, dh) = self.cached_mobile_screen_size(device_id).unwrap_or((1080, 2400));
+                    let dev_bounds = Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: f64::from(dw.max(1)),
+                        height: f64::from(dh.max(1)),
+                    };
+                    action_coords_rect(&req, resolved_rect)
+                        .and_then(|r| compute_highlight_norm(dev_bounds, r))
                 }
                 TargetId::WorkspaceWindow { .. } => None,
             };
@@ -2426,6 +2623,13 @@ impl AnyCuEngine {
                     "dirty_roi_norm": Value::Null,
                 }));
                 (r, Some(false))
+            }
+            TargetId::MobileDevice {
+                device_id,
+                platform,
+            } => {
+                self.wait_settled_mobile(&target, device_id, *platform, quiet_ms, max_ms, started)
+                    .await
             }
         };
 
@@ -2729,6 +2933,1982 @@ impl AnyCuEngine {
                 Ok((backend_key, bounds, resolved_role))
             }
         }
+    }
+
+    fn cache_mobile_platform(&self, device_id: &str, platform: MobilePlatform) {
+        self.mobile_platforms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(device_id.to_string(), platform);
+    }
+
+    fn cache_mobile_screen_size(&self, device_id: &str, size: (u32, u32)) {
+        if size.0 > 0 && size.1 > 0 {
+            self.mobile_screen_sizes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(device_id.to_string(), size);
+        }
+    }
+
+    fn cache_mobile_device_meta(&self, dev: &anycu_core::MobileDeviceInfo) {
+        self.cache_mobile_platform(&dev.device_id, dev.platform);
+        if let Some(sz) = dev.screen_size {
+            self.cache_mobile_screen_size(&dev.device_id, sz);
+        }
+    }
+
+    fn cached_mobile_screen_size(&self, device_id: &str) -> Option<(u32, u32)> {
+        self.mobile_screen_sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .copied()
+    }
+
+    async fn resolve_mobile_platform(&self, device_id: &str) -> MobilePlatform {
+        if let Some(p) = self
+            .mobile_platforms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .copied()
+        {
+            return p;
+        }
+        if let Ok(devices) = self.mobile.driver().list_devices().await {
+            for d in &devices {
+                self.cache_mobile_device_meta(d);
+            }
+            if let Some(found) = devices.into_iter().find(|d| d.device_id == device_id) {
+                return found.platform;
+            }
+        }
+        if DefaultMobileDriver::looks_like_ios_device_id(device_id) {
+            MobilePlatform::Ios
+        } else {
+            MobilePlatform::Android
+        }
+    }
+
+    async fn resolve_mobile_screen_size_opt(&self, device_id: &str) -> Option<(u32, u32)> {
+        if let Some(sz) = self.cached_mobile_screen_size(device_id) {
+            return Some(sz);
+        }
+        if let Ok(sz) = self.mobile.driver().get_screen_size(device_id).await {
+            let pair = (sz.width, sz.height);
+            self.cache_mobile_screen_size(device_id, pair);
+            return Some(pair);
+        }
+        None
+    }
+
+    async fn resolve_mobile_screen_size(
+        &self,
+        device_id: &str,
+        platform: MobilePlatform,
+    ) -> (u32, u32) {
+        self.resolve_mobile_screen_size_opt(device_id)
+            .await
+            .unwrap_or(match platform {
+                MobilePlatform::Android => (1080, 2400),
+                MobilePlatform::Ios => (390, 844),
+            })
+    }
+
+    async fn resolve_mobile_linked_window(
+        &self,
+        device_id: &str,
+    ) -> Option<LinkedEmulatorWindow> {
+        let windows = self.desktop.list_windows(None).await.unwrap_or_default();
+        if let Some(custom) = self
+            .mobile
+            .resolve_linked_window(device_id, &[], &windows)
+            .await
+        {
+            return Some(custom);
+        }
+        let devices = self.mobile.driver().list_devices().await.unwrap_or_default();
+        for d in &devices {
+            self.cache_mobile_device_meta(d);
+        }
+        self.mobile
+            .resolve_linked_window(device_id, &devices, &windows)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn observe_mobile_device(
+        &self,
+        device_id: &str,
+        platform: MobilePlatform,
+        mode: ObservationMode,
+        rect: Option<Rect>,
+        fast_jpeg: bool,
+        include_ocr: Option<bool>,
+        som: bool,
+    ) -> Result<MobileObserveOutput, (ActionErrorCode, String, Option<String>)> {
+        let channel = mobile_channel_for_platform(platform);
+        let include_tree = !matches!(mode, ObservationMode::Image);
+        let include_image = !matches!(mode, ObservationMode::Tree);
+
+        let mut obs = match self
+            .mobile
+            .driver()
+            .observe(device_id, include_tree, include_image)
+            .await
+        {
+            Ok(data) => data,
+            Err(MobileError::DeviceNotFound(msg)) => {
+                return Err((ActionErrorCode::TargetNotFound, msg, Some("list_targets".into())));
+            }
+            Err(MobileError::DeviceOffline { device_id, state }) => {
+                return Err((
+                    ActionErrorCode::TargetNotFound,
+                    format!("mobile device '{device_id}' is {state}"),
+                    Some("list_targets".into()),
+                ));
+            }
+            Err(MobileError::CommandFailed { .. }) if include_image => {
+                // Retry tree-only so FLAG_SECURE fallback can supply pixels from linked window.
+                let tree_obs = self
+                    .mobile
+                    .driver()
+                    .observe(device_id, include_tree, false)
+                    .await
+                    .ok();
+                anycu_mobile::MobileObserveData {
+                    tree: tree_obs.as_ref().and_then(|o| o.tree.clone()),
+                    png_bytes: None,
+                    width: tree_obs.as_ref().map_or(0, |o| o.width),
+                    height: tree_obs.as_ref().map_or(0, |o| o.height),
+                    scale_factor: 1.0,
+                    display_id: tree_obs.and_then(|o| o.display_id),
+                    flag_secure_suspected: true,
+                }
+            }
+            Err(e) => return Err((map_mobile_error(&e), e.to_string(), None)),
+        };
+
+        if obs.width > 0 && obs.height > 0 {
+            self.cache_mobile_screen_size(device_id, (obs.width, obs.height));
+        } else if let Some((cw, ch)) = self.resolve_mobile_screen_size_opt(device_id).await {
+            obs.width = cw;
+            obs.height = ch;
+        } else {
+            let (dw, dh) = match platform {
+                MobilePlatform::Android => (1080, 2400),
+                MobilePlatform::Ios => (390, 844),
+            };
+            obs.width = dw;
+            obs.height = dh;
+        }
+
+        let dev_w = obs.width.max(1);
+        let dev_h = obs.height.max(1);
+        let full_bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(dev_w),
+            height: f64::from(dev_h),
+        };
+        let view_device_bounds = compute_view_bounds(full_bounds, rect);
+
+        let mut tree = obs.tree.take();
+        let mut png_bytes = obs.png_bytes.take();
+        let mut image_mime = png_bytes.as_ref().map(|_| "image/png".to_string());
+        let mut rgba_bytes: Option<Vec<u8>> = None;
+        let mut out_w = if png_bytes.is_some() { dev_w } else { 0 };
+        let mut out_h = if png_bytes.is_some() { dev_h } else { 0 };
+        let mut timings = None;
+        let mut used_img_fallback = false;
+
+        let need_img_fallback = include_image && (obs.flag_secure_suspected || png_bytes.is_none());
+        let need_tree_fallback =
+            include_tree && tree.as_ref().is_none_or(|t| t.roots.is_empty());
+
+        if (need_img_fallback || need_tree_fallback) && !self.desktop.is_screen_locked()
+            && let Some(linked) = self.resolve_mobile_linked_window(device_id).await
+            && let TargetId::DesktopWindow {
+                app_id,
+                pid,
+                window_id,
+            } = &linked.window_target
+        {
+            // Strict lock ordering: caller holds MobileDevice lock; acquire DesktopWindow lock second.
+            let win_lock = self.lock_for_target(&linked.window_target).await;
+            let _win_guard = win_lock.lock().await;
+
+            if let Ok(live_wb) = self
+                .verify_live_linked_desktop_window(app_id, *pid, *window_id)
+                .await
+            {
+                let live_vp = rebase_viewport(&linked, live_wb);
+                let desktop_crop = Rect {
+                    x: live_vp.x + view_device_bounds.x * (live_vp.width / f64::from(dev_w)),
+                    y: live_vp.y + view_device_bounds.y * (live_vp.height / f64::from(dev_h)),
+                    width: (view_device_bounds.width * (live_vp.width / f64::from(dev_w)))
+                        .max(1.0),
+                    height: (view_device_bounds.height * (live_vp.height / f64::from(dev_h)))
+                        .max(1.0),
+                };
+                let fb_mode = match (need_img_fallback, need_tree_fallback) {
+                    (true, true) => ObservationMode::Full,
+                    (true, false) => ObservationMode::Image,
+                    (false, true) => ObservationMode::Tree,
+                    (false, false) => ObservationMode::Tree,
+                };
+                let fb_opts = DesktopObserveOptions {
+                    fast_jpeg: fast_jpeg || som,
+                    include_ocr: Some(include_ocr.unwrap_or(true)),
+                };
+                if let Ok(fb) = self
+                    .desktop
+                    .observe_window_with_options(
+                        *pid,
+                        *window_id,
+                        fb_mode,
+                        Some(desktop_crop),
+                        need_img_fallback || som,
+                        fb_opts,
+                    )
+                    .await
+                {
+                    let cap_win = fb.capture.as_ref().map(|c| c.window).unwrap_or(live_wb);
+                    if need_img_fallback && fb.png_bytes.is_some() {
+                        png_bytes = fb.png_bytes;
+                        image_mime = fb
+                            .image_mime
+                            .or_else(|| png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        rgba_bytes = fb.rgba_bytes;
+                        out_w = fb.width;
+                        out_h = fb.height;
+                        used_img_fallback = true;
+                    }
+                    if need_tree_fallback
+                        && let Some(mut fb_tree) = fb.tree
+                        && !fb_tree.roots.is_empty()
+                    {
+                        let origin_x = cap_win.x + live_vp.x;
+                        let origin_y = cap_win.y + live_vp.y;
+                        let sx = f64::from(dev_w) / live_vp.width.max(1.0);
+                        let sy = f64::from(dev_h) / live_vp.height.max(1.0);
+                        translate_desktop_tree_to_device(
+                            &mut fb_tree,
+                            origin_x,
+                            origin_y,
+                            sx,
+                            sy,
+                        );
+                        tree = Some(fb_tree);
+                    }
+                    timings = fb.timings;
+                }
+            }
+        }
+
+        if !used_img_fallback
+            && let Some(raw_png) = png_bytes.take()
+        {
+            let needs_reencode = rect.is_some() || fast_jpeg;
+            let processed = tokio::task::spawn_blocking(move || {
+                let mut img = image::load_from_memory(&raw_png).ok()?;
+                if rect.is_some() {
+                    let sx = f64::from(img.width()) / f64::from(dev_w);
+                    let sy = f64::from(img.height()) / f64::from(dev_h);
+                    let cx = (view_device_bounds.x * sx).round().max(0.0) as u32;
+                    let cy = (view_device_bounds.y * sy).round().max(0.0) as u32;
+                    let cw = (view_device_bounds.width * sx).round().max(1.0) as u32;
+                    let ch = (view_device_bounds.height * sy).round().max(1.0) as u32;
+                    let cw = cw.min(img.width().saturating_sub(cx).max(1));
+                    let ch = ch.min(img.height().saturating_sub(cy).max(1));
+                    img = img.crop_imm(cx, cy, cw, ch);
+                }
+                if fast_jpeg && (img.width() > 1280 || img.height() > 1280) {
+                    img = img.resize(1280, 1280, image::imageops::FilterType::Triangle);
+                }
+                let rgba = img.to_rgba8();
+                let w = rgba.width();
+                let h = rgba.height();
+                let rgba_raw = rgba.into_raw();
+
+                let (final_bytes, mime) = if fast_jpeg {
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    let dyn_img = image::DynamicImage::ImageRgba8(
+                        image::RgbaImage::from_raw(w, h, rgba_raw.clone())?,
+                    );
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+                    enc.encode_image(&dyn_img).ok()?;
+                    (out.into_inner(), "image/jpeg".to_string())
+                } else if needs_reencode {
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+                    (out.into_inner(), "image/png".to_string())
+                } else {
+                    (raw_png, "image/png".to_string())
+                };
+                Some((final_bytes, mime, rgba_raw, w, h))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((final_bytes, mime, rgba_raw, w, h)) = processed {
+                png_bytes = Some(final_bytes);
+                image_mime = Some(mime);
+                rgba_bytes = Some(rgba_raw);
+                out_w = w;
+                out_h = h;
+            } else {
+                return Err((
+                    ActionErrorCode::InternalError,
+                    "failed to decode mobile screenshot bytes".into(),
+                    None,
+                ));
+            }
+        }
+
+        if include_image && png_bytes.is_none() && tree.as_ref().is_none_or(|t| t.roots.is_empty())
+        {
+            return Err((
+                ActionErrorCode::InternalError,
+                "mobile screenshot failed (FLAG_SECURE suspected and no linked emulator window available for fallback)"
+                    .into(),
+                Some("link_window".into()),
+            ));
+        }
+
+        Ok(MobileObserveOutput {
+            channel,
+            tree,
+            png_bytes,
+            image_mime,
+            rgba_bytes,
+            width: out_w,
+            height: out_h,
+            full_bounds,
+            timings,
+        })
+    }
+
+    async fn wait_settled_mobile(
+        &self,
+        target: &TargetId,
+        device_id: &str,
+        platform: MobilePlatform,
+        quiet_ms: u64,
+        max_ms: u64,
+        started: Instant,
+    ) -> (ActionReceipt, Option<bool>) {
+        let no_change_cap_ms = (quiet_ms * 3).min(max_ms);
+        // Strict lock order: MobileDevice -> DesktopWindow
+        let mobile_lock = self.lock_for_target(target).await;
+        let _mobile_guard = mobile_lock.lock().await;
+
+        let channel = mobile_channel_for_platform(platform);
+        let key = target.key();
+
+        if !self.desktop.is_screen_locked()
+            && let Some(linked) = self.resolve_mobile_linked_window(device_id).await
+            && let TargetId::DesktopWindow {
+                app_id,
+                pid,
+                window_id,
+            } = &linked.window_target
+        {
+            let win_lock = self.lock_for_target(&linked.window_target).await;
+            let _win_guard = win_lock.lock().await;
+            if self
+                .verify_live_linked_desktop_window(app_id, *pid, *window_id)
+                .await
+                .is_ok()
+                && let Some(mut last_sig) =
+                    self.desktop.sample_window_luma_signature(*window_id).await
+            {
+                let mut changed = false;
+                let mut dirty_roi = None;
+                let mut last_change_at = Instant::now();
+                {
+                    let mut sigs = self.grid_sigs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(prev) = sigs.get(&key)
+                        && let Some(roi) = diff_dirty_roi(prev, &last_sig, 6)
+                    {
+                        changed = true;
+                        dirty_roi = Some(roi);
+                        last_change_at = Instant::now();
+                    }
+                    sigs.insert(key.clone(), last_sig.clone());
+                }
+
+                let mut settled = false;
+                loop {
+                    let elapsed_total = started.elapsed().as_millis() as u64;
+                    if changed && (last_change_at.elapsed().as_millis() as u64) >= quiet_ms {
+                        settled = true;
+                        break;
+                    }
+                    if !changed && elapsed_total >= no_change_cap_ms {
+                        settled = true;
+                        break;
+                    }
+                    if elapsed_total >= max_ms {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                    if let Some(curr) =
+                        self.desktop.sample_window_luma_signature(*window_id).await
+                    {
+                        if let Some(roi) = diff_dirty_roi(&last_sig, &curr, 6) {
+                            changed = true;
+                            dirty_roi = Some(roi);
+                            last_change_at = Instant::now();
+                        }
+                        last_sig = curr;
+                    }
+                }
+
+                self.grid_sigs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, last_sig);
+
+                let elapsed = started.elapsed().as_millis() as u64;
+                let mut r = ActionReceipt::success(channel, elapsed, settled);
+                r.delivery_note = Some(if changed {
+                    format!("settled via linked emulator luma in {elapsed}ms")
+                } else {
+                    format!("quiet steady via linked emulator luma in {elapsed}ms")
+                });
+                r.data = Some(json!({
+                    "settled": settled,
+                    "changed": changed,
+                    "elapsed_ms": elapsed,
+                    "dirty_roi_norm": dirty_roi,
+                }));
+                return (r, Some(changed));
+            }
+        }
+
+        let bounded_sleep = quiet_ms.clamp(16, 500);
+        tokio::time::sleep(Duration::from_millis(bounded_sleep)).await;
+        let elapsed = started.elapsed().as_millis() as u64;
+        let mut r = ActionReceipt::success(channel, elapsed, true);
+        r.delivery_note = Some(format!("bounded mobile quiet wait ({bounded_sleep}ms)"));
+        r.data = Some(json!({
+            "settled": true,
+            "changed": false,
+            "elapsed_ms": elapsed,
+            "dirty_roi_norm": Value::Null,
+        }));
+        (r, Some(false))
+    }
+
+    async fn verify_live_linked_desktop_window(
+        &self,
+        app_id: &str,
+        pid: u32,
+        window_id: u64,
+    ) -> Result<Rect, (ActionErrorCode, String)> {
+        if !self.desktop.matches_window_owner(app_id, pid, window_id) {
+            return Err((
+                ActionErrorCode::TargetNotFound,
+                "linked emulator window owner mismatch or window closed".into(),
+            ));
+        }
+
+        let live_win = self.desktop.list_windows(None).await.ok().and_then(|wins| {
+            wins.into_iter().find(|w| {
+                matches!(
+                    w.target,
+                    TargetId::DesktopWindow {
+                        window_id: wid,
+                        ..
+                    } if wid == window_id
+                )
+            })
+        });
+
+        if live_win.as_ref().is_some_and(|w| w.is_minimized) {
+            return Err((
+                ActionErrorCode::WindowMinimized,
+                "linked emulator window is minimized".into(),
+            ));
+        }
+
+        let Some(bounds) = self
+            .desktop
+            .window_bounds(window_id)
+            .or_else(|| live_win.as_ref().map(|w| w.bounds))
+        else {
+            return Err((
+                ActionErrorCode::TargetNotFound,
+                "linked emulator window bounds unavailable".into(),
+            ));
+        };
+
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width < 200.0
+            || bounds.height < 200.0
+            || bounds.x <= -30000.0
+            || bounds.y <= -30000.0
+        {
+            return Err((
+                ActionErrorCode::TargetNotFound,
+                format!(
+                    "linked emulator window is zero-sized, too small, or off-screen ({:.0}x{:.0} at {:.0},{:.0})",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+            ));
+        }
+
+        Ok(bounds)
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn dispatch_mobile_to_linked_desktop(
+        &self,
+        device_id: &str,
+        platform: MobilePlatform,
+        action_started: Instant,
+        builder: impl FnOnce(
+            TargetId,
+            (u32, u32),
+            Rect,
+            Rect,
+        ) -> (ActionRequest, Option<Rect>),
+    ) -> Result<ActionReceipt, DaemonResponse> {
+        let elapsed = || action_started.elapsed().as_millis() as u64;
+        let Some(linked) = self.resolve_mobile_linked_window(device_id).await else {
+            return Ok(ActionReceipt::failure(
+                ChannelKind::BgMsg,
+                elapsed(),
+                ActionErrorCode::BackgroundDeliveryUnsupported,
+                format!(
+                    "device '{device_id}' has no linked emulator window; call mobile(link_window) or ensure emulator window is open"
+                ),
+            ));
+        };
+
+        let TargetId::DesktopWindow {
+            app_id,
+            pid,
+            window_id,
+        } = &linked.window_target
+        else {
+            return Ok(ActionReceipt::failure(
+                ChannelKind::BgMsg,
+                elapsed(),
+                ActionErrorCode::BackgroundDeliveryUnsupported,
+                "linked_window must be a DesktopWindow target",
+            ));
+        };
+
+        // Strict lock ordering: caller holds MobileDevice lock; acquire DesktopWindow lock second.
+        let win_lock = self.lock_for_target(&linked.window_target).await;
+        let _win_guard = win_lock.lock().await;
+
+        let live_wb = match self
+            .verify_live_linked_desktop_window(app_id, *pid, *window_id)
+            .await
+        {
+            Ok(b) => b,
+            Err((code, message)) => {
+                return Err(DaemonResponse::Error {
+                    code,
+                    message,
+                    missing_permission: None,
+                    suggested_action: Some("list_targets".into()),
+                });
+            }
+        };
+
+        let live_vp = rebase_viewport(&linked, live_wb);
+        let dev_size = self.resolve_mobile_screen_size(device_id, platform).await;
+        let (rewritten_req, rewritten_resolved_rect) =
+            builder(linked.window_target.clone(), dev_size, live_wb, live_vp);
+
+        match self.policy.lock().await.evaluate(&rewritten_req) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::PromptUser { reason } | PolicyDecision::Deny { reason } => {
+                return Err(DaemonResponse::Error {
+                    code: ActionErrorCode::PolicyDenied,
+                    message: reason,
+                    missing_permission: None,
+                    suggested_action: None,
+                });
+            }
+        }
+
+        let mut receipt = self
+            .desktop
+            .execute_action(&rewritten_req, None, rewritten_resolved_rect)
+            .await;
+        receipt.cursor_moved = false;
+        receipt.foreground_changed = false;
+        receipt.elapsed_ms = elapsed();
+        Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn execute_mobile_type_pipeline(
+        &self,
+        device_id: &str,
+        platform: MobilePlatform,
+        text: &str,
+        submit: bool,
+        focus_pt: Option<Point>,
+        clear: bool,
+        action_started: Instant,
+    ) -> Result<ActionReceipt, DaemonResponse> {
+        let ch = mobile_channel_for_platform(platform);
+        let elapsed = || action_started.elapsed().as_millis() as u64;
+
+        if let Some(pt) = focus_pt {
+            let _ = self.mobile.driver().tap(device_id, pt.x, pt.y, 1, 35).await;
+        }
+        if clear {
+            let _ = self
+                .mobile
+                .driver()
+                .press_button(device_id, "KEYCODE_MOVE_END")
+                .await;
+            let _ = self
+                .mobile
+                .driver()
+                .press_button(device_id, "KEYCODE_DEL")
+                .await;
+        }
+
+        match self.mobile.driver().type_text(device_id, text, submit).await {
+            Ok(()) => {
+                let mut r = ActionReceipt::success(ch, elapsed(), true);
+                r.delivery_note = Some("typed on mobile device".into());
+                Ok(r)
+            }
+            Err(MobileError::NonAsciiInput(msg)) => {
+                if self.resolve_mobile_linked_window(device_id).await.is_some() {
+                    let paste_text = text.to_string();
+                    let mut receipt = self
+                        .dispatch_mobile_to_linked_desktop(
+                            device_id,
+                            platform,
+                            action_started,
+                            move |win_target, _, _, _| {
+                                let req = ActionRequest::Paste {
+                                    target: win_target,
+                                    locator: None,
+                                    text: paste_text,
+                                    format: PasteFormat::Text,
+                                };
+                                (req, None)
+                            },
+                        )
+                        .await?;
+                    if receipt.ok && submit {
+                        let _ = self.mobile.driver().press_button(device_id, "enter").await;
+                    }
+                    receipt.delivery_note.get_or_insert_with(|| {
+                        "non-ASCII mobile text delivered via clipboard-guarded Paste on linked window"
+                            .into()
+                    });
+                    Ok(receipt)
+                } else {
+                    Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        format!(
+                            "non-ASCII/CJK input requires ADBKeyboard (com.android.adbkeyboard) or a linked emulator window: {msg}"
+                        ),
+                    ))
+                }
+            }
+            Err(e) => Ok(ActionReceipt::failure(
+                ch,
+                elapsed(),
+                map_mobile_error(&e),
+                e.to_string(),
+            )),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn execute_mobile_target_action(
+        &self,
+        device_id: &str,
+        platform: MobilePlatform,
+        req: &ActionRequest,
+        resolved_rect: Option<Rect>,
+        action_started: Instant,
+    ) -> Result<ActionReceipt, DaemonResponse> {
+        let ch = mobile_channel_for_platform(platform);
+        let elapsed = || action_started.elapsed().as_millis() as u64;
+
+        match req {
+            ActionRequest::Click {
+                button,
+                count,
+                hold_ms,
+                channel_pref,
+                ..
+            } => {
+                let Some(rect) = resolved_rect else {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::TargetNotFound,
+                        "mobile click requires grounded ref or coordinates",
+                    ));
+                };
+                let dev_pt = rect.center();
+                let btn = *button;
+                let cnt = *count;
+                let hms = *hold_ms;
+
+                if *channel_pref == ActionChannelPreference::BgMsg {
+                    return self
+                        .dispatch_mobile_to_linked_desktop(
+                            device_id,
+                            platform,
+                            action_started,
+                            move |win_target, dev_size, live_wb, live_vp| {
+                                let screen_pt =
+                                    device_to_desktop_screen(dev_pt, dev_size, live_wb, live_vp);
+                                let rewritten = ActionRequest::Click {
+                                    target: win_target,
+                                    locator: TargetLocator::Coords {
+                                        x: screen_pt.x,
+                                        y: screen_pt.y,
+                                        screenshot_id: ScreenshotId("r2_mapped".into()),
+                                    },
+                                    button: btn,
+                                    count: cnt,
+                                    hold_ms: hms,
+                                    channel_pref: ActionChannelPreference::BgMsg,
+                                };
+                                (
+                                    rewritten,
+                                    Some(Rect {
+                                        x: screen_pt.x,
+                                        y: screen_pt.y,
+                                        width: 0.0,
+                                        height: 0.0,
+                                    }),
+                                )
+                            },
+                        )
+                        .await;
+                }
+
+                if *channel_pref == ActionChannelPreference::Skylight {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        "channel_pref=skylight is unsupported for MobileDevice targets",
+                    ));
+                }
+
+                match self
+                    .mobile
+                    .driver()
+                    .tap(device_id, dev_pt.x, dev_pt.y, cnt, hms)
+                    .await
+                {
+                    Ok(()) => {
+                        let mut r = ActionReceipt::success(ch, elapsed(), true);
+                        r.delivery_note = Some(format!(
+                            "tapped ({:.0}, {:.0}) via {}",
+                            dev_pt.x,
+                            dev_pt.y,
+                            ch.badge()
+                        ));
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        if *channel_pref == ActionChannelPreference::Auto
+                            && self.resolve_mobile_linked_window(device_id).await.is_some()
+                        {
+                            let mut fb = self
+                                .dispatch_mobile_to_linked_desktop(
+                                    device_id,
+                                    platform,
+                                    action_started,
+                                    move |win_target, dev_size, live_wb, live_vp| {
+                                        let screen_pt = device_to_desktop_screen(
+                                            dev_pt, dev_size, live_wb, live_vp,
+                                        );
+                                        let rewritten = ActionRequest::Click {
+                                            target: win_target,
+                                            locator: TargetLocator::Coords {
+                                                x: screen_pt.x,
+                                                y: screen_pt.y,
+                                                screenshot_id: ScreenshotId("r2_mapped".into()),
+                                            },
+                                            button: btn,
+                                            count: cnt,
+                                            hold_ms: hms,
+                                            channel_pref: ActionChannelPreference::BgMsg,
+                                        };
+                                        (
+                                            rewritten,
+                                            Some(Rect {
+                                                x: screen_pt.x,
+                                                y: screen_pt.y,
+                                                width: 0.0,
+                                                height: 0.0,
+                                            }),
+                                        )
+                                    },
+                                )
+                                .await?;
+                            fb.delivery_note = Some(format!(
+                                "mobile primary failed ({e}); delivered via R2 BgMsg fallback"
+                            ));
+                            return Ok(fb);
+                        }
+                        Ok(ActionReceipt::failure(
+                            ch,
+                            elapsed(),
+                            map_mobile_error(&e),
+                            e.to_string(),
+                        ))
+                    }
+                }
+            }
+            ActionRequest::Drag {
+                from,
+                to,
+                steps,
+                channel_pref,
+                ..
+            } => {
+                let f_pt = *from;
+                let t_pt = *to;
+                let drag_steps = *steps;
+
+                if *channel_pref == ActionChannelPreference::BgMsg {
+                    return self
+                        .dispatch_mobile_to_linked_desktop(
+                            device_id,
+                            platform,
+                            action_started,
+                            move |win_target, dev_size, live_wb, live_vp| {
+                                let sf =
+                                    device_to_desktop_screen(f_pt, dev_size, live_wb, live_vp);
+                                let st =
+                                    device_to_desktop_screen(t_pt, dev_size, live_wb, live_vp);
+                                let rewritten = ActionRequest::Drag {
+                                    target: win_target,
+                                    from: sf,
+                                    to: st,
+                                    screenshot_id: ScreenshotId("r2_mapped".into()),
+                                    steps: drag_steps,
+                                    channel_pref: ActionChannelPreference::BgMsg,
+                                };
+                                (rewritten, None)
+                            },
+                        )
+                        .await;
+                }
+
+                if *channel_pref == ActionChannelPreference::Skylight {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        "channel_pref=skylight is unsupported for MobileDevice targets",
+                    ));
+                }
+
+                let dur_ms = (u64::from(drag_steps) * 28).clamp(150, 2000);
+                match self
+                    .mobile
+                    .driver()
+                    .swipe(device_id, f_pt.x, f_pt.y, t_pt.x, t_pt.y, dur_ms)
+                    .await
+                {
+                    Ok(()) => Ok(ActionReceipt::success(ch, elapsed(), true)),
+                    Err(e) => {
+                        if *channel_pref == ActionChannelPreference::Auto
+                            && self.resolve_mobile_linked_window(device_id).await.is_some()
+                        {
+                            return self
+                                .dispatch_mobile_to_linked_desktop(
+                                    device_id,
+                                    platform,
+                                    action_started,
+                                    move |win_target, dev_size, live_wb, live_vp| {
+                                        let sf = device_to_desktop_screen(
+                                            f_pt, dev_size, live_wb, live_vp,
+                                        );
+                                        let st = device_to_desktop_screen(
+                                            t_pt, dev_size, live_wb, live_vp,
+                                        );
+                                        let rewritten = ActionRequest::Drag {
+                                            target: win_target,
+                                            from: sf,
+                                            to: st,
+                                            screenshot_id: ScreenshotId("r2_mapped".into()),
+                                            steps: drag_steps,
+                                            channel_pref: ActionChannelPreference::BgMsg,
+                                        };
+                                        (rewritten, None)
+                                    },
+                                )
+                                .await;
+                        }
+                        Ok(ActionReceipt::failure(
+                            ch,
+                            elapsed(),
+                            map_mobile_error(&e),
+                            e.to_string(),
+                        ))
+                    }
+                }
+            }
+            ActionRequest::Scroll {
+                page,
+                dx,
+                dy,
+                channel_pref,
+                ..
+            } => {
+                let (dev_w, dev_h) = self.resolve_mobile_screen_size(device_id, platform).await;
+                let anchor = resolved_rect.map(|r| r.center()).unwrap_or(Point {
+                    x: f64::from(dev_w) * 0.5,
+                    y: f64::from(dev_h) * 0.5,
+                });
+                let p_val = *page;
+                let dx_val = *dx;
+                let dy_val = *dy;
+
+                if *channel_pref == ActionChannelPreference::BgMsg {
+                    return self
+                        .dispatch_mobile_to_linked_desktop(
+                            device_id,
+                            platform,
+                            action_started,
+                            move |win_target, dev_size, live_wb, live_vp| {
+                                let screen_pt =
+                                    device_to_desktop_screen(anchor, dev_size, live_wb, live_vp);
+                                let rewritten = ActionRequest::Scroll {
+                                    target: win_target,
+                                    locator: Some(TargetLocator::Coords {
+                                        x: screen_pt.x,
+                                        y: screen_pt.y,
+                                        screenshot_id: ScreenshotId("r2_mapped".into()),
+                                    }),
+                                    page: p_val,
+                                    dx: dx_val,
+                                    dy: dy_val,
+                                    channel_pref: ActionChannelPreference::BgMsg,
+                                };
+                                (
+                                    rewritten,
+                                    Some(Rect {
+                                        x: screen_pt.x,
+                                        y: screen_pt.y,
+                                        width: 0.0,
+                                        height: 0.0,
+                                    }),
+                                )
+                            },
+                        )
+                        .await;
+                }
+
+                // Viewport deltaY > 0 (down) -> swipe finger UP (y2 < y1)
+                if *channel_pref == ActionChannelPreference::Skylight {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        "channel_pref=skylight is unsupported for MobileDevice targets",
+                    ));
+                }
+
+                let delta_y = dy_val.unwrap_or_else(|| -p_val.unwrap_or(-1.0) * 480.0);
+                let delta_x = dx_val.unwrap_or(0.0);
+                let x2 = (anchor.x - delta_x).clamp(4.0, f64::from(dev_w).max(8.0) - 4.0);
+                let y2 = (anchor.y - delta_y).clamp(4.0, f64::from(dev_h).max(8.0) - 4.0);
+                match self
+                    .mobile
+                    .driver()
+                    .swipe(device_id, anchor.x, anchor.y, x2, y2, 320)
+                    .await
+                {
+                    Ok(()) => Ok(ActionReceipt::success(ch, elapsed(), true)),
+                    Err(e) => {
+                        if *channel_pref == ActionChannelPreference::Auto
+                            && self.resolve_mobile_linked_window(device_id).await.is_some()
+                        {
+                            return self
+                                .dispatch_mobile_to_linked_desktop(
+                                    device_id,
+                                    platform,
+                                    action_started,
+                                    move |win_target, dev_size, live_wb, live_vp| {
+                                        let screen_pt = device_to_desktop_screen(
+                                            anchor, dev_size, live_wb, live_vp,
+                                        );
+                                        let rewritten = ActionRequest::Scroll {
+                                            target: win_target,
+                                            locator: Some(TargetLocator::Coords {
+                                                x: screen_pt.x,
+                                                y: screen_pt.y,
+                                                screenshot_id: ScreenshotId("r2_mapped".into()),
+                                            }),
+                                            page: p_val,
+                                            dx: dx_val,
+                                            dy: dy_val,
+                                            channel_pref: ActionChannelPreference::BgMsg,
+                                        };
+                                        (
+                                            rewritten,
+                                            Some(Rect {
+                                                x: screen_pt.x,
+                                                y: screen_pt.y,
+                                                width: 0.0,
+                                                height: 0.0,
+                                            }),
+                                        )
+                                    },
+                                )
+                                .await;
+                        }
+                        Ok(ActionReceipt::failure(
+                            ch,
+                            elapsed(),
+                            map_mobile_error(&e),
+                            e.to_string(),
+                        ))
+                    }
+                }
+            }
+            ActionRequest::TypeText {
+                text,
+                clear,
+                submit,
+                ..
+            } => {
+                self.execute_mobile_type_pipeline(
+                    device_id,
+                    platform,
+                    text,
+                    *submit,
+                    resolved_rect.map(|r| r.center()),
+                    *clear,
+                    action_started,
+                )
+                .await
+            }
+            ActionRequest::SetValue {
+                value, autosubmit, ..
+            } => {
+                let Some(rect) = resolved_rect else {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::TargetNotFound,
+                        "mobile set_value requires a grounded ref or bounds",
+                    ));
+                };
+                self.execute_mobile_type_pipeline(
+                    device_id,
+                    platform,
+                    value,
+                    *autosubmit,
+                    Some(rect.center()),
+                    true,
+                    action_started,
+                )
+                .await
+            }
+            ActionRequest::Paste { text, .. } => {
+                if let Some(pt) = resolved_rect.map(|r| r.center()) {
+                    let _ = self.mobile.driver().tap(device_id, pt.x, pt.y, 1, 35).await;
+                }
+                match self.mobile.driver().type_text(device_id, text, false).await {
+                    Ok(()) => Ok(ActionReceipt::success(ch, elapsed(), true)),
+                    Err(MobileError::NonAsciiInput(msg)) => {
+                        if self.mobile.driver().set_clipboard(device_id, text).await.is_ok()
+                            && self
+                                .mobile
+                                .driver()
+                                .press_button(device_id, "KEYCODE_PASTE")
+                                .await
+                                .is_ok()
+                        {
+                            return Ok(ActionReceipt::success(ch, elapsed(), true));
+                        }
+                        if self.resolve_mobile_linked_window(device_id).await.is_some() {
+                            let paste_text = text.clone();
+                            return self
+                                .dispatch_mobile_to_linked_desktop(
+                                    device_id,
+                                    platform,
+                                    action_started,
+                                    move |win_target, _, _, _| {
+                                        let req = ActionRequest::Paste {
+                                            target: win_target,
+                                            locator: None,
+                                            text: paste_text,
+                                            format: PasteFormat::Text,
+                                        };
+                                        (req, None)
+                                    },
+                                )
+                                .await;
+                        }
+                        Ok(ActionReceipt::failure(
+                            ch,
+                            elapsed(),
+                            ActionErrorCode::BackgroundDeliveryUnsupported,
+                            format!(
+                                "non-ASCII paste requires ADBKeyboard, device clipboard paste, or linked emulator window: {msg}"
+                            ),
+                        ))
+                    }
+                    Err(e) => Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        map_mobile_error(&e),
+                        e.to_string(),
+                    )),
+                }
+            }
+            ActionRequest::Select { .. } => {
+                let Some(rect) = resolved_rect else {
+                    return Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        "select on MobileDevice requires a grounded ref or coordinates",
+                    ));
+                };
+                let pt = rect.center();
+                match self.mobile.driver().tap(device_id, pt.x, pt.y, 1, 35).await {
+                    Ok(()) => Ok(ActionReceipt::success(ch, elapsed(), true)),
+                    Err(e) => Ok(ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        map_mobile_error(&e),
+                        e.to_string(),
+                    )),
+                }
+            }
+            ActionRequest::PressKey { keys, .. } => {
+                for token in keys.split_whitespace() {
+                    if let Err(e) = self.mobile.driver().press_button(device_id, token).await {
+                        return Ok(ActionReceipt::failure(
+                            ch,
+                            elapsed(),
+                            map_mobile_error(&e),
+                            e.to_string(),
+                        ));
+                    }
+                }
+                Ok(ActionReceipt::success(ch, elapsed(), true))
+            }
+            _ => Ok(ActionReceipt::failure(
+                ch,
+                elapsed(),
+                ActionErrorCode::BackgroundDeliveryUnsupported,
+                "action unsupported for MobileDevice target",
+            )),
+        }
+    }
+
+    async fn handle_mobile_action(&self, action: &MobileAction) -> DaemonResponse {
+        let t0 = Instant::now();
+        let elapsed = || t0.elapsed().as_millis() as u64;
+
+        let ok_json = |ch: ChannelKind, data: Value| -> DaemonResponse {
+            let mut r = ActionReceipt::success(ch, elapsed(), true);
+            r.data = Some(data);
+            DaemonResponse::Action(r)
+        };
+        let err_resp = |code: ActionErrorCode, msg: String| -> DaemonResponse {
+            DaemonResponse::Error {
+                code,
+                message: msg,
+                missing_permission: None,
+                suggested_action: None,
+            }
+        };
+
+        let resp = match action {
+            MobileAction::ListDevices => {
+                let windows = self.desktop.list_windows(None).await.unwrap_or_default();
+                let env = self.mobile.discover_environment(&windows).await;
+                for d in &env.devices {
+                    self.cache_mobile_device_meta(d);
+                }
+                ok_json(
+                    ChannelKind::Adb,
+                    serde_json::to_value(env).unwrap_or(Value::Null),
+                )
+            }
+            MobileAction::Connect { address } => match self.mobile.driver().connect(address).await {
+                Ok(msg) => ok_json(ChannelKind::Adb, json!({ "message": msg })),
+                Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+            },
+            MobileAction::Disconnect { address } => {
+                match self.mobile.driver().disconnect(address).await {
+                    Ok(msg) => ok_json(ChannelKind::Adb, json!({ "message": msg })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::LaunchEmulator {
+                name,
+                platform,
+                headless,
+            } => {
+                let ch = platform.map_or(ChannelKind::Adb, mobile_channel_for_platform);
+                match self
+                    .mobile
+                    .driver()
+                    .launch_emulator(name, *platform, headless.unwrap_or(false))
+                    .await
+                {
+                    Ok(msg) => ok_json(ch, json!({ "message": msg })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::LinkWindow {
+                device_id,
+                window_target,
+                viewport,
+            } => {
+                let platform = self.resolve_mobile_platform(device_id).await;
+                let mobile_target = TargetId::MobileDevice {
+                    device_id: device_id.clone(),
+                    platform,
+                };
+                let mobile_lock = self.lock_for_target(&mobile_target).await;
+                let _mobile_guard = mobile_lock.lock().await;
+
+                match window_target {
+                    None => match self.mobile.set_linked_window(device_id, None).await {
+                        Ok(()) => ok_json(
+                            mobile_channel_for_platform(platform),
+                            json!({ "device_id": device_id, "linked": false }),
+                        ),
+                        Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                    },
+                    Some(wt) => {
+                        let TargetId::DesktopWindow {
+                            app_id,
+                            pid,
+                            window_id,
+                        } = wt
+                        else {
+                            return err_resp(
+                                ActionErrorCode::BackgroundDeliveryUnsupported,
+                                "link_window requires a DesktopWindow target".into(),
+                            );
+                        };
+                        let win_lock = self.lock_for_target(wt).await;
+                        let _win_guard = win_lock.lock().await;
+                        let win_bounds = match self
+                            .verify_live_linked_desktop_window(app_id, *pid, *window_id)
+                            .await
+                        {
+                            Ok(b) => b,
+                            Err((code, msg)) => return err_resp(code, msg),
+                        };
+                        let windows = self.desktop.list_windows(None).await.unwrap_or_default();
+                        let kind = windows
+                            .iter()
+                            .find(|w| w.target == *wt)
+                            .and_then(classify_window_emulator_kind)
+                            .unwrap_or(EmulatorKind::Unknown);
+                        let dev_size = self.resolve_mobile_screen_size_opt(device_id).await;
+                        let vp = viewport.unwrap_or_else(|| {
+                            estimate_emulator_viewport(kind, win_bounds, dev_size)
+                        });
+                        let linked = LinkedEmulatorWindow {
+                            window_target: wt.clone(),
+                            emulator_kind: kind,
+                            window_bounds: win_bounds,
+                            viewport_rect: vp,
+                            calibrated: viewport.is_some(),
+                        };
+                        match self
+                            .mobile
+                            .set_linked_window(device_id, Some(linked.clone()))
+                            .await
+                        {
+                            Ok(()) => ok_json(
+                                mobile_channel_for_platform(platform),
+                                serde_json::to_value(linked).unwrap_or(Value::Null),
+                            ),
+                            Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                        }
+                    }
+                }
+            }
+            MobileAction::ListApps { device_id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().list_apps(device_id).await {
+                    Ok(apps) => ok_json(ch, json!({ "apps": apps })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::ForegroundApp { device_id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().foreground_app(device_id).await {
+                    Ok(pkg) => ok_json(ch, json!({ "package_name": pkg })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::LaunchApp {
+                device_id,
+                package_name,
+                locale,
+                arguments,
+                environment,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .launch_app(
+                        device_id,
+                        package_name,
+                        locale.as_deref(),
+                        arguments.as_deref(),
+                        environment.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "package_name": package_name })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::TerminateApp {
+                device_id,
+                package_name,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .terminate_app(device_id, package_name)
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "package_name": package_name })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::ClearAppData {
+                device_id,
+                package_name,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .clear_app_data(device_id, package_name)
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "package_name": package_name })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::InstallApp { device_id, path } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .install_app(device_id, std::path::Path::new(path))
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "installed": path })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::UninstallApp {
+                device_id,
+                package_name,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .uninstall_app(device_id, package_name)
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "package_name": package_name })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::OpenUrl { device_id, url } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().open_url(device_id, url).await {
+                    Ok(()) => ok_json(ch, json!({ "url": url })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::PressButton { device_id, button } => {
+                let platform = self.resolve_mobile_platform(device_id).await;
+                let mobile_target = TargetId::MobileDevice {
+                    device_id: device_id.clone(),
+                    platform,
+                };
+                let mobile_lock = self.lock_for_target(&mobile_target).await;
+                let _mobile_guard = mobile_lock.lock().await;
+                let ch = mobile_channel_for_platform(platform);
+                match self.mobile.driver().press_button(device_id, button).await {
+                    Ok(()) => ok_json(ch, json!({ "button": button })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::Swipe {
+                device_id,
+                direction,
+                x,
+                y,
+                screenshot_id,
+                distance,
+                channel_pref,
+            } => {
+                let platform = self.resolve_mobile_platform(device_id).await;
+                let mobile_target = TargetId::MobileDevice {
+                    device_id: device_id.clone(),
+                    platform,
+                };
+                let mobile_lock = self.lock_for_target(&mobile_target).await;
+                let _mobile_guard = mobile_lock.lock().await;
+                let ch = mobile_channel_for_platform(platform);
+
+                let (dev_w, dev_h) = self.resolve_mobile_screen_size(device_id, platform).await;
+                let start_pt = if x.is_some() || y.is_some() {
+                    let Some(shot_id) = screenshot_id else {
+                        return err_resp(
+                            ActionErrorCode::StaleScreenshot,
+                            "swipe with x/y requires screenshot_id from observe()".into(),
+                        );
+                    };
+                    let sx = x.unwrap_or(0.0);
+                    let sy = y.unwrap_or(0.0);
+                    let snapshots = self.snapshots.lock().await;
+                    let rec = match snapshots.verify_screenshot(shot_id, &mobile_target) {
+                        Ok(r) => r,
+                        Err(e) => return err_resp(ActionErrorCode::StaleScreenshot, e.to_string()),
+                    };
+                    match rec.ground_pixel(sx, sy) {
+                        Ok((pt, _)) => pt,
+                        Err(e) => return err_resp(ActionErrorCode::TargetNotFound, e.to_string()),
+                    }
+                } else {
+                    Point {
+                        x: f64::from(dev_w) * 0.5,
+                        y: f64::from(dev_h) * 0.5,
+                    }
+                };
+
+                let default_dist = f64::from(dev_w.min(dev_h)) * 0.45;
+                let dist = distance
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(default_dist)
+                    .clamp(20.0, f64::from(dev_w.max(dev_h)));
+
+                let (dx, dy) = match direction.trim().to_ascii_lowercase().as_str() {
+                    "up" => (0.0, -dist),
+                    "down" => (0.0, dist),
+                    "left" => (-dist, 0.0),
+                    "right" => (dist, 0.0),
+                    other => {
+                        return err_resp(
+                            ActionErrorCode::InternalError,
+                            format!(
+                                "invalid swipe direction '{other}': expected up, down, left, or right"
+                            ),
+                        );
+                    }
+                };
+                let end_pt = Point {
+                    x: (start_pt.x + dx).clamp(4.0, f64::from(dev_w).max(8.0) - 4.0),
+                    y: (start_pt.y + dy).clamp(4.0, f64::from(dev_h).max(8.0) - 4.0),
+                };
+
+                if *channel_pref == ActionChannelPreference::Skylight {
+                    return err_resp(
+                        ActionErrorCode::BackgroundDeliveryUnsupported,
+                        "channel_pref=skylight is unsupported for MobileDevice targets".into(),
+                    );
+                }
+                if *channel_pref == ActionChannelPreference::BgMsg {
+                    match self
+                        .dispatch_mobile_to_linked_desktop(
+                            device_id,
+                            platform,
+                            t0,
+                            move |win_target, dev_size, live_wb, live_vp| {
+                                let sf = device_to_desktop_screen(
+                                    start_pt, dev_size, live_wb, live_vp,
+                                );
+                                let st =
+                                    device_to_desktop_screen(end_pt, dev_size, live_wb, live_vp);
+                                let rewritten = ActionRequest::Drag {
+                                    target: win_target,
+                                    from: sf,
+                                    to: st,
+                                    screenshot_id: ScreenshotId("r2_mapped".into()),
+                                    steps: 12,
+                                    channel_pref: ActionChannelPreference::BgMsg,
+                                };
+                                (rewritten, None)
+                            },
+                        )
+                        .await
+                    {
+                        Ok(r) => DaemonResponse::Action(r),
+                        Err(e) => e,
+                    }
+                } else {
+                    match self
+                        .mobile
+                        .driver()
+                        .swipe(device_id, start_pt.x, start_pt.y, end_pt.x, end_pt.y, 320)
+                        .await
+                    {
+                        Ok(()) => ok_json(ch, json!({ "from": start_pt, "to": end_pt })),
+                        Err(e) => {
+                            if *channel_pref == ActionChannelPreference::Auto
+                                && self.resolve_mobile_linked_window(device_id).await.is_some()
+                            {
+                                match self
+                                    .dispatch_mobile_to_linked_desktop(
+                                        device_id,
+                                        platform,
+                                        t0,
+                                        move |win_target, dev_size, live_wb, live_vp| {
+                                            let sf = device_to_desktop_screen(
+                                                start_pt, dev_size, live_wb, live_vp,
+                                            );
+                                            let st = device_to_desktop_screen(
+                                                end_pt, dev_size, live_wb, live_vp,
+                                            );
+                                            let rewritten = ActionRequest::Drag {
+                                                target: win_target,
+                                                from: sf,
+                                                to: st,
+                                                screenshot_id: ScreenshotId("r2_mapped".into()),
+                                                steps: 12,
+                                                channel_pref: ActionChannelPreference::BgMsg,
+                                            };
+                                            (rewritten, None)
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(r) => DaemonResponse::Action(r),
+                                    Err(err_r) => err_r,
+                                }
+                            } else {
+                                err_resp(map_mobile_error(&e), e.to_string())
+                            }
+                        }
+                    }
+                }
+            }
+            MobileAction::GetOrientation { device_id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().get_orientation(device_id).await {
+                    Ok(ori) => ok_json(ch, json!({ "orientation": ori })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::SetOrientation {
+                device_id,
+                orientation,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .set_orientation(device_id, orientation)
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "orientation": orientation })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::Fold {
+                device_id,
+                posture,
+                angle,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .fold(device_id, posture.as_deref(), *angle)
+                    .await
+                {
+                    Ok(()) => ok_json(ch, json!({ "posture": posture, "angle": angle })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::SetLocation {
+                device_id,
+                latitude,
+                longitude,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .driver()
+                    .set_location(device_id, *latitude, *longitude)
+                    .await
+                {
+                    Ok(()) => ok_json(
+                        ch,
+                        json!({ "latitude": latitude, "longitude": longitude }),
+                    ),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::Clipboard { device_id, text } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match text {
+                    Some(t) => match self.mobile.driver().set_clipboard(device_id, t).await {
+                        Ok(()) => ok_json(ch, json!({ "set": true })),
+                        Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                    },
+                    None => match self.mobile.driver().get_clipboard(device_id).await {
+                        Ok(val) => ok_json(ch, json!({ "text": val })),
+                        Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                    },
+                }
+            }
+            MobileAction::GetLogs {
+                device_id,
+                limit,
+                filter,
+                save_to,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .get_logs(device_id, *limit, filter.as_deref(), save_to.as_deref())
+                    .await
+                {
+                    Ok(lines) => ok_json(ch, json!({ "lines": lines, "count": lines.len() })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::SaveScreenshot {
+                device_id,
+                save_to,
+                max_size,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .save_screenshot(device_id, save_to, *max_size)
+                    .await
+                {
+                    Ok(path) => ok_json(ch, json!({ "path": path.display().to_string() })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::StartRecording {
+                device_id,
+                output,
+                time_limit,
+            } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self
+                    .mobile
+                    .start_recording(device_id, output.as_deref(), *time_limit)
+                    .await
+                {
+                    Ok(rec) => ok_json(
+                        ch,
+                        json!({
+                            "device_id": rec.device_id,
+                            "remote_path": rec.remote_path,
+                            "host_output_path": rec.host_output_path.display().to_string(),
+                        }),
+                    ),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::StopRecording { device_id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.stop_recording(device_id).await {
+                    Ok(path) => ok_json(ch, json!({ "path": path.display().to_string() })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::ListCrashes { device_id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().list_crashes(device_id).await {
+                    Ok(crashes) => ok_json(ch, json!({ "crashes": crashes })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::GetCrash { device_id, id } => {
+                let ch = mobile_channel_for_platform(self.resolve_mobile_platform(device_id).await);
+                match self.mobile.driver().get_crash(device_id, id).await {
+                    Ok(content) => ok_json(ch, json!({ "id": id, "content": content })),
+                    Err(e) => err_resp(map_mobile_error(&e), e.to_string()),
+                }
+            }
+            MobileAction::Batch {
+                device_id,
+                steps,
+                stop_on_error,
+                observe_after,
+            } => {
+                let platform = self.resolve_mobile_platform(device_id).await;
+                let ch = mobile_channel_for_platform(platform);
+                let target = TargetId::MobileDevice {
+                    device_id: device_id.clone(),
+                    platform,
+                };
+                let stop_early = stop_on_error.unwrap_or(true);
+                let mut step_results = Vec::with_capacity(steps.len());
+                let mut all_ok = true;
+                let mut first_error_code = None;
+                let mut first_error_msg = None;
+
+                for (idx, step) in steps.iter().enumerate() {
+                    if self.is_paused() {
+                        return err_resp(
+                            ActionErrorCode::PausedByUser,
+                            "anyCu paused during mobile batch".into(),
+                        );
+                    }
+                    if let MobileBatchStep::Delay { milliseconds } = step {
+                        let ms = (*milliseconds).clamp(1, 10_000);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        step_results.push(json!({ "step": idx, "op": "delay", "ok": true, "ms": ms }));
+                        continue;
+                    }
+
+                    let step_req = match step {
+                        MobileBatchStep::Click {
+                            locator,
+                            count,
+                            hold_ms,
+                            channel_pref,
+                        } => ActionRequest::Click {
+                            target: target.clone(),
+                            locator: locator.clone(),
+                            button: Default::default(),
+                            count: *count,
+                            hold_ms: *hold_ms,
+                            channel_pref: *channel_pref,
+                        },
+                        MobileBatchStep::TypeText {
+                            text,
+                            locator,
+                            clear,
+                            submit,
+                        } => ActionRequest::TypeText {
+                            target: target.clone(),
+                            locator: locator.clone(),
+                            text: text.clone(),
+                            clear: *clear,
+                            submit: *submit,
+                        },
+                        MobileBatchStep::PressButton { button } => ActionRequest::Mobile {
+                            mobile_action: MobileAction::PressButton {
+                                device_id: device_id.clone(),
+                                button: button.clone(),
+                            },
+                        },
+                        MobileBatchStep::Swipe {
+                            direction,
+                            x,
+                            y,
+                            screenshot_id,
+                            distance,
+                            channel_pref,
+                        } => ActionRequest::Mobile {
+                            mobile_action: MobileAction::Swipe {
+                                device_id: device_id.clone(),
+                                direction: direction.clone(),
+                                x: *x,
+                                y: *y,
+                                screenshot_id: screenshot_id.clone(),
+                                distance: *distance,
+                                channel_pref: *channel_pref,
+                            },
+                        },
+                        MobileBatchStep::Drag {
+                            from,
+                            to,
+                            screenshot_id,
+                            steps,
+                            channel_pref,
+                        } => ActionRequest::Drag {
+                            target: target.clone(),
+                            from: *from,
+                            to: *to,
+                            screenshot_id: screenshot_id.clone(),
+                            steps: *steps,
+                            channel_pref: *channel_pref,
+                        },
+                        MobileBatchStep::LaunchApp { package_name } => ActionRequest::Mobile {
+                            mobile_action: MobileAction::LaunchApp {
+                                device_id: device_id.clone(),
+                                package_name: package_name.clone(),
+                                locale: None,
+                                arguments: None,
+                                environment: None,
+                            },
+                        },
+                        MobileBatchStep::TerminateApp { package_name } => ActionRequest::Mobile {
+                            mobile_action: MobileAction::TerminateApp {
+                                device_id: device_id.clone(),
+                                package_name: package_name.clone(),
+                            },
+                        },
+                        MobileBatchStep::OpenUrl { url } => ActionRequest::Mobile {
+                            mobile_action: MobileAction::OpenUrl {
+                                device_id: device_id.clone(),
+                                url: url.clone(),
+                            },
+                        },
+                        MobileBatchStep::Delay { .. } => unreachable!(),
+                    };
+
+                    // Route through handle_action with no outer MobileDevice lock held so each step
+                    // enforces paused, AppPolicyStore, MobileDevice -> DesktopWindow locking, and grounding.
+                    let step_resp = Box::pin(self.handle_action(step_req, None)).await;
+                    match step_resp {
+                        DaemonResponse::Action(r) => {
+                            let step_ok = r.ok;
+                            step_results.push(json!({
+                                "step": idx,
+                                "ok": step_ok,
+                                "channel": channel_name(r.channel),
+                                "error_code": r.error_code,
+                                "delivery_note": r.delivery_note,
+                            }));
+                            if !step_ok {
+                                all_ok = false;
+                                first_error_code.get_or_insert(
+                                    r.error_code.unwrap_or(ActionErrorCode::InternalError),
+                                );
+                                first_error_msg = first_error_msg.or(r.delivery_note);
+                                if stop_early {
+                                    break;
+                                }
+                            }
+                        }
+                        DaemonResponse::Error { code, message, .. } => {
+                            all_ok = false;
+                            first_error_code.get_or_insert(code);
+                            first_error_msg.get_or_insert_with(|| message.clone());
+                            step_results.push(json!({
+                                "step": idx,
+                                "ok": false,
+                                "error_code": format!("{code:?}"),
+                                "message": message,
+                            }));
+                            if stop_early {
+                                break;
+                            }
+                        }
+                        other => {
+                            step_results.push(json!({ "step": idx, "ok": true, "resp": other }));
+                        }
+                    }
+                }
+
+                let after_obs = if observe_after.unwrap_or(false) && !self.is_paused() {
+                    match Box::pin(self.handle_observe(
+                        target,
+                        ObservationMode::Full,
+                        ObservationView::Compact,
+                        None,
+                        None,
+                        false,
+                        0,
+                        120,
+                        true,
+                        None,
+                        false,
+                    ))
+                    .await
+                    {
+                        DaemonResponse::Observed(o) => Some(json!({
+                            "snapshot_id": o.snapshot_id,
+                            "screenshot_id": o.screenshot_id,
+                            "observation": o.observation,
+                        })),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if all_ok {
+                    ok_json(
+                        ch,
+                        json!({
+                            "steps_completed": step_results.len(),
+                            "results": step_results,
+                            "after_observe": after_obs,
+                        }),
+                    )
+                } else {
+                    let mut receipt = ActionReceipt::failure(
+                        ch,
+                        elapsed(),
+                        first_error_code.unwrap_or(ActionErrorCode::InternalError),
+                        first_error_msg.unwrap_or_else(|| "mobile batch step failed".into()),
+                    );
+                    receipt.data = Some(json!({
+                        "steps_completed": step_results.len(),
+                        "results": step_results,
+                        "after_observe": after_obs,
+                    }));
+                    DaemonResponse::Action(receipt)
+                }
+            }
+        };
+
+        match &resp {
+            DaemonResponse::Action(r) => {
+                self.record_audit_with_stall(AuditEntry {
+                    ts_unix_ms: now_unix_ms(),
+                    op: "mobile".into(),
+                    target: mobile_action_target_label(action),
+                    channel: Some(channel_name(r.channel).into()),
+                    ok: r.ok,
+                    verified: Some(r.verified),
+                    elapsed_ms: r.elapsed_ms,
+                    error_code: r.error_code.map(|c| format!("{c:?}")),
+                    delivery_note: r.delivery_note.as_deref().map(sanitize_note),
+                    ..Default::default()
+                });
+            }
+            DaemonResponse::Error { code, message, .. } => {
+                self.record_error_audit(
+                    "mobile",
+                    mobile_action_target_label(action).as_deref(),
+                    None,
+                    elapsed(),
+                    *code,
+                    None,
+                    message,
+                );
+            }
+            _ => {}
+        }
+
+        resp
     }
 
     async fn handle_workspace_action(&self, action: &WorkspaceAction) -> DaemonResponse {
@@ -3089,7 +5269,7 @@ impl ScriptHost for EngineScriptHost {
                 }
             }
             "click" | "type_text" | "set_value" | "paste" | "press_key" | "scroll"
-            | "select" | "drag" | "browser_tab" | "browser_eval" | "workspace" => {
+            | "select" | "drag" | "browser_tab" | "browser_eval" | "workspace" | "mobile" => {
                 let mut map = match args {
                     Value::Object(m) => m,
                     _ => return Err("args must be an object".into()),
@@ -3105,6 +5285,21 @@ impl ScriptHost for EngineScriptHost {
                         serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
                     DaemonRequest::ExecuteAction {
                         request: ActionRequest::Workspace { workspace_action },
+                    }
+                } else if method == "mobile" {
+                    if !map.contains_key("device_id")
+                        && let Some(dev_id) = map
+                            .get("target")
+                            .and_then(|t| t.get("device_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    {
+                        map.insert("device_id".into(), Value::String(dev_id));
+                    }
+                    let mobile_action: MobileAction =
+                        serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
+                    DaemonRequest::ExecuteAction {
+                        request: ActionRequest::Mobile { mobile_action },
                     }
                 } else {
                     if !map.contains_key("locator")
@@ -3323,6 +5518,92 @@ fn browser_tab_action_target(tab_action: &BrowserTabAction) -> Option<&TargetId>
     }
 }
 
+struct MobileObserveOutput {
+    channel: ChannelKind,
+    tree: Option<UiTree>,
+    png_bytes: Option<Vec<u8>>,
+    image_mime: Option<String>,
+    rgba_bytes: Option<Vec<u8>>,
+    width: u32,
+    height: u32,
+    full_bounds: Rect,
+    timings: Option<anycu_platform::DesktopObserveTimings>,
+}
+
+fn mobile_channel_for_platform(platform: MobilePlatform) -> ChannelKind {
+    match platform {
+        MobilePlatform::Android => ChannelKind::Adb,
+        MobilePlatform::Ios => ChannelKind::Mobile,
+    }
+}
+
+fn map_mobile_error(err: &MobileError) -> ActionErrorCode {
+    match err {
+        MobileError::DeviceNotFound(_) | MobileError::DeviceOffline { .. } => {
+            ActionErrorCode::TargetNotFound
+        }
+        MobileError::NonAsciiInput(_) | MobileError::Unsupported(_) => {
+            ActionErrorCode::BackgroundDeliveryUnsupported
+        }
+        _ => ActionErrorCode::InternalError,
+    }
+}
+
+fn mobile_action_target_label(action: &MobileAction) -> Option<String> {
+    match action {
+        MobileAction::ListDevices => Some("mobile".into()),
+        MobileAction::Connect { address } | MobileAction::Disconnect { address } => {
+            Some(address.clone())
+        }
+        MobileAction::LaunchEmulator { name, .. } => Some(name.clone()),
+        MobileAction::LinkWindow { device_id, .. }
+        | MobileAction::ListApps { device_id }
+        | MobileAction::ForegroundApp { device_id }
+        | MobileAction::LaunchApp { device_id, .. }
+        | MobileAction::TerminateApp { device_id, .. }
+        | MobileAction::ClearAppData { device_id, .. }
+        | MobileAction::InstallApp { device_id, .. }
+        | MobileAction::UninstallApp { device_id, .. }
+        | MobileAction::OpenUrl { device_id, .. }
+        | MobileAction::PressButton { device_id, .. }
+        | MobileAction::Swipe { device_id, .. }
+        | MobileAction::GetOrientation { device_id }
+        | MobileAction::SetOrientation { device_id, .. }
+        | MobileAction::Fold { device_id, .. }
+        | MobileAction::SetLocation { device_id, .. }
+        | MobileAction::Clipboard { device_id, .. }
+        | MobileAction::GetLogs { device_id, .. }
+        | MobileAction::SaveScreenshot { device_id, .. }
+        | MobileAction::StartRecording { device_id, .. }
+        | MobileAction::StopRecording { device_id }
+        | MobileAction::ListCrashes { device_id }
+        | MobileAction::GetCrash { device_id, .. }
+        | MobileAction::Batch { device_id, .. } => Some(device_id.clone()),
+    }
+}
+
+fn translate_desktop_tree_to_device(
+    tree: &mut UiTree,
+    origin_x: f64,
+    origin_y: f64,
+    sx: f64,
+    sy: f64,
+) {
+    fn walk(nodes: &mut [anycu_core::UiNode], ox: f64, oy: f64, sx: f64, sy: f64) {
+        for node in nodes {
+            if let Some(b) = &mut node.bounds {
+                b.x = (b.x - ox) * sx;
+                b.y = (b.y - oy) * sy;
+                b.width *= sx;
+                b.height *= sy;
+            }
+            node.backend_key = None;
+            walk(&mut node.children, ox, oy, sx, sy);
+        }
+    }
+    walk(&mut tree.roots, origin_x, origin_y, sx, sy);
+}
+
 fn action_target(req: &ActionRequest) -> Option<&TargetId> {
     match req {
         ActionRequest::Click { target, .. }
@@ -3334,7 +5615,9 @@ fn action_target(req: &ActionRequest) -> Option<&TargetId> {
         | ActionRequest::Select { target, .. }
         | ActionRequest::Drag { target, .. }
         | ActionRequest::BrowserEval { target, .. } => Some(target),
-        ActionRequest::BrowserTab { .. } | ActionRequest::Workspace { .. } => None,
+        ActionRequest::BrowserTab { .. }
+        | ActionRequest::Workspace { .. }
+        | ActionRequest::Mobile { .. } => None,
     }
 }
 
@@ -3346,6 +5629,8 @@ fn channel_name(ch: ChannelKind) -> &'static str {
         ChannelKind::AtSpi => "atspi",
         ChannelKind::BgMsg => "bg_msg",
         ChannelKind::Isolated => "isolated",
+        ChannelKind::Adb => "adb",
+        ChannelKind::Mobile => "mobile",
     }
 }
 
@@ -3362,6 +5647,7 @@ fn action_op_name(req: &ActionRequest) -> &'static str {
         ActionRequest::BrowserEval { .. } => "browser_eval",
         ActionRequest::BrowserTab { .. } => "browser_tab",
         ActionRequest::Workspace { .. } => "workspace",
+        ActionRequest::Mobile { .. } => "mobile",
     }
 }
 
@@ -3378,6 +5664,7 @@ fn action_summary(req: &ActionRequest) -> String {
         ActionRequest::BrowserEval { .. } => "隔离世界脚本读取".into(),
         ActionRequest::BrowserTab { .. } => "浏览器标签操作".into(),
         ActionRequest::Workspace { .. } => "隔离工作台操作".into(),
+        ActionRequest::Mobile { .. } => "移动设备操控".into(),
     }
 }
 

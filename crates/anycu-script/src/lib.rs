@@ -201,6 +201,7 @@ if (!globalThis.__anycu_sdk_installed) {
     browserTab: (args) => invoke("browser_tab", args),
     browserEval: (args) => invoke("browser_eval", args),
     workspace: (args) => invoke("workspace", args),
+    mobile: (args) => invoke("mobile", args),
     serviceInfo: () => invoke("service_info", {}),
     isScreenLocked: () => invoke("is_screen_locked", {}),
     sleep: (ms) => globalThis.__anycu_sleep(Math.max(0, Math.floor(Number(ms) || 0))),
@@ -289,6 +290,7 @@ if (!globalThis.__anycu_sdk_installed) {
           ["scroll", "scroll"],
           ["select", "select"],
           ["drag", "drag"],
+          ["mobile", "mobile"],
           ["observe", "observe"],
           ["wait_settled", "wait_settled"],
           ["waitSettled", "wait_settled"],
@@ -332,6 +334,9 @@ if (!globalThis.__anycu_sdk_installed) {
           continue;
         }
         const payload = { target, ...mapped.payload };
+        if (mapped.method === "mobile" && payload.device_id == null && target?.device_id != null) {
+          payload.device_id = target.device_id;
+        }
         if (mapped.method === "click" && payload.checked != null) mapped.method = "check";
         let res = await invoke(mapped.method, payload);
         let latestObs = null;
@@ -386,6 +391,7 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.listTargets({ running_only?: true }) // returns { apps, targets }",
       "- await anycu.launchApp(app_id, { isolated? }) | await anycu.launchApp({ app_id, isolated? })",
       "- await anycu.workspace({ sub_action: 'list'|'create'|'launch'|'stop', ... })",
+      "- await anycu.mobile({ sub_action: 'list_devices'|'connect'|'launch_emulator'|'link_window'|'launch_app'|'swipe'|'press_button'|'batch'|..., device_id?, ... })",
       "- await anycu.observe(target, { mode?: 'tree'|'image'|'full', view?: 'compact'|'interactive', filter?, rect?, disable_diff?, fast_jpeg?, include_ocr?, som? }) | await anycu.observe({ target, ... })",
       "- await anycu.click({ target, ref_id|ref, snapshot_id } | { target, x, y, screenshot_id, channel_pref? } | { target, selector | role | name })",
       "- await anycu.check({target, role:'checkbox', name, checked:true}) // AX; verify r.verified, r.data.checked. Actions: observe_after:true, settle:'stable', timeout_ms:1500",
@@ -393,9 +399,9 @@ if (!globalThis.__anycu_sdk_installed) {
       "- await anycu.setValue({ target, ref_id, snapshot_id, value, autosubmit? })",
       "- await anycu.paste({ target, text, format?: 'text'|'md'|'html'|'files', ref_id?, snapshot_id?, x?, y?, screenshot_id? })",
       "- await anycu.pressKey({ target, keys })",
-      "- await anycu.scroll({ target, direction?: 'up'|'down'|'left'|'right', page?, dx?, dy?, x?, y?, screenshot_id?, ref_id?, snapshot_id? }) // direction:'up' or page:+1 or dy:-px scrolls UP; direction:'down' or page:-1 or dy:+px scrolls DOWN",
+      "- await anycu.scroll({ target, direction?: 'up'|'down'|'left'|'right', page?, dx?, dy?, x?, y?, screenshot_id?, ref_id?, snapshot_id?, channel_pref? }) // direction:'up' or page:+1 or dy:-px scrolls UP; direction:'down' or page:-1 or dy:+px scrolls DOWN",
       "- await anycu.select({ target, ref_id, snapshot_id, value })",
-      "- await anycu.drag({ target, from, to, screenshot_id, steps? }) // (x, y, screenshot_id) uses direct image pixels; anyCu auto-maps scaling & crop offsets",
+      "- await anycu.drag({ target, from, to, screenshot_id, steps?, channel_pref? }) // (x, y, screenshot_id) uses direct image pixels; anyCu auto-maps scaling & crop offsets",
       "- await anycu.browserTab({ sub_action: 'open'|'attach'|'goto'|'back'|'forward'|'reload'|'close'|'wait_for'|'handle_dialog'|'upload_file'|'set_download_behavior'|'cdp', ... }) // open/attach accept profile: 'isolated' (default, no prompt) | 'native' (main Chrome)",
       "- await anycu.browserEval({ target, code })",
       "- browserTab open/attach: use res.target. goto/reload: wait_for_settle:true, timeout_ms:10000; inspect res.data.settled and res.data.timed_out.",
@@ -844,7 +850,9 @@ impl InnerKernel {
                                     t.get("app_id")
                                         .or_else(|| t.get("tab_id"))
                                         .or_else(|| t.get("workspace_id"))
+                                        .or_else(|| t.get("device_id"))
                                 })
+                                .or_else(|| parsed.get("device_id"))
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string);
                             let t0 = Instant::now();
@@ -1697,5 +1705,81 @@ mod tests {
         assert_eq!(out.value["hugeRes"]["ok"], json!(false));
         assert!(def_waited <= 25_000, "default wait exceeded 25s: {def_waited}");
         assert!(huge_waited <= 44_000, "clamped wait exceeded 44s: {huge_waited}");
+    }
+
+    #[tokio::test]
+    async fn mobile_sdk_batch_and_channel_pref_pass_through() {
+        use std::sync::Mutex as StdMutex;
+
+        struct MobileSdkHost {
+            calls: StdMutex<Vec<(String, serde_json::Value)>>,
+        }
+
+        #[async_trait]
+        impl ScriptHost for MobileSdkHost {
+            async fn call(
+                &self,
+                method: &str,
+                args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), args.clone()));
+                Ok(json!({ "ok": true, "verified": true, "method": method, "args": args }))
+            }
+        }
+
+        let host = Arc::new(MobileSdkHost {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let mut kernel = ScriptKernel::new(host.clone()).await.unwrap();
+        let out = kernel
+            .run(
+                r#"
+                const mob = { kind: 'mobile_device', device_id: 'emulator-5554', platform: 'android' };
+                const m1 = await anycu.mobile({ sub_action: 'launch_app', device_id: 'emulator-5554', package_name: 'com.android.settings' });
+                const s1 = await anycu.scroll({ target: mob, direction: 'down', x: 540, y: 1200, screenshot_id: 'img_1', channel_pref: 'bg_msg' });
+                const d1 = await anycu.drag({ target: mob, from: { x: 200, y: 800 }, to: { x: 200, y: 300 }, screenshot_id: 'img_1', channel_pref: 'bg_msg' });
+                const b1 = await anycu.batch(mob, [
+                  { mobile: { sub_action: 'press_button', button: 'home' } },
+                  { click: { x: 100, y: 200, screenshot_id: 'img_1', channel_pref: 'bg_msg' } }
+                ], { settle: false });
+                return {
+                  m1_ok: m1.ok,
+                  s_pref: s1.args.channel_pref,
+                  d_pref: d1.args.channel_pref,
+                  b1_steps: b1.steps_completed,
+                  help_has_mobile: anycu.help().includes('anycu.mobile')
+                };
+                "#,
+                ScriptScope::Cell,
+                Some(5000),
+            )
+            .await;
+
+        assert!(out.ok, "script err: {:?}", out.error);
+        assert_eq!(out.value["m1_ok"], json!(true));
+        assert_eq!(out.value["s_pref"], json!("bg_msg"));
+        assert_eq!(out.value["d_pref"], json!("bg_msg"));
+        assert_eq!(out.value["b1_steps"], json!(2));
+        assert_eq!(out.value["help_has_mobile"], json!(true));
+
+        let calls = host.calls.lock().unwrap();
+        let batch_mobile = calls
+            .iter()
+            .find(|(m, a)| m == "mobile" && a["sub_action"] == "press_button")
+            .expect("expected mobile press_button from batch");
+        assert_eq!(batch_mobile.1["device_id"], json!("emulator-5554"));
+        assert_eq!(batch_mobile.1["button"], json!("home"));
+
+        assert!(
+            out.meta
+                .receipts
+                .iter()
+                .any(|r| r.method == "mobile" && r.target.as_deref() == Some("emulator-5554")),
+            "expected mobile device_id in ScriptReceipt: {:?}",
+            out.meta.receipts
+        );
     }
 }

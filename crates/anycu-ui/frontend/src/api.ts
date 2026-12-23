@@ -5,6 +5,10 @@ import type {
   BrowserActionResult,
   DashboardTab,
   HudSnapshot,
+  McpClientId,
+  MobileEnvironmentStatus,
+  MobilePlatform,
+  MobileUiActionResult,
   PermissionKind,
   PreviewFramePayload,
   ProbeResultPayload,
@@ -14,6 +18,14 @@ import type {
   UpdateApplyResult,
   UpdateCheckResult,
 } from "./types";
+
+export const EMPTY_MOBILE_ENV: MobileEnvironmentStatus = {
+  adb_path: null,
+  emulator_path: null,
+  simctl_available: false,
+  devices: [],
+  offline_emulators: [],
+};
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -32,6 +44,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
       summary: "空闲待命中 · 零抢占",
       permissions: { items: [] },
       browsers: [],
+      mobile: EMPTY_MOBILE_ENV,
       mcp_config_json: JSON.stringify(
         {
           mcpServers: {
@@ -62,6 +75,13 @@ export async function getBootstrapState(): Promise<BootstrapState> {
 }
 
 export async function refreshTargets(): Promise<TargetsPayload> {
+  if (!isTauriRuntime()) {
+    return {
+      targets: [],
+      browsers: [],
+      mobile: EMPTY_MOBILE_ENV,
+    };
+  }
   return invoke<TargetsPayload>("refresh_targets");
 }
 
@@ -86,6 +106,91 @@ export async function connectNativeBrowser(): Promise<BrowserActionResult> {
 
 export async function launchStealthBrowser(): Promise<BrowserActionResult> {
   return invoke<BrowserActionResult>("launch_stealth_browser");
+}
+
+export async function connectMobileAdb(
+  address: string
+): Promise<MobileUiActionResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      detail: `浏览器预览模式：未运行 Tauri 守护进程，无法连接 ${address}`,
+      targets: [],
+      mobile: EMPTY_MOBILE_ENV,
+    };
+  }
+  return invoke<MobileUiActionResult>("connect_mobile_adb", { address });
+}
+
+export async function disconnectMobileDevice(
+  address: string
+): Promise<MobileUiActionResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      detail: `浏览器预览模式：未运行 Tauri 守护进程，无法断开 ${address}`,
+      targets: [],
+      mobile: EMPTY_MOBILE_ENV,
+    };
+  }
+  return invoke<MobileUiActionResult>("disconnect_mobile_device", { address });
+}
+
+export async function launchMobileEmulator(
+  name: string,
+  platform?: MobilePlatform
+): Promise<MobileUiActionResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      detail: `浏览器预览模式：未运行 Tauri 守护进程，无法启动 ${name}`,
+      targets: [],
+      mobile: EMPTY_MOBILE_ENV,
+    };
+  }
+  return invoke<MobileUiActionResult>("launch_mobile_emulator", {
+    name,
+    platform: platform ?? null,
+  });
+}
+
+export async function getMcpConfigForClient(
+  client: McpClientId,
+  exePathFallback = "/Applications/anyCu.app/Contents/MacOS/anycu"
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    if (client === "codex") {
+      return `[mcp_servers.anycu]\ncommand = "${exePathFallback}"\nargs = ["mcp"]\n`;
+    }
+    if (client === "opencode") {
+      return JSON.stringify(
+        {
+          mcp: {
+            anycu: {
+              type: "local",
+              command: [exePathFallback, "mcp"],
+              enabled: true,
+            },
+          },
+        },
+        null,
+        2
+      );
+    }
+    return JSON.stringify(
+      {
+        mcpServers: {
+          anycu: {
+            command: exePathFallback,
+            args: ["mcp"],
+          },
+        },
+      },
+      null,
+      2
+    );
+  }
+  return invoke<string>("get_mcp_config_for_client", { client });
 }
 
 export async function openPermissionSettings(kind: PermissionKind): Promise<void> {

@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anycu_core::{
-    DaemonRequest, DaemonResponse, HudEvent, PermissionHandoffAction, PermissionKind,
-    PreviewFrame, Rect, SystemPermissionsReport, TargetId, TargetSummary,
+    ActionRequest, DaemonRequest, DaemonResponse, HudEvent, MobileAction, MobileEnvironmentStatus,
+    MobilePlatform, PermissionHandoffAction, PermissionKind, PreviewFrame, Rect,
+    SystemPermissionsReport, TargetId, TargetSummary,
 };
 use anycu_daemon::{AnyCuEngine, DetectedBrowserSummary, default_ipc_socket_path};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -19,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 use crate::hud_state::{
     HUD_COLLAPSED_HEIGHT, HUD_EXPANDED_HEIGHT, HUD_WIDTH, HudRuntimeState, HudSnapshot,
 };
-use crate::mcp_snippets::render_universal_mcp_config_json;
+use crate::mcp_snippets::{render_mcp_config_for_client_str, render_universal_mcp_config_json};
 use crate::panel_ext::{resize_hud_anchored_top, set_hud_visible_animated};
 use crate::tray::TrayHandles;
 
@@ -29,6 +30,7 @@ pub struct AppUiState {
     pub tray: Mutex<Option<TrayHandles>>,
     pub pip_enabled: AtomicBool,
     pub pip_subscribed: Arc<AtomicBool>,
+    pub pending_restart_path: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl AppUiState {
@@ -40,6 +42,7 @@ impl AppUiState {
             tray: Mutex::new(None),
             pip_enabled: AtomicBool::new(cfg!(target_os = "macos")),
             pip_subscribed: Arc::new(AtomicBool::new(false)),
+            pending_restart_path: Mutex::new(None),
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct BootstrapState {
     pub summary: String,
     pub permissions: SystemPermissionsReport,
     pub browsers: Vec<BrowserSummaryDto>,
+    pub mobile: MobileEnvironmentStatus,
     pub mcp_config_json: String,
     pub hud: HudSnapshot,
 }
@@ -81,6 +85,15 @@ pub struct BootstrapState {
 pub struct TargetsPayload {
     pub targets: Vec<TargetSummary>,
     pub browsers: Vec<BrowserSummaryDto>,
+    pub mobile: MobileEnvironmentStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MobileUiActionResult {
+    pub ok: bool,
+    pub detail: String,
+    pub targets: Vec<TargetSummary>,
+    pub mobile: MobileEnvironmentStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -511,6 +524,7 @@ pub fn get_bootstrap_state(state: State<'_, AppUiState>) -> BootstrapState {
         summary: hud_snap.summary.clone(),
         permissions,
         browsers,
+        mobile: MobileEnvironmentStatus::default(),
         mcp_config_json,
         hud: hud_snap,
     }
@@ -522,9 +536,11 @@ pub async fn refresh_targets(state: State<'_, AppUiState>) -> Result<TargetsPayl
         .engine
         .dispatch(DaemonRequest::ListTargets { running_only: true })
         .await;
-    let targets = match resp {
-        DaemonResponse::Targets { targets, .. } => targets,
-        _ => Vec::new(),
+    let (targets, mobile) = match resp {
+        DaemonResponse::Targets {
+            targets, mobile, ..
+        } => (targets, mobile.unwrap_or_default()),
+        _ => (Vec::new(), MobileEnvironmentStatus::default()),
     };
     let browsers = state
         .engine
@@ -532,7 +548,11 @@ pub async fn refresh_targets(state: State<'_, AppUiState>) -> Result<TargetsPayl
         .into_iter()
         .map(BrowserSummaryDto::from)
         .collect();
-    Ok(TargetsPayload { targets, browsers })
+    Ok(TargetsPayload {
+        targets,
+        browsers,
+        mobile,
+    })
 }
 
 #[tauri::command]
@@ -636,6 +656,124 @@ async fn browser_connect_or_stealth(
         targets,
         browsers,
     })
+}
+
+#[tauri::command]
+pub async fn connect_mobile_adb(
+    state: State<'_, AppUiState>,
+    address: String,
+) -> Result<MobileUiActionResult, String> {
+    let addr = address.trim().to_string();
+    if addr.is_empty() {
+        return Err("请输入 ADB 地址（例如 127.0.0.1:5555）".into());
+    }
+    dispatch_mobile_ui_action(
+        &state.engine,
+        MobileAction::Connect {
+            address: addr.clone(),
+        },
+        &format!("已连接 ADB 设备 {addr}"),
+        "ADB 连接失败",
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn disconnect_mobile_device(
+    state: State<'_, AppUiState>,
+    address: String,
+) -> Result<MobileUiActionResult, String> {
+    let addr = address.trim().to_string();
+    if addr.is_empty() {
+        return Err("设备标识不能为空".into());
+    }
+    dispatch_mobile_ui_action(
+        &state.engine,
+        MobileAction::Disconnect {
+            address: addr.clone(),
+        },
+        &format!("已断开移动设备 {addr}"),
+        "断开设备失败",
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn launch_mobile_emulator(
+    state: State<'_, AppUiState>,
+    name: String,
+    platform: Option<MobilePlatform>,
+) -> Result<MobileUiActionResult, String> {
+    let emu_name = name.trim().to_string();
+    if emu_name.is_empty() {
+        return Err("模拟器名称不能为空".into());
+    }
+    dispatch_mobile_ui_action(
+        &state.engine,
+        MobileAction::LaunchEmulator {
+            name: emu_name.clone(),
+            platform,
+            headless: None,
+        },
+        &format!("已发起启动模拟器 {emu_name}"),
+        "启动模拟器失败",
+    )
+    .await
+}
+
+async fn dispatch_mobile_ui_action(
+    engine: &Arc<AnyCuEngine>,
+    mobile_action: MobileAction,
+    ok_fallback: &str,
+    err_prefix: &str,
+) -> Result<MobileUiActionResult, String> {
+    let action_resp = engine
+        .dispatch(DaemonRequest::ExecuteAction {
+            request: ActionRequest::Mobile { mobile_action },
+        })
+        .await;
+    let (ok, detail) = match action_resp {
+        DaemonResponse::Action(receipt) => {
+            if receipt.ok {
+                let msg = receipt
+                    .delivery_note
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| ok_fallback.to_string());
+                (true, msg)
+            } else {
+                let msg = receipt
+                    .delivery_note
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| err_prefix.to_string());
+                (false, format!("{err_prefix}：{msg}"))
+            }
+        }
+        DaemonResponse::Error { message, .. } => (false, format!("{err_prefix}：{message}")),
+        _ => (false, format!("{err_prefix}：守护进程返回意外响应")),
+    };
+
+    let targets_resp = engine
+        .dispatch(DaemonRequest::ListTargets { running_only: true })
+        .await;
+    let (targets, mobile) = match targets_resp {
+        DaemonResponse::Targets {
+            targets, mobile, ..
+        } => (targets, mobile.unwrap_or_default()),
+        _ => (Vec::new(), MobileEnvironmentStatus::default()),
+    };
+
+    Ok(MobileUiActionResult {
+        ok,
+        detail,
+        targets,
+        mobile,
+    })
+}
+
+#[tauri::command]
+pub fn get_mcp_config_for_client(client: String) -> Result<String, String> {
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("anycu"));
+    render_mcp_config_for_client_str(&client, &current_exe)
 }
 
 #[tauri::command]
@@ -847,30 +985,83 @@ pub async fn check_for_updates() -> Result<anycu_daemon::updater::UpdateCheckRes
 }
 
 #[tauri::command]
-pub async fn install_update() -> Result<anycu_daemon::updater::UpdateApplyResult, String> {
+pub async fn install_update(
+    state: State<'_, AppUiState>,
+) -> Result<anycu_daemon::updater::UpdateApplyResult, String> {
     let check = anycu_daemon::updater::check_for_updates().await?;
-    anycu_daemon::updater::download_and_install_update(&check, false).await
+    let res = anycu_daemon::updater::download_and_install_update(&check, false).await?;
+    if res.updated
+        && let Some(ref path) = res.installed_path
+    {
+        *state
+            .pending_restart_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::path::PathBuf::from(path));
+    }
+    Ok(res)
 }
 
 #[tauri::command]
-pub fn restart_app(app: AppHandle<Wry>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?;
+pub fn restart_app(app: AppHandle<Wry>, state: State<'_, AppUiState>) -> Result<(), String> {
+    let pending_path = state
+        .pending_restart_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let target_path = match pending_path {
+        Some(p) => p,
+        None => std::env::current_exe().map_err(|e| format!("failed to locate current_exe: {e}"))?,
+    };
     #[cfg(target_os = "macos")]
-    if let Some(bundle) = anycu_daemon::updater::canonical_macos_app_bundle(&exe) {
-        std::process::Command::new("sh")
-            .args(["-c", r#"sleep 0.6; exec open -n -a "$1""#, "_"])
-            .arg(&bundle)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to relaunch {}: {e}", bundle.display()))?;
-        app.exit(0);
-        return Ok(());
+    {
+        let bundle = if target_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            && target_path.is_dir()
+        {
+            Some(target_path.clone())
+        } else {
+            anycu_daemon::updater::canonical_macos_app_bundle(&target_path)
+        };
+        if let Some(bundle) = bundle {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    r#"i=0; while kill -0 "$2" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exec open -n -a "$1""#,
+                    "_",
+                ])
+                .arg(&bundle)
+                .arg(std::process::id().to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to relaunch {}: {e}", bundle.display()))?;
+            app.exit(0);
+            return Ok(());
+        }
     }
-    std::process::Command::new(&exe)
-        .spawn()
-        .map_err(|e| format!("failed to relaunch {}: {e}", exe.display()))?;
+    let relaunch_exe = anycu_daemon::updater::resolve_relaunch_binary_path(&target_path);
+    let deadline_ms = anycu_daemon::relaunch_deadline_unix_ms(std::time::Duration::from_millis(
+        anycu_daemon::DEFAULT_RELAUNCH_WAIT_LOCK_MS,
+    ));
+    let mut cmd = std::process::Command::new(&relaunch_exe);
+    cmd.env(
+        anycu_daemon::RELAUNCH_DEADLINE_UNIX_MS_ENV,
+        deadline_ms.to_string(),
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to relaunch {}: {e}", relaunch_exe.display()))?;
     app.exit(0);
     Ok(())
 }

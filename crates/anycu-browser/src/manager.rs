@@ -901,6 +901,7 @@ impl BrowserManager {
                     page,
                     dx,
                     dy,
+                    channel_pref: _,
                 } => {
                     let (client, session) = self.session_for_tab(browser_id, tab_id).await?;
                     let pt = if let Some(loc) = locator {

@@ -4,6 +4,7 @@ members = [
     "crates/anycu-core",
     "crates/anycu-browser",
     "crates/anycu-platform",
+    "crates/anycu-mobile",
     "crates/anycu-script",
     "crates/anycu-daemon",
     "crates/anycu-mcp",
@@ -21,6 +22,7 @@ license = "Apache-2.0"
 anycu-core = { path = "crates/anycu-core" }
 anycu-browser = { path = "crates/anycu-browser" }
 anycu-platform = { path = "crates/anycu-platform" }
+anycu-mobile = { path = "crates/anycu-mobile" }
 anycu-script = { path = "crates/anycu-script" }
 anycu-daemon = { path = "crates/anycu-daemon" }
 anycu-mcp = { path = "crates/anycu-mcp" }

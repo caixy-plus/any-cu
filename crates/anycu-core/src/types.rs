@@ -1,5 +1,44 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MobilePlatform {
+    Android,
+    Ios,
+}
+
+impl MobilePlatform {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileDeviceType {
+    Emulator,
+    Simulator,
+    Real,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EmulatorKind {
+    AndroidStudioAvd,
+    MuMu,
+    LdPlayer,
+    BlueStacks,
+    Nox,
+    Genymotion,
+    Scrcpy,
+    Wsa,
+    IosSimulator,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TargetId {
@@ -16,6 +55,10 @@ pub enum TargetId {
         workspace_id: String,
         window_id: u64,
     },
+    MobileDevice {
+        device_id: String,
+        platform: MobilePlatform,
+    },
 }
 
 impl TargetId {
@@ -31,6 +74,10 @@ impl TargetId {
                 workspace_id,
                 window_id,
             } => format!("workspace:{workspace_id}:{window_id}"),
+            Self::MobileDevice {
+                device_id,
+                platform,
+            } => format!("mobile:{}:{device_id}", platform.as_str()),
         }
     }
 
@@ -39,6 +86,7 @@ impl TargetId {
             Self::DesktopWindow { app_id, .. } => app_id,
             Self::BrowserTab { browser_id, .. } => browser_id,
             Self::WorkspaceWindow { workspace_id, .. } => workspace_id,
+            Self::MobileDevice { device_id, .. } => device_id,
         }
     }
 }
@@ -114,6 +162,8 @@ pub enum ChannelKind {
     AtSpi,
     BgMsg,
     Isolated,
+    Adb,
+    Mobile,
 }
 
 impl ChannelKind {
@@ -125,8 +175,48 @@ impl ChannelKind {
             Self::AtSpi => "AT-SPI",
             Self::BgMsg => "MSG",
             Self::Isolated => "ISO",
+            Self::Adb => "ADB",
+            Self::Mobile => "MOBILE",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LinkedEmulatorWindow {
+    pub window_target: TargetId,
+    pub emulator_kind: EmulatorKind,
+    pub window_bounds: Rect,
+    /// Window-local Android/iOS display viewport (excludes emulator titlebar/toolbars).
+    pub viewport_rect: Rect,
+    pub calibrated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MobileDeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub platform: MobilePlatform,
+    pub device_type: MobileDeviceType,
+    pub os_version: String,
+    pub state: String,
+    pub screen_size: Option<(u32, u32)>,
+    pub linked_window: Option<LinkedEmulatorWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OfflineEmulatorProfile {
+    pub name: String,
+    pub platform: MobilePlatform,
+    pub emulator_kind: EmulatorKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MobileEnvironmentStatus {
+    pub adb_path: Option<String>,
+    pub emulator_path: Option<String>,
+    pub simctl_available: bool,
+    pub devices: Vec<MobileDeviceInfo>,
+    pub offline_emulators: Vec<OfflineEmulatorProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

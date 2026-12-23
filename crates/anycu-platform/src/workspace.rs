@@ -868,12 +868,14 @@ fn rewrite_workspace_target_to_desktop(req: &ActionRequest, pid: u32) -> ActionR
             page,
             dx,
             dy,
+            channel_pref,
         } => ActionRequest::Scroll {
             target: map_t(&target),
             locator,
             page,
             dx,
             dy,
+            channel_pref,
         },
         ActionRequest::Select {
             target,
@@ -890,12 +892,14 @@ fn rewrite_workspace_target_to_desktop(req: &ActionRequest, pid: u32) -> ActionR
             to,
             screenshot_id,
             steps,
+            channel_pref,
         } => ActionRequest::Drag {
             target: map_t(&target),
             from,
             to,
             screenshot_id,
             steps,
+            channel_pref,
         },
         other => other,
     }

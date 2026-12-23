@@ -115,6 +115,7 @@ dependencies = [
  "anycu-daemon",
  "anycu-macos-lock-helper",
  "anycu-mcp",
+ "anycu-mobile",
  "anycu-platform",
  "anycu-ui",
  "clap",
@@ -161,6 +162,7 @@ version = "0.2.4"
 dependencies = [
  "anycu-browser",
  "anycu-core",
+ "anycu-mobile",
  "anycu-platform",
  "anycu-script",
  "async-trait",
@@ -204,6 +206,26 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "anycu-mobile"
+version = "0.2.4"
+dependencies = [
+ "anycu-core",
+ "async-trait",
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "image",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use anycu_core::{
     ActionChannelPreference, ActionRequest, BrowserTabAction, DaemonRequest, DaemonResponse,
-    MouseButton, ObservationMode, ObservationView, PasteFormat, Point, Rect, ScreenshotId,
-    SnapshotId, TargetId, TargetLocator, WorkspaceAction, normalize_scroll_axes,
-    sanitize_inline_image_base64,
+    MobileAction, MobileBatchStep, MouseButton, ObservationMode, ObservationView, PasteFormat,
+    Point, Rect, ScreenshotId, SnapshotId, TargetId, TargetLocator, WorkspaceAction,
+    normalize_scroll_axes, sanitize_inline_image_base64,
 };
 use anycu_daemon::{AnyCuEngine, IpcError, send_ipc_request};
 use async_trait::async_trait;
@@ -400,6 +400,60 @@ fn build_locator(
     ))
 }
 
+fn validate_swipe_grounding(
+    x: Option<f64>,
+    y: Option<f64>,
+    screenshot_id: Option<&ScreenshotId>,
+) -> Result<(), McpError> {
+    if x.is_some() || y.is_some() {
+        if x.is_none() || y.is_none() {
+            return Err(McpError::invalid_params(
+                "mobile swipe requires both x and y when specifying coordinates",
+                None,
+            ));
+        }
+        if x.is_some_and(|v| !v.is_finite()) || y.is_some_and(|v| !v.is_finite()) {
+            return Err(McpError::invalid_params(
+                "mobile swipe coordinates must be finite numbers",
+                None,
+            ));
+        }
+        if screenshot_id.is_none_or(|s| s.as_str().trim().is_empty()) {
+            return Err(McpError::invalid_params(
+                "mobile swipe with x or y coordinates requires a non-empty screenshot_id",
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mobile_action(action: &MobileAction) -> Result<(), McpError> {
+    match action {
+        MobileAction::Swipe {
+            x,
+            y,
+            screenshot_id,
+            ..
+        } => validate_swipe_grounding(*x, *y, screenshot_id.as_ref()),
+        MobileAction::Batch { steps, .. } => {
+            for step in steps {
+                if let MobileBatchStep::Swipe {
+                    x,
+                    y,
+                    screenshot_id,
+                    ..
+                } = step
+                {
+                    validate_swipe_grounding(*x, *y, screenshot_id.as_ref())?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct ListTargetsParams {
     /// If true (default), lists only running apps alongside windows, browser tabs, and workspaces.
@@ -555,6 +609,8 @@ pub struct ScrollParams {
     pub dx: Option<f64>,
     /// Vertical pixel delta (DOM `deltaY` convention across desktop & browser: `-dy` scrolls UP toward top, `+dy` scrolls DOWN toward bottom).
     pub dy: Option<f64>,
+    #[serde(default)]
+    pub channel_pref: Option<ActionChannelPreference>,
     pub observe_after: Option<bool>,
     #[serde(flatten)]
     pub wait: WaitOptions,
@@ -577,6 +633,14 @@ pub struct DragParams {
     pub to: Point,
     pub screenshot_id: String,
     pub steps: Option<u16>,
+    #[serde(default)]
+    pub channel_pref: Option<ActionChannelPreference>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MobileParams {
+    #[serde(flatten)]
+    pub action: MobileAction,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -620,8 +684,8 @@ pub struct ResetScriptParams {
 
 #[tool_router]
 impl AnyCuMcpServer {
-    #[tool(description = "List running apps, desktop windows, connected browser tabs, and isolated workspaces.")]
-    async fn list_targets(
+    #[tool(description = "List running apps, desktop windows, connected browser tabs, isolated workspaces, and mobile devices/emulators.")]
+    pub async fn list_targets(
         &self,
         Parameters(p): Parameters<ListTargetsParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -647,8 +711,8 @@ impl AnyCuMcpServer {
         daemon_result(&resp)
     }
 
-    #[tool(description = "Observe a desktop window or browser tab (UI tree + diff + occlusion-safe screenshot). Returns snapshot_id and screenshot_id for grounded actions.")]
-    async fn observe(
+    #[tool(description = "Observe a desktop window, browser tab, or mobile device/emulator (UI tree + diff + occlusion-safe screenshot). Returns snapshot_id and screenshot_id for grounded actions.")]
+    pub async fn observe(
         &self,
         Parameters(p): Parameters<ObserveParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -693,8 +757,8 @@ impl AnyCuMcpServer {
         }
     }
 
-    #[tool(description = "Click a grounded UI/DOM element by ref_id+snapshot_id, x+y+screenshot_id, or selector without moving physical mouse or stealing focus.")]
-    async fn click(
+    #[tool(description = "Click a grounded UI/DOM/mobile element by ref_id+snapshot_id, x+y+screenshot_id, or selector without moving physical mouse or stealing focus.")]
+    pub async fn click(
         &self,
         Parameters(p): Parameters<ClickParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -764,7 +828,7 @@ impl AnyCuMcpServer {
     }
 
     #[tool(description = "Type text in the background into a grounded target or current target focus.")]
-    async fn type_text(
+    pub async fn type_text(
         &self,
         Parameters(p): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -875,7 +939,7 @@ impl AnyCuMcpServer {
     }
 
     #[tool(description = "Send keyboard shortcuts or key sequences (e.g. 'cmd+f' or 'ctrl+a backspace') to a background target.")]
-    async fn press_key(
+    pub async fn press_key(
         &self,
         Parameters(p): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -892,8 +956,8 @@ impl AnyCuMcpServer {
             .await
     }
 
-    #[tool(description = "Scroll a background window or browser tab (`direction: 'up'|'down'|'left'|'right'`, `page: +1 up / -1 down`, or `dy: -px up / +px down`), optionally at a grounded ref or (x, y, screenshot_id) point.")]
-    async fn scroll(
+    #[tool(description = "Scroll a background window, browser tab, or mobile device (`direction: 'up'|'down'|'left'|'right'`, `page: +1 up / -1 down`, or `dy: -px up / +px down`), optionally at a grounded ref or (x, y, screenshot_id) point. Supports `channel_pref` (e.g. 'bg_msg' on linked emulators).")]
+    pub async fn scroll(
         &self,
         Parameters(p): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -927,6 +991,7 @@ impl AnyCuMcpServer {
                     page,
                     dx,
                     dy,
+                    channel_pref: p.channel_pref.unwrap_or_default(),
                 },
             })
             .await?;
@@ -952,8 +1017,8 @@ impl AnyCuMcpServer {
         daemon_result(&resp)
     }
 
-    #[tool(description = "Drag between screenshot coordinates on a grounded target.")]
-    async fn drag(
+    #[tool(description = "Drag between screenshot coordinates on a grounded target. Supports `channel_pref` (e.g. 'bg_msg' on linked emulators).")]
+    pub async fn drag(
         &self,
         Parameters(p): Parameters<DragParams>,
     ) -> Result<CallToolResult, McpError> {
@@ -965,6 +1030,23 @@ impl AnyCuMcpServer {
                     to: p.to,
                     screenshot_id: ScreenshotId(p.screenshot_id),
                     steps: p.steps.unwrap_or(12),
+                    channel_pref: p.channel_pref.unwrap_or_default(),
+                },
+            })
+            .await?;
+        daemon_result(&resp)
+    }
+
+    #[tool(description = "Manage and control mobile devices & Android/iOS emulators (connect/disconnect ADB, launch_emulator, link_window, apps, open_url, press_button, swipe, orientation/fold/location/clipboard, logs/crashes/recording, and grounded batch).")]
+    pub async fn mobile(
+        &self,
+        Parameters(p): Parameters<MobileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_mobile_action(&p.action)?;
+        let resp = self
+            .call_daemon(DaemonRequest::ExecuteAction {
+                request: ActionRequest::Mobile {
+                    mobile_action: p.action,
                 },
             })
             .await?;

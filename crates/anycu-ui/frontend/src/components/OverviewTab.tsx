@@ -2,6 +2,7 @@ import { ArrowUpCircle, ChevronRight, RefreshCw, RotateCw, Shield, ShieldCheck }
 import type {
   DashboardTab,
   DetectedBrowserSummary,
+  MobileEnvironmentStatus,
   RecentActionRow,
   SystemPermissionsReport,
   UpdateApplyResult,
@@ -16,6 +17,7 @@ interface OverviewTabProps {
   privacyCurtain: boolean;
   permissions: SystemPermissionsReport;
   browsers: DetectedBrowserSummary[];
+  mobile: MobileEnvironmentStatus;
   targetsCount: number;
   recentRows: RecentActionRow[];
   updateInfo: UpdateCheckResult | null;
@@ -45,6 +47,7 @@ export function OverviewTab({
   privacyCurtain,
   permissions,
   browsers,
+  mobile,
   targetsCount,
   recentRows,
   updateInfo,
@@ -106,7 +109,7 @@ export function OverviewTab({
                   </h1>
                 </div>
                 <p className="m-0 text-[11.5px] text-[#64748b]">
-                  AX 语义树 + 隐身 Stealth CDP 双通道 · 锁屏不断流 · 防息屏保活
+                  AX 语义树 + 隐身 Stealth CDP + 手机 / ADB 模拟器 · 锁屏不断流 · 防息屏保活
                 </p>
               </div>
             </div>
@@ -145,9 +148,13 @@ export function OverviewTab({
             onClick={() => onSwitchTab("permissions")}
           />
           <MetricTile
-            title="隐身浏览器"
-            value={`${browsers.length} 个已发现`}
-            subtitle="无扩展调试直连"
+            title="浏览器与移动设备"
+            value={`${browsers.length} 浏览器 · ${mobile.devices.length} 设备`}
+            subtitle={
+              mobile.offline_emulators.length > 0
+                ? `无扩展 CDP · ${mobile.offline_emulators.length} 个待启动模拟器`
+                : "无扩展 CDP + ADB/模拟器直连"
+            }
             onClick={() => onSwitchTab("targets")}
           />
           <MetricTile

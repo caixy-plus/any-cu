@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anycu_browser::BrowserManager;
 use anycu_core::{HudEvent, PreviewFrame, Rect, TargetId};
+use anycu_mobile::MobileManager;
 use anycu_platform::{DesktopBackend, PlatformError};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
@@ -14,6 +15,9 @@ const TARGET_IDLE_PRUNE_AFTER: Duration = Duration::from_secs(25);
 const COMPACT_PREVIEW_MAX_WIDTH: u32 = 576;
 const BACKGROUND_PREVIEW_MAX_WIDTH: u32 = 480;
 const ZOOMED_PREVIEW_MAX_WIDTH: u32 = 1280;
+const UNLINKED_MOBILE_SCREENCAP_MIN_INTERVAL: Duration = Duration::from_millis(750);
+const MOBILE_LINK_CACHE_TTL: Duration = Duration::from_millis(2500);
+type MobileLinkCache = HashMap<String, (Instant, Option<(u32, u64)>)>;
 
 /// Manages on-demand GPU preview frame streaming for the floating HUD & PiP stack.
 /// Enforces `ZERO_IDLE_OVERHEAD`: when `subscribers == 0`, zero capture tasks or polling timers run (0 FPS).
@@ -147,6 +151,7 @@ impl PreviewHub {
         enabled: bool,
         desktop: Arc<dyn DesktopBackend>,
         browser: Arc<BrowserManager>,
+        mobile: Arc<MobileManager>,
         hud_tx: broadcast::Sender<HudEvent>,
     ) {
         if enabled {
@@ -154,7 +159,8 @@ impl PreviewHub {
             if let Some(t) = target {
                 self.upsert_target(t).await;
             }
-            self.ensure_task_started(desktop, browser, hud_tx).await;
+            self.ensure_task_started(desktop, browser, mobile, hud_tx)
+                .await;
         } else {
             let mut cur = self.subscribers.load(Ordering::SeqCst);
             let prev = loop {
@@ -182,11 +188,13 @@ impl PreviewHub {
         target: TargetId,
         desktop: Arc<dyn DesktopBackend>,
         browser: Arc<BrowserManager>,
+        mobile: Arc<MobileManager>,
         hud_tx: broadcast::Sender<HudEvent>,
     ) {
         self.upsert_target(target).await;
         if self.subscriber_count() > 0 {
-            self.ensure_task_started(desktop, browser, hud_tx).await;
+            self.ensure_task_started(desktop, browser, mobile, hud_tx)
+                .await;
         }
     }
 
@@ -206,6 +214,7 @@ impl PreviewHub {
         self: &Arc<Self>,
         desktop: Arc<dyn DesktopBackend>,
         browser: Arc<BrowserManager>,
+        mobile: Arc<MobileManager>,
         hud_tx: broadcast::Sender<HudEvent>,
     ) {
         let mut guard = self.task.lock().await;
@@ -230,6 +239,8 @@ impl PreviewHub {
             let mut interval = tokio::time::interval(Duration::from_millis(220));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_browser_capture: HashMap<String, Instant> = HashMap::new();
+            let mut last_mobile_capture: HashMap<String, Instant> = HashMap::new();
+            let mut mobile_link_cache: MobileLinkCache = HashMap::new();
             let mut permission_notified = false;
             let mut bg_rr_idx: usize = 0;
 
@@ -266,8 +277,11 @@ impl PreviewHub {
                     primary_is_zoomed,
                     &desktop,
                     &browser,
+                    &mobile,
                     &hud_tx,
                     &mut last_browser_capture,
+                    &mut last_mobile_capture,
+                    &mut mobile_link_cache,
                     &mut permission_notified,
                 )
                 .await;
@@ -284,8 +298,11 @@ impl PreviewHub {
                         false,
                         &desktop,
                         &browser,
+                        &mobile,
                         &hud_tx,
                         &mut last_browser_capture,
+                        &mut last_mobile_capture,
+                        &mut mobile_link_cache,
                         &mut permission_notified,
                     )
                     .await;
@@ -304,8 +321,11 @@ async fn capture_and_emit_target(
     zoomed: bool,
     desktop: &Arc<dyn DesktopBackend>,
     browser: &Arc<BrowserManager>,
+    mobile: &Arc<MobileManager>,
     hud_tx: &broadcast::Sender<HudEvent>,
     last_browser_capture: &mut HashMap<String, Instant>,
+    last_mobile_capture: &mut HashMap<String, Instant>,
+    mobile_link_cache: &mut MobileLinkCache,
     permission_notified: &mut bool,
 ) {
     let key = target.key();
@@ -351,6 +371,99 @@ async fn capture_and_emit_target(
                     let img =
                         image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg)
                             .ok()?;
+                    let thumb = img.thumbnail(tw, th);
+                    let rgba = thumb.to_rgba8();
+                    let w = rgba.width();
+                    let h = rgba.height();
+                    Some((rgba.into_raw(), w, h))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some((rgba, width, height)) = decoded {
+                    let highlight_norm = hub.highlight_for_target(&key).await;
+                    let _ = hud_tx.send(HudEvent::PreviewFrame(PreviewFrame {
+                        target: target.clone(),
+                        width,
+                        height,
+                        rgba,
+                        highlight_norm,
+                    }));
+                }
+            }
+        }
+        TargetId::MobileDevice { device_id, .. } => {
+            let cached_link = mobile_link_cache
+                .get(&key)
+                .filter(|(ts, _)| ts.elapsed() < MOBILE_LINK_CACHE_TTL)
+                .map(|(_, link)| *link);
+
+            let linked_win = match cached_link {
+                Some(link) => link,
+                None => {
+                    let windows = desktop.list_windows(None).await.unwrap_or_default();
+                    let devices = mobile.driver().list_devices().await.unwrap_or_default();
+                    let resolved = mobile
+                        .resolve_linked_window(device_id, &devices, &windows)
+                        .await
+                        .and_then(|lw| match lw.window_target {
+                            TargetId::DesktopWindow { pid, window_id, .. } => {
+                                Some((pid, window_id))
+                            }
+                            _ => None,
+                        });
+                    mobile_link_cache.insert(key.clone(), (Instant::now(), resolved));
+                    resolved
+                }
+            };
+
+            if let Some((pid, window_id)) = linked_win {
+                match desktop.capture_window_preview(pid, window_id, max_width).await {
+                    Ok(frame) => {
+                        *permission_notified = false;
+                        let highlight_norm = hub.highlight_for_target(&key).await;
+                        let _ = hud_tx.send(HudEvent::PreviewFrame(PreviewFrame {
+                            target: target.clone(),
+                            width: frame.width,
+                            height: frame.height,
+                            rgba: frame.rgba_bytes,
+                            highlight_norm,
+                        }));
+                        return;
+                    }
+                    Err(PlatformError::PermissionRequired(kind)) => {
+                        if !*permission_notified {
+                            *permission_notified = true;
+                            let _ = hud_tx.send(HudEvent::PermissionRequired {
+                                kind,
+                                action_label: "实时预览模拟器窗口".into(),
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        mobile_link_cache.remove(&key);
+                    }
+                }
+            }
+
+            if let Some(last) = last_mobile_capture.get(&key)
+                && last.elapsed() < UNLINKED_MOBILE_SCREENCAP_MIN_INTERVAL
+            {
+                return;
+            }
+            last_mobile_capture.insert(key.clone(), Instant::now());
+
+            if let Ok(png_bytes) = mobile.driver().screenshot_png(device_id).await {
+                let (tw, th) = if zoomed {
+                    (1280, 1280)
+                } else {
+                    (max_width.max(360), 720)
+                };
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let img = image::load_from_memory(&png_bytes).ok()?;
                     let thumb = img.thumbnail(tw, th);
                     let rgba = thumb.to_rgba8();
                     let w = rgba.width();
@@ -434,6 +547,7 @@ mod tests {
         let hub = Arc::new(PreviewHub::new());
         let desktop: Arc<dyn DesktopBackend> = Arc::from(anycu_platform::create_desktop_backend());
         let browser = Arc::new(BrowserManager::new());
+        let mobile = Arc::new(MobileManager::system());
         let (hud_tx, _rx) = broadcast::channel(8);
 
         hub.set_subscription(
@@ -441,6 +555,7 @@ mod tests {
             true,
             Arc::clone(&desktop),
             Arc::clone(&browser),
+            Arc::clone(&mobile),
             hud_tx.clone(),
         )
         .await;
@@ -462,9 +577,10 @@ mod tests {
             let h = Arc::clone(&hub);
             let d = Arc::clone(&desktop);
             let b = Arc::clone(&browser);
+            let m = Arc::clone(&mobile);
             let tx = hud_tx.clone();
             tasks.push(tokio::spawn(async move {
-                h.set_subscription(None, false, d, b, tx).await;
+                h.set_subscription(None, false, d, b, m, tx).await;
             }));
         }
         for t in tasks {
@@ -475,7 +591,7 @@ mod tests {
         assert_eq!(hub.highlight_for_target("win:1").await, None);
 
         // Re-subscribing after reaching zero restarts streaming cleanly.
-        hub.set_subscription(None, true, desktop, browser, hud_tx)
+        hub.set_subscription(None, true, desktop, browser, mobile, hud_tx)
             .await;
         assert_eq!(hub.subscriber_count(), 1);
         assert!(hub.is_streaming().await);

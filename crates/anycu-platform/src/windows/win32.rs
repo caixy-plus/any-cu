@@ -951,13 +951,7 @@ pub fn post_click(
 ) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
     let top_hwnd = hwnd_from_u64(hwnd_u64)?;
-    let hwnd = if window_class_name(top_hwnd).starts_with("Chrome_WidgetWin_") {
-        resolve_child_input_hwnd(top_hwnd, pt)
-    } else if let Some(render_hwnd) = find_chrome_render_hwnd(top_hwnd, Some(pt)) {
-        render_hwnd
-    } else {
-        top_hwnd
-    };
+    let hwnd = resolve_child_input_hwnd(top_hwnd, pt);
     let target_class = window_class_name(hwnd);
     let lp = screen_to_client_lparam(hwnd, pt)?;
     let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
@@ -993,13 +987,7 @@ pub fn post_drag(
 ) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
     let top_hwnd = hwnd_from_u64(hwnd_u64)?;
-    let hwnd = if window_class_name(top_hwnd).starts_with("Chrome_WidgetWin_") {
-        resolve_child_input_hwnd(top_hwnd, from)
-    } else if let Some(render_hwnd) = find_chrome_render_hwnd(top_hwnd, Some(from)) {
-        render_hwnd
-    } else {
-        top_hwnd
-    };
+    let hwnd = resolve_child_input_hwnd(top_hwnd, from);
     let target_class = window_class_name(hwnd);
     let lp_start = screen_to_client_lparam(hwnd, from)?;
     unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp_start) }

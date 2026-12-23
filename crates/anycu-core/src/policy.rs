@@ -181,8 +181,120 @@ impl AppPolicyStore {
             .unwrap_or(PermissionRule::AlwaysAllow)
     }
 
+    fn evaluate_identifier(&self, app_id: &str) -> PolicyDecision {
+        if is_hard_denied_app(app_id) {
+            return PolicyDecision::Deny {
+                reason: format!("Application '{app_id}' is hard-denied by safety policy"),
+            };
+        }
+        match self.rule_for(app_id) {
+            PermissionRule::AlwaysAllow => PolicyDecision::Allow,
+            PermissionRule::Ask => PolicyDecision::PromptUser {
+                reason: format!("Application '{app_id}' requires approval before automation"),
+            },
+            PermissionRule::Deny => PolicyDecision::Deny {
+                reason: format!("Application '{app_id}' is blocked by user policy"),
+            },
+        }
+    }
+
+    fn evaluate_target(&self, target: &TargetId) -> PolicyDecision {
+        if let TargetId::DesktopWindow { pid, .. } = target
+            && *pid == std::process::id()
+        {
+            return PolicyDecision::Deny {
+                reason: "Self-automation of the active anyCu process is hard-denied".into(),
+            };
+        }
+        self.evaluate_identifier(target.app_identifier())
+    }
+
+    fn stricter_decision(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
+        match (&a, &b) {
+            (PolicyDecision::Deny { .. }, _) => a,
+            (_, PolicyDecision::Deny { .. }) => b,
+            (PolicyDecision::PromptUser { .. }, _) => a,
+            (_, PolicyDecision::PromptUser { .. }) => b,
+            _ => PolicyDecision::Allow,
+        }
+    }
+
     pub fn evaluate(&self, req: &ActionRequest) -> PolicyDecision {
-        use crate::protocol::{BrowserTabAction, WorkspaceAction};
+        use crate::protocol::{BrowserTabAction, MobileAction, MobileBatchStep, WorkspaceAction};
+
+        if let ActionRequest::Mobile { mobile_action } = req {
+            return match mobile_action {
+                MobileAction::ListDevices => self.evaluate_identifier("mobile"),
+                MobileAction::Connect { address } | MobileAction::Disconnect { address } => {
+                    self.evaluate_identifier(address)
+                }
+                MobileAction::LaunchEmulator { name, .. } => self.evaluate_identifier(name),
+                MobileAction::LinkWindow {
+                    device_id,
+                    window_target,
+                    ..
+                } => {
+                    let dev_decision = self.evaluate_identifier(device_id);
+                    match window_target {
+                        Some(wt) => Self::stricter_decision(dev_decision, self.evaluate_target(wt)),
+                        None => dev_decision,
+                    }
+                }
+                MobileAction::LaunchApp {
+                    device_id,
+                    package_name,
+                    ..
+                }
+                | MobileAction::TerminateApp {
+                    device_id,
+                    package_name,
+                }
+                | MobileAction::ClearAppData {
+                    device_id,
+                    package_name,
+                }
+                | MobileAction::UninstallApp {
+                    device_id,
+                    package_name,
+                } => Self::stricter_decision(
+                    self.evaluate_identifier(device_id),
+                    self.evaluate_identifier(package_name),
+                ),
+                MobileAction::Batch {
+                    device_id, steps, ..
+                } => {
+                    let mut decision = self.evaluate_identifier(device_id);
+                    for step in steps {
+                        if let MobileBatchStep::LaunchApp { package_name }
+                        | MobileBatchStep::TerminateApp { package_name } = step
+                        {
+                            decision = Self::stricter_decision(
+                                decision,
+                                self.evaluate_identifier(package_name),
+                            );
+                        }
+                    }
+                    decision
+                }
+                MobileAction::ListApps { device_id }
+                | MobileAction::ForegroundApp { device_id }
+                | MobileAction::InstallApp { device_id, .. }
+                | MobileAction::OpenUrl { device_id, .. }
+                | MobileAction::PressButton { device_id, .. }
+                | MobileAction::Swipe { device_id, .. }
+                | MobileAction::GetOrientation { device_id }
+                | MobileAction::SetOrientation { device_id, .. }
+                | MobileAction::Fold { device_id, .. }
+                | MobileAction::SetLocation { device_id, .. }
+                | MobileAction::Clipboard { device_id, .. }
+                | MobileAction::GetLogs { device_id, .. }
+                | MobileAction::SaveScreenshot { device_id, .. }
+                | MobileAction::StartRecording { device_id, .. }
+                | MobileAction::StopRecording { device_id }
+                | MobileAction::ListCrashes { device_id }
+                | MobileAction::GetCrash { device_id, .. } => self.evaluate_identifier(device_id),
+            };
+        }
 
         let target = match req {
             ActionRequest::Click { target, .. }
@@ -207,30 +319,15 @@ impl AppPolicyStore {
                 | BrowserTabAction::Cdp { target, .. } => Some(target),
                 BrowserTabAction::Open { .. } | BrowserTabAction::Attach { .. } => None,
             },
-            ActionRequest::Workspace { .. } => None,
+            ActionRequest::Workspace { .. } | ActionRequest::Mobile { .. } => None,
         };
 
-        if let Some(TargetId::DesktopWindow { pid, .. }) = target
-            && *pid == std::process::id()
-        {
-            return PolicyDecision::Deny {
-                reason: "Self-automation of the active anyCu process is hard-denied".into(),
-            };
+        if let Some(t) = target {
+            return self.evaluate_target(t);
         }
 
         let app_id: &str = match req {
-            ActionRequest::Click { .. }
-            | ActionRequest::TypeText { .. }
-            | ActionRequest::SetValue { .. }
-            | ActionRequest::Paste { .. }
-            | ActionRequest::PressKey { .. }
-            | ActionRequest::Scroll { .. }
-            | ActionRequest::Select { .. }
-            | ActionRequest::Drag { .. }
-            | ActionRequest::BrowserEval { .. } => target.expect("target").app_identifier(),
-            ActionRequest::BrowserTab { .. } => {
-                target.map_or("browser", TargetId::app_identifier)
-            }
+            ActionRequest::BrowserTab { .. } => "browser",
             ActionRequest::Workspace { workspace_action } => match workspace_action {
                 WorkspaceAction::Launch { command, .. } => command
                     .trim()
@@ -241,23 +338,10 @@ impl AppPolicyStore {
                     .unwrap_or("workspace"),
                 _ => "workspace",
             },
+            _ => "anycu",
         };
 
-        if is_hard_denied_app(app_id) {
-            return PolicyDecision::Deny {
-                reason: format!("Application '{app_id}' is hard-denied by safety policy"),
-            };
-        }
-
-        match self.rule_for(app_id) {
-            PermissionRule::AlwaysAllow => PolicyDecision::Allow,
-            PermissionRule::Ask => PolicyDecision::PromptUser {
-                reason: format!("Application '{app_id}' requires approval before automation"),
-            },
-            PermissionRule::Deny => PolicyDecision::Deny {
-                reason: format!("Application '{app_id}' is blocked by user policy"),
-            },
-        }
+        self.evaluate_identifier(app_id)
     }
 }
 
@@ -406,5 +490,116 @@ mod tests {
             },
         };
         assert!(matches!(bstore.evaluate(&launch_denied), PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn mobile_policy_enforces_stricter_of_device_package_and_linked_window() {
+        use crate::protocol::{MobileAction, MobileBatchStep};
+
+        let mut store = AppPolicyStore::in_memory(PermissionRule::AlwaysAllow);
+        store.set_app_rule("com.sensitive.bank", PermissionRule::Deny);
+        store.set_app_rule("emulator-5556", PermissionRule::Ask);
+        store.set_app_rule("com.example.EmulatorHost", PermissionRule::Deny);
+
+        // Device Allow + Package Deny => Deny
+        let pkg_deny = ActionRequest::Mobile {
+            mobile_action: MobileAction::LaunchApp {
+                device_id: "emulator-5554".into(),
+                package_name: "com.sensitive.bank".into(),
+                locale: None,
+                arguments: None,
+                environment: None,
+            },
+        };
+        assert!(matches!(store.evaluate(&pkg_deny), PolicyDecision::Deny { .. }));
+
+        // Device Ask + Package Allow => PromptUser
+        let dev_ask = ActionRequest::Mobile {
+            mobile_action: MobileAction::TerminateApp {
+                device_id: "emulator-5556".into(),
+                package_name: "com.android.settings".into(),
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&dev_ask),
+            PolicyDecision::PromptUser { .. }
+        ));
+
+        // Device Ask + Package Deny => Deny (Deny > Ask)
+        let deny_beats_ask = ActionRequest::Mobile {
+            mobile_action: MobileAction::UninstallApp {
+                device_id: "emulator-5556".into(),
+                package_name: "com.sensitive.bank".into(),
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&deny_beats_ask),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // LinkWindow checks both device_id and window_target (including hard-denied & self-PID)
+        let link_hard_denied = ActionRequest::Mobile {
+            mobile_action: MobileAction::LinkWindow {
+                device_id: "emulator-5554".into(),
+                window_target: Some(TargetId::DesktopWindow {
+                    app_id: "com.1password.1password".into(),
+                    pid: 99999,
+                    window_id: 1,
+                }),
+                viewport: None,
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&link_hard_denied),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let link_self_pid = ActionRequest::Mobile {
+            mobile_action: MobileAction::LinkWindow {
+                device_id: "emulator-5554".into(),
+                window_target: Some(TargetId::DesktopWindow {
+                    app_id: "com.example.Normal".into(),
+                    pid: std::process::id(),
+                    window_id: 1,
+                }),
+                viewport: None,
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&link_self_pid),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let link_policy_denied_win = ActionRequest::Mobile {
+            mobile_action: MobileAction::LinkWindow {
+                device_id: "emulator-5554".into(),
+                window_target: Some(TargetId::DesktopWindow {
+                    app_id: "com.example.EmulatorHost".into(),
+                    pid: 4242,
+                    window_id: 7,
+                }),
+                viewport: None,
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&link_policy_denied_win),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Batch also evaluates package_name steps
+        let batch_denied = ActionRequest::Mobile {
+            mobile_action: MobileAction::Batch {
+                device_id: "emulator-5554".into(),
+                steps: vec![MobileBatchStep::LaunchApp {
+                    package_name: "com.sensitive.bank".into(),
+                }],
+                stop_on_error: None,
+                observe_after: None,
+            },
+        };
+        assert!(matches!(
+            store.evaluate(&batch_denied),
+            PolicyDecision::Deny { .. }
+        ));
     }
 }

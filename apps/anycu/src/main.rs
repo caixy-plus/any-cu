@@ -7,9 +7,9 @@ use anycu_core::{DaemonRequest, DaemonResponse};
 #[cfg(target_os = "macos")]
 use anycu_core::PermissionKind;
 use anycu_daemon::{
-    AnyCuEngine, AuditEntry, acquire_single_instance_lock, bind_ipc_listener,
-    default_audit_log_path, default_ipc_socket_path, read_recent_audit_entries, send_ipc_request,
-    serve_ipc_listener,
+    AnyCuEngine, AuditEntry, acquire_single_instance_lock, acquire_single_instance_lock_with_wait,
+    bind_ipc_listener_with_retry, default_audit_log_path, default_ipc_socket_path,
+    read_recent_audit_entries, relaunch_lock_wait_timeout, send_ipc_request, serve_ipc_listener,
 };
 use anycu_ui::{McpClientKind, render_mcp_config_json};
 use clap::{Parser, Subcommand};
@@ -96,7 +96,6 @@ fn main() {
     #[cfg(target_os = "windows")]
     anycu_platform::windows::win32::ensure_per_monitor_v2_dpi_awareness();
     let cli = Cli::parse();
-    anycu_daemon::updater::cleanup_stale_old_binary();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -115,7 +114,7 @@ fn main() {
             }
         }
         Some(Commands::Daemon { headless: _ }) => {
-            let _instance_guard = match acquire_single_instance_lock() {
+            let _instance_guard = match acquire_startup_instance_lock(false) {
                 Ok(Some(g)) => g,
                 Ok(None) => {
                     tracing::info!("anyCu is already running; reusing existing instance");
@@ -127,10 +126,16 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            anycu_daemon::updater::cleanup_stale_old_binary();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async {
                 let engine = AnyCuEngine::new_default();
-                let listener = match bind_ipc_listener(None).await {
+                let listener = match bind_ipc_listener_with_retry(
+                    None,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+                {
                     Ok(l) => l,
                     Err(e) => {
                         eprintln!("anycu daemon bind error: {e}");
@@ -153,15 +158,59 @@ fn main() {
     }
 }
 
+fn acquire_startup_instance_lock(
+    open_dashboard: bool,
+) -> Result<Option<anycu_daemon::SingleInstanceGuard>, anycu_daemon::IpcError> {
+    let relaunch_wait = relaunch_lock_wait_timeout();
+    if !relaunch_wait.is_zero() {
+        if let Some(guard) = acquire_single_instance_lock_with_wait(relaunch_wait)? {
+            return Ok(Some(guard));
+        }
+        if open_dashboard && let Ok(rt) = tokio::runtime::Runtime::new() {
+            let _ = rt.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    send_ipc_request(None, &DaemonRequest::ShowDashboard),
+                )
+                .await
+            });
+        }
+        return Ok(None);
+    }
+
+    if let Some(guard) = acquire_single_instance_lock()? {
+        return Ok(Some(guard));
+    }
+
+    let req = if open_dashboard {
+        DaemonRequest::ShowDashboard
+    } else {
+        DaemonRequest::Ping
+    };
+    let ipc_alive = tokio::runtime::Runtime::new().ok().is_some_and(|rt| {
+        let probe_res = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                send_ipc_request(None, &req),
+            )
+            .await
+        });
+        matches!(
+            probe_res,
+            Ok(Ok(DaemonResponse::Ack { .. } | DaemonResponse::Pong { .. }))
+        )
+    });
+    let legacy_win_update = anycu_daemon::updater::stale_old_binary_exists();
+    if !ipc_alive || legacy_win_update {
+        return acquire_single_instance_lock_with_wait(std::time::Duration::from_secs(3));
+    }
+    Ok(None)
+}
+
 fn run_gui_with_daemon(open_dashboard: bool) {
-    let _instance_guard = match acquire_single_instance_lock() {
+    let _instance_guard = match acquire_startup_instance_lock(open_dashboard) {
         Ok(Some(g)) => g,
         Ok(None) => {
-            if open_dashboard
-                && let Ok(rt) = tokio::runtime::Runtime::new()
-            {
-                let _ = rt.block_on(send_ipc_request(None, &DaemonRequest::ShowDashboard));
-            }
             tracing::info!("anyCu is already running; reusing existing instance");
             eprintln!("anyCu is already running; reusing existing instance");
             return;
@@ -171,9 +220,13 @@ fn run_gui_with_daemon(open_dashboard: bool) {
             std::process::exit(1);
         }
     };
+    anycu_daemon::updater::cleanup_stale_old_binary();
 
     let rt = tokio::runtime::Runtime::new().expect("daemon tokio runtime");
-    let listener = match rt.block_on(bind_ipc_listener(None)) {
+    let listener = match rt.block_on(bind_ipc_listener_with_retry(
+        None,
+        std::time::Duration::from_secs(3),
+    )) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("failed to bind IPC listener: {e}");
@@ -481,6 +534,104 @@ fn run_doctor() {
                 .as_deref()
                 .unwrap_or("stealth --remote-debugging-pipe ready");
             println!("  - {} ({}) [{}]", b.name, b.executable.display(), ws);
+        }
+    }
+
+    println!("\nMobile / ADB / Emulators:");
+    let mobile_probe = rt.block_on(async {
+        let mgr = anycu_mobile::MobileManager::system();
+        let env = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            mgr.discover_environment(&[]),
+        )
+        .await
+        .ok()?;
+        let adb_ver = if let Some(ref adb) = env.adb_path {
+            use anycu_mobile::CommandRunner as _;
+            let runner = anycu_mobile::TokioCommandRunner::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                runner.run(adb, &["version"], std::time::Duration::from_secs(2)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|out| {
+                out.stdout_lossy()
+                    .lines()
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        } else {
+            None
+        };
+        Some((env, adb_ver))
+    });
+    match mobile_probe {
+        None => {
+            println!("  (mobile environment probe timed out)");
+        }
+        Some((env, adb_ver)) => {
+            match (&env.adb_path, &adb_ver) {
+                (Some(path), Some(ver)) => println!("  ADB             : {path} ({ver})"),
+                (Some(path), None) => println!("  ADB             : {path} (version unavailable)"),
+                (None, _) => println!("  ADB             : not found (install Android platform-tools or set ANYCU_ADB_PATH)"),
+            }
+            println!(
+                "  Emulator CLI    : {}",
+                env.emulator_path
+                    .as_deref()
+                    .unwrap_or("not found (optional; set ANYCU_EMULATOR_PATH or ANDROID_HOME)")
+            );
+            #[cfg(target_os = "macos")]
+            println!(
+                "  iOS simctl      : {}",
+                if env.simctl_available {
+                    "available (Xcode Command Line Tools)"
+                } else {
+                    "unavailable"
+                }
+            );
+            if env.devices.is_empty() {
+                println!("  Devices         : (none connected)");
+            } else {
+                println!("  Devices ({}):", env.devices.len());
+                for d in &env.devices {
+                    let size = d
+                        .screen_size
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .unwrap_or_else(|| "-".into());
+                    let os = if d.os_version.is_empty() {
+                        "-"
+                    } else {
+                        d.os_version.as_str()
+                    };
+                    println!(
+                        "    - {} ({}) [{} / {:?} / state={} / os={} / {}]",
+                        d.device_id,
+                        d.name,
+                        d.platform.as_str(),
+                        d.device_type,
+                        d.state,
+                        os,
+                        size
+                    );
+                }
+            }
+            if env.offline_emulators.is_empty() {
+                println!("  Offline AVDs    : (none)");
+            } else {
+                println!("  Offline AVDs ({}):", env.offline_emulators.len());
+                for e in &env.offline_emulators {
+                    println!(
+                        "    - {} [{} / {:?}]",
+                        e.name,
+                        e.platform.as_str(),
+                        e.emulator_kind
+                    );
+                }
+            }
         }
     }
 

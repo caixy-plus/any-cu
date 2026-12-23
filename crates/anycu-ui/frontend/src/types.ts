@@ -1,12 +1,41 @@
 export type DashboardTab = "overview" | "permissions" | "targets" | "mcp";
-export type TargetFilter = "all" | "browser" | "desktop";
+export type TargetFilter = "all" | "browser" | "desktop" | "mobile";
 
 export type PermissionKind =
   | "accessibility"
   | "screen_recording"
   | "chrome_remote_debugging";
 
-export type ChannelKind = "dom" | "ax" | "uia" | "at_spi" | "bg_msg" | "isolated";
+export type ChannelKind =
+  | "dom"
+  | "ax"
+  | "uia"
+  | "at_spi"
+  | "bg_msg"
+  | "isolated"
+  | "adb"
+  | "mobile";
+
+export type MobilePlatform = "android" | "ios";
+export type MobileDeviceType = "emulator" | "simulator" | "real";
+export type EmulatorKind =
+  | "android_studio_avd"
+  | "mumu"
+  | "ld_player"
+  | "blue_stacks"
+  | "nox"
+  | "genymotion"
+  | "scrcpy"
+  | "wsa"
+  | "ios_simulator"
+  | "unknown";
+
+export type McpClientId =
+  | "antigravity"
+  | "claude"
+  | "cursor"
+  | "codex"
+  | "opencode";
 
 export type HudStateKind =
   | "idle"
@@ -38,7 +67,52 @@ export type TargetId =
       kind: "workspace_window";
       workspace_id: string;
       window_id: number;
+    }
+  | {
+      kind: "mobile_device";
+      device_id: string;
+      platform: MobilePlatform;
     };
+
+export interface LinkedEmulatorWindow {
+  window_target: TargetId;
+  emulator_kind: EmulatorKind;
+  window_bounds: Rect;
+  viewport_rect: Rect;
+  calibrated: boolean;
+}
+
+export interface MobileDeviceInfo {
+  device_id: string;
+  name: string;
+  platform: MobilePlatform;
+  device_type: MobileDeviceType;
+  os_version: string;
+  state: string;
+  screen_size: [number, number] | null;
+  linked_window: LinkedEmulatorWindow | null;
+}
+
+export interface OfflineEmulatorProfile {
+  name: string;
+  platform: MobilePlatform;
+  emulator_kind: EmulatorKind;
+}
+
+export interface MobileEnvironmentStatus {
+  adb_path: string | null;
+  emulator_path: string | null;
+  simctl_available: boolean;
+  devices: MobileDeviceInfo[];
+  offline_emulators: OfflineEmulatorProfile[];
+}
+
+export interface MobileUiActionResult {
+  ok: boolean;
+  detail: string;
+  targets: TargetSummary[];
+  mobile: MobileEnvironmentStatus;
+}
 
 export interface TargetSummary {
   target: TargetId;
@@ -99,6 +173,7 @@ export interface BootstrapState {
   summary: string;
   permissions: SystemPermissionsReport;
   browsers: DetectedBrowserSummary[];
+  mobile: MobileEnvironmentStatus;
   mcp_config_json: string;
   hud: HudSnapshot;
 }
@@ -119,6 +194,7 @@ export interface BrowserActionResult {
 export interface TargetsPayload {
   targets: TargetSummary[];
   browsers: DetectedBrowserSummary[];
+  mobile: MobileEnvironmentStatus;
 }
 
 export interface PreviewFramePayload {
@@ -166,6 +242,10 @@ export function channelBadge(channel: ChannelKind | null | undefined): string {
       return "MSG";
     case "isolated":
       return "ISO";
+    case "adb":
+      return "ADB";
+    case "mobile":
+      return "MOBILE";
     default:
       return "ZERO";
   }
@@ -188,6 +268,9 @@ export function targetKey(t: TargetId): string {
   }
   if (t.kind === "browser_tab") {
     return `browser:${t.browser_id}:${t.tab_id}`;
+  }
+  if (t.kind === "mobile_device") {
+    return `mobile:${t.platform}:${t.device_id}`;
   }
   return `workspace:${t.workspace_id}:${t.window_id}`;
 }
