@@ -2,7 +2,133 @@
 //! fusion & deduplication, UIPI Mandatory Integrity evaluation, Child Session vs CreateDesktopW
 //! routing, IddCx virtual display matching, and manifest rendering). Tested on every OS.
 
-use anycu_core::Rect;
+use anycu_core::{ActionChannelPreference, Rect};
+
+/// Semantic nesting budget for UIA observation (pure anonymous layout wrappers do not consume it).
+pub const MAX_UIA_DEPTH: usize = 32;
+/// Hard raw UIA traversal depth ceiling preventing stack overflow on pathological trees/cycles.
+pub const MAX_UIA_RAW_DEPTH: usize = 64;
+/// Node budget for the single-RPC cached UIA subtree fast path.
+pub const MAX_UIA_NODES: usize = 3000;
+/// Node budget for the per-node COM RPC `ControlViewWalker` fallback path.
+pub const MAX_UIA_WALKER_NODES: usize = 1500;
+/// Maximum raw ancestor steps inspected during UIA coordinate hit-testing (`Text -> Span -> Button`).
+pub const MAX_UIA_HIT_TEST_ANCESTORS: usize = 8;
+
+/// Returns `true` for anonymous, non-interactive layout wrapper nodes that can be traversed
+/// without consuming semantic depth or `MAX_UIA_NODES` budget (child `backend_key` paths remain exact).
+pub fn is_passthrough_uia_wrapper(
+    raw_depth: usize,
+    role: &str,
+    name: Option<&str>,
+    value: Option<&str>,
+    identifier: Option<&str>,
+    focused: bool,
+    actions: &[String],
+) -> bool {
+    raw_depth > 0
+        && matches!(role, "Pane" | "Control" | "Group")
+        && name.is_none()
+        && value.is_none()
+        && identifier.is_none()
+        && !focused
+        && actions.is_empty()
+}
+
+/// Action to invoke for a Win32 UIA `ExpandCollapseState` integer value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiaExpandAction {
+    Expand,
+    Collapse,
+    Skip,
+}
+
+/// Maps Win32 `ExpandCollapseState` (`0=Collapsed, 1=Expanded, 2=PartiallyExpanded, 3=LeafNode`).
+pub fn uia_expand_collapse_action(state: i32) -> UiaExpandAction {
+    match state {
+        0 => UiaExpandAction::Expand,
+        1 | 2 => UiaExpandAction::Collapse,
+        _ => UiaExpandAction::Skip,
+    }
+}
+
+/// Resolved click execution strategy for Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsClickRoute {
+    Auto,
+    UiaOnly,
+    BgMsgOnly,
+    UnsupportedSkylight,
+}
+
+pub fn resolve_windows_click_route(pref: ActionChannelPreference) -> WindowsClickRoute {
+    match pref {
+        ActionChannelPreference::Auto => WindowsClickRoute::Auto,
+        ActionChannelPreference::Public => WindowsClickRoute::UiaOnly,
+        ActionChannelPreference::BgMsg => WindowsClickRoute::BgMsgOnly,
+        ActionChannelPreference::Skylight => WindowsClickRoute::UnsupportedSkylight,
+    }
+}
+
+pub fn format_uia_click_delivery_note(pattern: &str, hit_test: bool) -> String {
+    if hit_test {
+        format!("delivered via UIA hit-test {pattern}")
+    } else {
+        format!("delivered via UIA {pattern}")
+    }
+}
+
+pub fn format_win32_bg_note(
+    base: &str,
+    target_class: Option<&str>,
+    verified: bool,
+    visual_checked: bool,
+) -> String {
+    let mut note = match target_class.filter(|s| !s.is_empty()) {
+        Some(cls) => format!("{base} -> {cls}"),
+        None => base.to_string(),
+    };
+    if !verified {
+        if visual_checked {
+            note.push_str(" (no visual diff detected; target may have ignored background PostMessageW)");
+        } else {
+            note.push_str(" (unverified enqueue: capture unavailable or locked)");
+        }
+    }
+    note
+}
+
+pub fn format_win32_bg_click_note(
+    target_class: &str,
+    is_popup: bool,
+    locked: bool,
+    verified: bool,
+    visual_checked: bool,
+    uia_reason: Option<&str>,
+) -> String {
+    let mode = match (is_popup, locked) {
+        (true, _) => "to same-app popup window",
+        (false, true) => "(lock-safe)",
+        (false, false) => "(cursor-safe)",
+    };
+    let cls = if target_class.is_empty() {
+        "HWND"
+    } else {
+        target_class
+    };
+    let mut note = format!("delivered via PostMessageW -> {cls} {mode}");
+    if let Some(reason) = uia_reason.filter(|s| !s.is_empty()) {
+        note.push_str(&format!("; UIA fallback: {reason}"));
+    }
+    if !verified {
+        if visual_checked {
+            note.push_str("; no visual diff detected, target may have ignored background PostMessageW");
+        } else {
+            note.push_str("; unverified enqueue (capture unavailable or locked)");
+        }
+    }
+    note
+}
 
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
@@ -938,5 +1064,84 @@ mod tests {
                 "expected format {unsupported:#x} to be Unsupported"
             );
         }
+    }
+
+    #[test]
+    fn uia_wrapper_passthrough_and_budgets_support_deep_webview2_trees() {
+        const {
+            assert!(MAX_UIA_DEPTH >= 24);
+            assert!(MAX_UIA_RAW_DEPTH > MAX_UIA_DEPTH);
+            assert!(MAX_UIA_NODES >= 2400);
+            assert!(MAX_UIA_HIT_TEST_ANCESTORS >= 8);
+        }
+        assert!(!is_passthrough_uia_wrapper(0, "Pane", None, None, None, false, &[]));
+        assert!(is_passthrough_uia_wrapper(1, "Pane", None, None, None, false, &[]));
+        assert!(is_passthrough_uia_wrapper(5, "Control", None, None, None, false, &[]));
+        assert!(is_passthrough_uia_wrapper(9, "Group", None, None, None, false, &[]));
+        assert!(!is_passthrough_uia_wrapper(3, "Pane", Some("Web 内容"), None, None, false, &[]));
+        assert!(!is_passthrough_uia_wrapper(3, "Control", None, None, Some("app"), false, &[]));
+        assert!(!is_passthrough_uia_wrapper(3, "Pane", None, Some("v"), None, false, &[]));
+        assert!(!is_passthrough_uia_wrapper(3, "Pane", None, None, None, true, &[]));
+        assert!(!is_passthrough_uia_wrapper(
+            3,
+            "Pane",
+            None,
+            None,
+            None,
+            false,
+            &["Invoke".into()]
+        ));
+        assert!(!is_passthrough_uia_wrapper(3, "Button", None, None, None, false, &[]));
+        assert!(!is_passthrough_uia_wrapper(3, "Edit", None, None, None, false, &[]));
+    }
+
+    #[test]
+    fn uia_expand_collapse_and_click_route_and_notes_match_contract() {
+        assert_eq!(uia_expand_collapse_action(0), UiaExpandAction::Expand);
+        assert_eq!(uia_expand_collapse_action(1), UiaExpandAction::Collapse);
+        assert_eq!(uia_expand_collapse_action(2), UiaExpandAction::Collapse);
+        assert_eq!(uia_expand_collapse_action(3), UiaExpandAction::Skip);
+        assert_eq!(uia_expand_collapse_action(-1), UiaExpandAction::Skip);
+
+        assert_eq!(
+            resolve_windows_click_route(ActionChannelPreference::Auto),
+            WindowsClickRoute::Auto
+        );
+        assert_eq!(
+            resolve_windows_click_route(ActionChannelPreference::Public),
+            WindowsClickRoute::UiaOnly
+        );
+        assert_eq!(
+            resolve_windows_click_route(ActionChannelPreference::BgMsg),
+            WindowsClickRoute::BgMsgOnly
+        );
+        assert_eq!(
+            resolve_windows_click_route(ActionChannelPreference::Skylight),
+            WindowsClickRoute::UnsupportedSkylight
+        );
+
+        assert_eq!(
+            format_uia_click_delivery_note("ExpandCollapsePattern(Expand)", false),
+            "delivered via UIA ExpandCollapsePattern(Expand)"
+        );
+        assert_eq!(
+            format_uia_click_delivery_note("SelectionItemPattern", true),
+            "delivered via UIA hit-test SelectionItemPattern"
+        );
+        let note = format_win32_bg_click_note(
+            "Chrome_RenderWidgetHostHWND",
+            false,
+            false,
+            false,
+            true,
+            Some("UIA node vanished"),
+        );
+        assert!(note.contains("Chrome_RenderWidgetHostHWND"));
+        assert!(note.contains("UIA fallback: UIA node vanished"));
+        assert!(note.contains("no visual diff detected"));
+        let ok_note = format_win32_bg_note("delivered via PostMessageW", Some("Tao"), true, true);
+        assert_eq!(ok_note, "delivered via PostMessageW -> Tao");
+        let unverified_note = format_win32_bg_note("delivered via PostMessageW", Some("Tao"), false, false);
+        assert!(unverified_note.contains("unverified enqueue"));
     }
 }

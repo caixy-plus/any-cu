@@ -7,12 +7,14 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    CUIAutomation, ExpandCollapseState_LeafNode, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_NamePropertyId, UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
     UIA_ValuePatternId,
@@ -21,10 +23,11 @@ use windows::core::{BSTR, Interface};
 
 use crate::PlatformError;
 use crate::windows::win32::hwnd_from_u64;
-use crate::windows_logic::parse_uia_path;
-
-const MAX_UIA_DEPTH: usize = 12;
-const MAX_UIA_NODES: usize = 1200;
+use crate::windows_logic::{
+    MAX_UIA_DEPTH, MAX_UIA_HIT_TEST_ANCESTORS, MAX_UIA_NODES, MAX_UIA_RAW_DEPTH,
+    MAX_UIA_WALKER_NODES, UiaExpandAction, is_passthrough_uia_wrapper, parse_uia_path,
+    uia_expand_collapse_action,
+};
 
 struct ComGuard(bool);
 
@@ -58,9 +61,11 @@ fn build_subtree_cache_request(uia: &IUIAutomation) -> Result<IUIAutomationCache
         let _ = req.AddProperty(UIA_IsEnabledPropertyId);
         let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
         let _ = req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+        let _ = req.AddProperty(UIA_ExpandCollapseExpandCollapseStatePropertyId);
         let _ = req.AddPattern(UIA_InvokePatternId);
         let _ = req.AddPattern(UIA_ValuePatternId);
         let _ = req.AddPattern(UIA_TogglePatternId);
+        let _ = req.AddPattern(UIA_ExpandCollapsePatternId);
         let _ = req.AddPattern(UIA_SelectionItemPatternId);
         let _ = req.SetTreeScope(TreeScope_Subtree);
         if let Ok(cond) = uia.ControlViewCondition() {
@@ -92,18 +97,20 @@ fn control_type_name(id: i32) -> &'static str {
         50020 => "Text",
         50021 => "ToolBar",
         50025 => "Tree",
+        50026 => "Group",
         50032 => "Window",
         50033 => "Pane",
         _ => "Control",
     }
 }
 
-fn build_cached_uia_node(
+fn collect_cached_uia_nodes(
     elem: &IUIAutomationElement,
     path: &str,
-    depth: usize,
+    semantic_depth: usize,
+    raw_depth: usize,
     counter: &mut usize,
-) -> UiNode {
+) -> Vec<UiNode> {
     let role_id = unsafe { elem.CachedControlType() }.map(|c| c.0).unwrap_or(0);
     let role = control_type_name(role_id).to_string();
     let name = unsafe { elem.CachedName() }
@@ -114,25 +121,11 @@ fn build_cached_uia_node(
         .ok()
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
-    let enabled = unsafe { elem.CachedIsEnabled() }
-        .map(|b| b.as_bool())
-        .unwrap_or(true);
     let focused = unsafe { elem.CachedHasKeyboardFocus() }
         .map(|b| b.as_bool())
         .unwrap_or(false);
-    let bounds = unsafe { elem.CachedBoundingRectangle() }.ok().map(|r| Rect {
-        x: r.left as f64,
-        y: r.top as f64,
-        width: (r.right - r.left).max(0) as f64,
-        height: (r.bottom - r.top).max(0) as f64,
-    });
     let vp_opt =
         unsafe { elem.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok();
-    let value = vp_opt
-        .as_ref()
-        .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
-        .map(|v| v.to_string())
-        .filter(|s| !s.is_empty());
 
     let mut actions = Vec::new();
     if unsafe { elem.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.is_ok()
@@ -142,6 +135,12 @@ fn build_cached_uia_node(
     if unsafe { elem.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }.is_ok()
     {
         actions.push("Toggle".into());
+    }
+    if let Ok(ec) = unsafe {
+        elem.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    } && unsafe { ec.CachedExpandCollapseState() }.ok() != Some(ExpandCollapseState_LeafNode)
+    {
+        actions.push("ExpandCollapse".into());
     }
     if unsafe {
         elem.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -154,11 +153,62 @@ fn build_cached_uia_node(
         actions.push("SetValue".into());
     }
 
+    if is_passthrough_uia_wrapper(
+        raw_depth,
+        &role,
+        name.as_deref(),
+        None,
+        identifier.as_deref(),
+        focused,
+        &actions,
+    ) {
+        let mut promoted = Vec::new();
+        if semantic_depth < MAX_UIA_DEPTH
+            && raw_depth < MAX_UIA_RAW_DEPTH
+            && *counter < MAX_UIA_NODES
+            && let Ok(arr) = unsafe { elem.GetCachedChildren() }
+            && let Ok(len) = unsafe { arr.Length() }
+        {
+            for idx in 0..len {
+                if *counter >= MAX_UIA_NODES {
+                    break;
+                }
+                if let Ok(child) = unsafe { arr.GetElement(idx) } {
+                    let child_path = format!("{path}.{idx}");
+                    promoted.extend(collect_cached_uia_nodes(
+                        &child,
+                        &child_path,
+                        semantic_depth,
+                        raw_depth + 1,
+                        counter,
+                    ));
+                }
+            }
+        }
+        return promoted;
+    }
+
+    let enabled = unsafe { elem.CachedIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let bounds = unsafe { elem.CachedBoundingRectangle() }.ok().map(|r| Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left).max(0) as f64,
+        height: (r.bottom - r.top).max(0) as f64,
+    });
+    let value = vp_opt
+        .as_ref()
+        .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
+        .map(|v| v.to_string())
+        .filter(|s| !s.is_empty());
+
     let ref_id = format!("e{}", *counter);
     *counter += 1;
 
     let mut children = Vec::new();
-    if depth < MAX_UIA_DEPTH
+    if semantic_depth < MAX_UIA_DEPTH
+        && raw_depth < MAX_UIA_RAW_DEPTH
         && *counter < MAX_UIA_NODES
         && let Ok(arr) = unsafe { elem.GetCachedChildren() }
         && let Ok(len) = unsafe { arr.Length() }
@@ -169,12 +219,18 @@ fn build_cached_uia_node(
             }
             if let Ok(child) = unsafe { arr.GetElement(idx) } {
                 let child_path = format!("{path}.{idx}");
-                children.push(build_cached_uia_node(&child, &child_path, depth + 1, counter));
+                children.extend(collect_cached_uia_nodes(
+                    &child,
+                    &child_path,
+                    semantic_depth + 1,
+                    raw_depth + 1,
+                    counter,
+                ));
             }
         }
     }
 
-    UiNode {
+    vec![UiNode {
         ref_id,
         role,
         name,
@@ -190,16 +246,17 @@ fn build_cached_uia_node(
         actions,
         children,
         backend_key: Some(path.to_string()),
-    }
+    }]
 }
 
-fn build_walker_fallback_node(
+fn collect_walker_fallback_nodes(
     elem: &IUIAutomationElement,
     walker: &IUIAutomationTreeWalker,
     path: &str,
-    depth: usize,
+    semantic_depth: usize,
+    raw_depth: usize,
     counter: &mut usize,
-) -> UiNode {
+) -> Vec<UiNode> {
     let role_id = unsafe { elem.CurrentControlType() }.map(|c| c.0).unwrap_or(0);
     let role = control_type_name(role_id).to_string();
     let name = unsafe { elem.CurrentName() }
@@ -210,51 +267,110 @@ fn build_walker_fallback_node(
         .ok()
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
-    let enabled = unsafe { elem.CurrentIsEnabled() }
-        .map(|b| b.as_bool())
-        .unwrap_or(true);
     let focused = unsafe { elem.CurrentHasKeyboardFocus() }
         .map(|b| b.as_bool())
         .unwrap_or(false);
-    let bounds = unsafe { elem.CurrentBoundingRectangle() }.ok().map(|r| Rect {
-        x: r.left as f64,
-        y: r.top as f64,
-        width: (r.right - r.left).max(0) as f64,
-        height: (r.bottom - r.top).max(0) as f64,
-    });
-    let value = unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-        .ok()
-        .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
-        .map(|v| v.to_string())
-        .filter(|s| !s.is_empty());
+    let vp_opt =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok();
 
     let mut actions = Vec::new();
     if unsafe { elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.is_ok()
     {
         actions.push("Invoke".into());
     }
-    if unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.is_ok()
+    if unsafe { elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }.is_ok()
     {
+        actions.push("Toggle".into());
+    }
+    if let Ok(ec) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    } && unsafe { ec.CurrentExpandCollapseState() }.ok() != Some(ExpandCollapseState_LeafNode)
+    {
+        actions.push("ExpandCollapse".into());
+    }
+    if unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    }
+    .is_ok()
+    {
+        actions.push("Select".into());
+    }
+    if vp_opt.is_some() {
         actions.push("SetValue".into());
     }
+
+    if is_passthrough_uia_wrapper(
+        raw_depth,
+        &role,
+        name.as_deref(),
+        None,
+        identifier.as_deref(),
+        focused,
+        &actions,
+    ) {
+        let mut promoted = Vec::new();
+        if semantic_depth < MAX_UIA_DEPTH
+            && raw_depth < MAX_UIA_RAW_DEPTH
+            && *counter < MAX_UIA_WALKER_NODES
+        {
+            let mut child_opt = unsafe { walker.GetFirstChildElement(elem) }.ok();
+            let mut idx = 0usize;
+            while let Some(child) = child_opt {
+                if *counter >= MAX_UIA_WALKER_NODES {
+                    break;
+                }
+                let child_path = format!("{path}.{idx}");
+                promoted.extend(collect_walker_fallback_nodes(
+                    &child,
+                    walker,
+                    &child_path,
+                    semantic_depth,
+                    raw_depth + 1,
+                    counter,
+                ));
+                child_opt = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+                idx += 1;
+            }
+        }
+        return promoted;
+    }
+
+    let enabled = unsafe { elem.CurrentIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let bounds = unsafe { elem.CurrentBoundingRectangle() }.ok().map(|r| Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left).max(0) as f64,
+        height: (r.bottom - r.top).max(0) as f64,
+    });
+    let value = vp_opt
+        .as_ref()
+        .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
+        .map(|v| v.to_string())
+        .filter(|s| !s.is_empty());
 
     let ref_id = format!("e{}", *counter);
     *counter += 1;
 
     let mut children = Vec::new();
-    if depth < MAX_UIA_DEPTH && *counter < MAX_UIA_NODES {
+    if semantic_depth < MAX_UIA_DEPTH
+        && raw_depth < MAX_UIA_RAW_DEPTH
+        && *counter < MAX_UIA_WALKER_NODES
+    {
         let mut child_opt = unsafe { walker.GetFirstChildElement(elem) }.ok();
         let mut idx = 0usize;
         while let Some(child) = child_opt {
-            if *counter >= MAX_UIA_NODES {
+            if *counter >= MAX_UIA_WALKER_NODES {
                 break;
             }
             let child_path = format!("{path}.{idx}");
-            children.push(build_walker_fallback_node(
+            children.extend(collect_walker_fallback_nodes(
                 &child,
                 walker,
                 &child_path,
-                depth + 1,
+                semantic_depth + 1,
+                raw_depth + 1,
                 counter,
             ));
             child_opt = unsafe { walker.GetNextSiblingElement(&child) }.ok();
@@ -262,7 +378,7 @@ fn build_walker_fallback_node(
         }
     }
 
-    UiNode {
+    vec![UiNode {
         ref_id,
         role,
         name,
@@ -278,7 +394,7 @@ fn build_walker_fallback_node(
         actions,
         children,
         backend_key: Some(path.to_string()),
-    }
+    }]
 }
 
 pub fn observe_uia_tree(hwnd_u64: u64) -> Result<UiTree, PlatformError> {
@@ -294,11 +410,11 @@ pub fn observe_uia_tree(hwnd_u64: u64) -> Result<UiTree, PlatformError> {
             .map(|s| s.to_string())
             .unwrap_or_default();
         let mut counter = 1usize;
-        let root = build_cached_uia_node(&cached_root, "r", 0, &mut counter);
+        let roots = collect_cached_uia_nodes(&cached_root, "r", 0, 0, &mut counter);
         return Ok(UiTree {
             title,
             url: None,
-            roots: vec![root],
+            roots,
         });
     }
 
@@ -311,11 +427,11 @@ pub fn observe_uia_tree(hwnd_u64: u64) -> Result<UiTree, PlatformError> {
         .map(|s| s.to_string())
         .unwrap_or_default();
     let mut counter = 1usize;
-    let root = build_walker_fallback_node(&root_elem, &walker, "r", 0, &mut counter);
+    let roots = collect_walker_fallback_nodes(&root_elem, &walker, "r", 0, 0, &mut counter);
     Ok(UiTree {
         title,
         url: None,
-        roots: vec![root],
+        roots,
     })
 }
 
@@ -351,40 +467,112 @@ pub enum UiaActionKind<'a> {
     Select(&'a str),
 }
 
-fn try_invoke_or_toggle(elem: &IUIAutomationElement) -> Result<(), PlatformError> {
-    if let Ok(inv) =
-        unsafe { elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-    {
-        return unsafe { inv.Invoke() }
-            .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()));
+fn get_pattern<T: Interface>(
+    elem: &IUIAutomationElement,
+    pattern_id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
+    use_cache: bool,
+) -> Option<T> {
+    if use_cache {
+        unsafe { elem.GetCachedPatternAs::<T>(pattern_id) }.ok()
+    } else {
+        unsafe { elem.GetCurrentPatternAs::<T>(pattern_id) }.ok()
     }
-    if let Ok(tog) =
-        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+}
+
+/// Attempts semantic click via `InvokePattern`, `TogglePattern`, `ExpandCollapsePattern`, or
+/// `SelectionItemPattern`, returning the exact pattern name delivered.
+fn try_uia_click_with_mode(
+    elem: &IUIAutomationElement,
+    use_cache: bool,
+) -> Result<&'static str, PlatformError> {
+    if let Some(inv) =
+        get_pattern::<IUIAutomationInvokePattern>(elem, UIA_InvokePatternId, use_cache)
     {
-        return unsafe { tog.Toggle() }
-            .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()));
+        unsafe { inv.Invoke() }
+            .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(format!("InvokePattern failed: {e}")))?;
+        return Ok("InvokePattern");
+    }
+    if let Some(tog) =
+        get_pattern::<IUIAutomationTogglePattern>(elem, UIA_TogglePatternId, use_cache)
+    {
+        unsafe { tog.Toggle() }
+            .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(format!("TogglePattern failed: {e}")))?;
+        return Ok("TogglePattern");
+    }
+    if let Some(ec) = get_pattern::<IUIAutomationExpandCollapsePattern>(
+        elem,
+        UIA_ExpandCollapsePatternId,
+        use_cache,
+    ) {
+        let state = if use_cache {
+            unsafe { ec.CachedExpandCollapseState() }
+                .or_else(|_| unsafe { ec.CurrentExpandCollapseState() })
+        } else {
+            unsafe { ec.CurrentExpandCollapseState() }
+        }
+        .map_err(|e| {
+            PlatformError::BackgroundDeliveryUnsupported(format!(
+                "ExpandCollapsePattern state read failed: {e}"
+            ))
+        })?;
+        match uia_expand_collapse_action(state.0) {
+            UiaExpandAction::Expand => {
+                unsafe { ec.Expand() }.map_err(|e| {
+                    PlatformError::BackgroundDeliveryUnsupported(format!(
+                        "ExpandCollapsePattern Expand failed: {e}"
+                    ))
+                })?;
+                return Ok("ExpandCollapsePattern(Expand)");
+            }
+            UiaExpandAction::Collapse => {
+                unsafe { ec.Collapse() }.map_err(|e| {
+                    PlatformError::BackgroundDeliveryUnsupported(format!(
+                        "ExpandCollapsePattern Collapse failed: {e}"
+                    ))
+                })?;
+                return Ok("ExpandCollapsePattern(Collapse)");
+            }
+            UiaExpandAction::Skip => {}
+        }
+    }
+    if let Some(sel) = get_pattern::<IUIAutomationSelectionItemPattern>(
+        elem,
+        UIA_SelectionItemPatternId,
+        use_cache,
+    ) {
+        unsafe { sel.Select() }.map_err(|e| {
+            PlatformError::BackgroundDeliveryUnsupported(format!(
+                "SelectionItemPattern failed: {e}"
+            ))
+        })?;
+        return Ok("SelectionItemPattern");
     }
     Err(PlatformError::BackgroundDeliveryUnsupported(
-        "element supports neither Invoke nor Toggle pattern".into(),
+        "element supports none of Invoke/Toggle/ExpandCollapse/SelectionItem patterns".into(),
     ))
+}
+
+fn try_uia_click(elem: &IUIAutomationElement) -> Result<&'static str, PlatformError> {
+    try_uia_click_with_mode(elem, false)
 }
 
 pub fn perform_uia_action(
     hwnd_u64: u64,
     path: &str,
     action: UiaActionKind<'_>,
-) -> Result<(), PlatformError> {
+) -> Result<&'static str, PlatformError> {
     let _com = ComGuard::init();
     let elem = resolve_uia_by_path(hwnd_u64, path)?;
     match action {
-        UiaActionKind::Click => try_invoke_or_toggle(&elem),
+        UiaActionKind::Click => try_uia_click(&elem),
         UiaActionKind::SetValue(val) => {
             let vp =
                 unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
                     .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
             let bstr = BSTR::from(val);
             unsafe { vp.SetValue(&bstr) }
-                .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))
+                .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+            Ok("ValuePattern")
         }
         UiaActionKind::Select(target_val) => {
             if let Ok(sel) = unsafe {
@@ -392,15 +580,17 @@ pub fn perform_uia_action(
                     UIA_SelectionItemPatternId,
                 )
             } {
-                return unsafe { sel.Select() }
-                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()));
+                unsafe { sel.Select() }
+                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+                return Ok("SelectionItemPattern");
             }
             if let Ok(vp) =
                 unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
             {
                 let bstr = BSTR::from(target_val);
-                return unsafe { vp.SetValue(&bstr) }
-                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()));
+                unsafe { vp.SetValue(&bstr) }
+                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+                return Ok("ValuePattern");
             }
             let _ = Interface::as_raw(&elem);
             Err(PlatformError::BackgroundDeliveryUnsupported(
@@ -447,44 +637,75 @@ fn ancestors_in_window(
 }
 
 /// Zero-focus coordinate semantic click: resolves element under screen coordinates `(pt.x, pt.y)`
-/// via `ElementFromPointBuildCache` and walks up to 4 parent levels looking for `Invoke`/`Toggle`.
-pub fn perform_uia_hit_test_invoke(hwnd_u64: u64, pt: Point) -> Result<(), PlatformError> {
+/// via `ElementFromPointBuildCache` and walks up to `MAX_UIA_HIT_TEST_ANCESTORS` parent levels
+/// looking for `Invoke`/`Toggle`/`ExpandCollapse`/`SelectionItem`.
+pub fn perform_uia_hit_test_invoke(hwnd_u64: u64, pt: Point) -> Result<&'static str, PlatformError> {
     let _com = ComGuard::init();
     let uia = create_uia()?;
     let cache_req = unsafe { uia.CreateCacheRequest() }
         .map_err(|e| PlatformError::Internal(format!("UIA CreateCacheRequest failed: {e}")))?;
     unsafe {
+        let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+        let _ = cache_req.AddProperty(UIA_NamePropertyId);
+        let _ = cache_req.AddProperty(UIA_ExpandCollapseExpandCollapseStatePropertyId);
         let _ = cache_req.AddPattern(UIA_InvokePatternId);
         let _ = cache_req.AddPattern(UIA_TogglePatternId);
+        let _ = cache_req.AddPattern(UIA_ExpandCollapsePatternId);
+        let _ = cache_req.AddPattern(UIA_SelectionItemPatternId);
     }
 
     let screen_pt = POINT {
         x: pt.x.round() as i32,
         y: pt.y.round() as i32,
     };
-    let hit = unsafe { uia.ElementFromPointBuildCache(screen_pt, &cache_req) }
-        .map_err(|e| PlatformError::NotFound(format!("UIA ElementFromPointBuildCache failed: {e}")))?;
-    for current in ancestors_in_window(&uia, hwnd_u64, hit, 4)? {
-        if let Ok(inv) =
-            unsafe { current.GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-            && unsafe { inv.Invoke() }.is_ok()
-        {
-            return Ok(());
-        }
-        if let Ok(tog) =
-            unsafe { current.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
-            && unsafe { tog.Toggle() }.is_ok()
-        {
-            return Ok(());
-        }
-        if try_invoke_or_toggle(&current).is_ok() {
-            return Ok(());
+    let hit = unsafe { uia.ElementFromPointBuildCache(screen_pt, &cache_req) }.map_err(|e| {
+        PlatformError::NotFound(format!("UIA ElementFromPointBuildCache failed: {e}"))
+    })?;
+    let hit_role = control_type_name(
+        unsafe { hit.CachedControlType() }
+            .map(|c| c.0)
+            .unwrap_or(0),
+    );
+    let hit_name = unsafe { hit.CachedName() }
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    let hit_desc = match hit_name {
+        Some(n) => format!("{hit_role} \"{n}\""),
+        None => hit_role.to_string(),
+    };
+
+    let ancestors = ancestors_in_window(&uia, hwnd_u64, hit, MAX_UIA_HIT_TEST_ANCESTORS)?;
+    if ancestors.is_empty() {
+        return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+            "UIA hit-test at ({}, {}) landed outside target window (occluded or different HWND; hit={hit_desc})",
+            screen_pt.x, screen_pt.y
+        )));
+    }
+
+    let mut pattern_err: Option<String> = None;
+    for (idx, current) in ancestors.into_iter().enumerate() {
+        match try_uia_click_with_mode(&current, idx == 0) {
+            Ok(pattern) => return Ok(pattern),
+            Err(PlatformError::BackgroundDeliveryUnsupported(msg))
+                if !msg.starts_with("element supports none of ") =>
+            {
+                pattern_err = Some(msg);
+            }
+            Err(_) => {}
         }
     }
 
-    Err(PlatformError::BackgroundDeliveryUnsupported(
-        "no UIA Invoke/Toggle ancestor at coordinates".into(),
-    ))
+    if let Some(err) = pattern_err {
+        return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+            "UIA hit-test matched {hit_desc} at ({}, {}) but {err}",
+            screen_pt.x, screen_pt.y
+        )));
+    }
+    Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+        "no UIA Invoke/Toggle/ExpandCollapse/SelectionItem ancestor within {MAX_UIA_HIT_TEST_ANCESTORS} levels of {hit_desc} at ({}, {})",
+        screen_pt.x, screen_pt.y
+    )))
 }
 
 /// Zero-hijack UIA scroll fallback (`ElementFromPoint` -> walk up to scrollable container

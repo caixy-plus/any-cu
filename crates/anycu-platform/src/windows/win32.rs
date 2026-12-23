@@ -171,8 +171,31 @@ unsafe extern "system" fn enum_child_match_proc(hwnd: HWND, lparam: LPARAM) -> B
     BOOL(1)
 }
 
-/// Resolves the inner child window (`Chrome_RenderWidgetHostHWND` for Electron/Chromium, or
-/// smallest visible child containing `screen_pt`) so background scroll/mouse messages reach
+/// Finds an inner `Chrome_RenderWidgetHostHWND` child inside Electron/Chromium or Tauri WebView2
+/// hosts (whose top-level class is typically `Tao` / custom rather than `Chrome_WidgetWin_*`).
+pub fn find_chrome_render_hwnd(top_hwnd: HWND, screen_pt: Option<Point>) -> Option<HWND> {
+    let (pt_x, pt_y) = screen_pt
+        .map(|pt| (pt.x.round() as i32, pt.y.round() as i32))
+        .unwrap_or((i32::MIN, i32::MIN));
+    let mut state = ChildMatchState {
+        pt_x,
+        pt_y,
+        chrome_render_at_pt: None,
+        chrome_render_largest: None,
+        best_child_at_pt: None,
+    };
+    let ptr = &mut state as *mut ChildMatchState as isize;
+    // SAFETY: Enumerates child windows of `top_hwnd` synchronously on the calling stack.
+    let _ = unsafe { EnumChildWindows(Some(top_hwnd), Some(enum_child_match_proc), LPARAM(ptr)) };
+    if screen_pt.is_some() {
+        state.chrome_render_at_pt
+    } else {
+        state.chrome_render_largest.map(|(_, h)| h)
+    }
+}
+
+/// Resolves the inner child window (`Chrome_RenderWidgetHostHWND` for Electron/Chromium/WebView2,
+/// or smallest visible child containing `screen_pt`) so background scroll/mouse messages reach
 /// the renderer instead of being dropped by the top-level frame.
 pub fn resolve_child_input_hwnd(top_hwnd: HWND, screen_pt: Point) -> HWND {
     let top_class = window_class_name(top_hwnd);
@@ -925,14 +948,17 @@ pub fn post_click(
     button: MouseButton,
     count: u8,
     hold_ms: u64,
-) -> Result<(), PlatformError> {
+) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
     let top_hwnd = hwnd_from_u64(hwnd_u64)?;
     let hwnd = if window_class_name(top_hwnd).starts_with("Chrome_WidgetWin_") {
         resolve_child_input_hwnd(top_hwnd, pt)
+    } else if let Some(render_hwnd) = find_chrome_render_hwnd(top_hwnd, Some(pt)) {
+        render_hwnd
     } else {
         top_hwnd
     };
+    let target_class = window_class_name(hwnd);
     let lp = screen_to_client_lparam(hwnd, pt)?;
     let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
 
@@ -956,7 +982,7 @@ pub fn post_click(
         unsafe { PostMessageW(Some(hwnd), up_msg, WPARAM(0), lp) }
             .map_err(|e| PlatformError::Internal(format!("PostMessageW up failed: {e}")))?;
     }
-    Ok(())
+    Ok(target_class)
 }
 
 pub fn post_drag(
@@ -964,9 +990,17 @@ pub fn post_drag(
     from: Point,
     to: Point,
     steps: u16,
-) -> Result<(), PlatformError> {
+) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
-    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let top_hwnd = hwnd_from_u64(hwnd_u64)?;
+    let hwnd = if window_class_name(top_hwnd).starts_with("Chrome_WidgetWin_") {
+        resolve_child_input_hwnd(top_hwnd, from)
+    } else if let Some(render_hwnd) = find_chrome_render_hwnd(top_hwnd, Some(from)) {
+        render_hwnd
+    } else {
+        top_hwnd
+    };
+    let target_class = window_class_name(hwnd);
     let lp_start = screen_to_client_lparam(hwnd, from)?;
     unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp_start) }
         .map_err(|e| PlatformError::Internal(e.to_string()))?;
@@ -995,23 +1029,27 @@ pub fn post_drag(
     let lp_end = screen_to_client_lparam(hwnd, to)?;
     unsafe { PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lp_end) }
         .map_err(|e| PlatformError::Internal(e.to_string()))?;
-    Ok(())
+    Ok(target_class)
 }
 
-pub fn post_text(hwnd_u64: u64, text: &str) -> Result<(), PlatformError> {
+pub fn post_text(hwnd_u64: u64, text: &str) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
-    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let top_hwnd = hwnd_from_u64(hwnd_u64)?;
+    let hwnd = find_chrome_render_hwnd(top_hwnd, None).unwrap_or(top_hwnd);
+    let target_class = window_class_name(hwnd);
     for unit in text.encode_utf16() {
         unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
             .map_err(|e| PlatformError::Internal(format!("WM_CHAR PostMessageW failed: {e}")))?;
         thread::sleep(Duration::from_millis(2));
     }
-    Ok(())
+    Ok(target_class)
 }
 
-pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError> {
+pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<String, PlatformError> {
     check_uipi_access(hwnd_u64)?;
-    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let top_hwnd = hwnd_from_u64(hwnd_u64)?;
+    let hwnd = find_chrome_render_hwnd(top_hwnd, None).unwrap_or(top_hwnd);
+    let target_class = window_class_name(hwnd);
     for token in keys.split_whitespace() {
         let parts: Vec<&str> = token.split('+').collect();
         let main_key = parts.last().copied().unwrap_or("");
@@ -1060,13 +1098,13 @@ pub fn post_key_sequence(hwnd_u64: u64, keys: &str) -> Result<(), PlatformError>
                     )
                 && !unsafe { IsWindow(Some(hwnd)) }.as_bool()
             {
-                return Ok(());
+                return Ok(target_class);
             }
             return Err(PlatformError::Internal(e.to_string()));
         }
         drop(mod_guard);
     }
-    Ok(())
+    Ok(target_class)
 }
 
 pub fn post_scroll(hwnd_u64: u64, pt: Point, dx: i32, dy: i32) -> Result<String, PlatformError> {

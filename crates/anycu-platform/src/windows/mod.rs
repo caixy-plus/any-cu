@@ -116,8 +116,8 @@ impl DesktopBackend for WindowsBackend {
 
         let elapsed = start.elapsed().as_millis() as u64;
         match res {
-            Ok(Ok((channel, note))) => {
-                let mut r = ActionReceipt::success(channel, elapsed, true);
+            Ok(Ok((channel, verified, note))) => {
+                let mut r = ActionReceipt::success(channel, elapsed, verified);
                 r.delivery_note = note;
                 r
             }
@@ -243,11 +243,45 @@ impl DesktopBackend for WindowsBackend {
     }
 }
 
+fn sample_sig(window_id: u64) -> Option<GridSignature> {
+    wgc::capture_with_popups_or_fallback_rgba(window_id, Some(1280), true)
+        .ok()
+        .and_then(|cap| compute_grid_signature(&cap.frame.0, cap.frame.1, cap.frame.2))
+}
+
+fn run_bg_msg_with_visual_check<F>(
+    window_id: u64,
+    locked: bool,
+    settle_ms: u64,
+    send: F,
+) -> Result<(bool, bool, String), PlatformError>
+where
+    F: FnOnce() -> Result<String, PlatformError>,
+{
+    if locked {
+        let cls = send()?;
+        return Ok((false, false, cls));
+    }
+    let before = sample_sig(window_id);
+    let cls = send()?;
+    let Some(prev_sig) = before else {
+        return Ok((false, false, cls));
+    };
+    if settle_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+    }
+    let Some(after_sig) = sample_sig(window_id) else {
+        return Ok((false, false, cls));
+    };
+    let changed = anycu_core::diff_dirty_roi(&prev_sig, &after_sig, 4).is_some();
+    Ok((changed, true, cls))
+}
+
 pub fn execute_sync(
     req: &ActionRequest,
     backend_key: Option<&str>,
     resolved_rect: Option<Rect>,
-) -> Result<(ChannelKind, Option<String>), PlatformError> {
+) -> Result<(ChannelKind, bool, Option<String>), PlatformError> {
     let locked = win32::is_workstation_locked();
     let window_id = match req {
         ActionRequest::Click {
@@ -303,20 +337,39 @@ pub fn execute_sync(
             button,
             count,
             hold_ms,
+            channel_pref,
             ..
         } => {
+            let route = crate::windows_logic::resolve_windows_click_route(*channel_pref);
+            if route == crate::windows_logic::WindowsClickRoute::UnsupportedSkylight {
+                return Err(PlatformError::BackgroundDeliveryUnsupported(
+                    "channel_pref=skylight is macOS-only; use \"auto\", \"public\" (UIA), or \"bg_msg\" (PostMessageW) on Windows".into(),
+                ));
+            }
             let popup_key =
                 backend_key.is_some_and(|k| k.starts_with(crate::windows_logic::POPUP_KEY_PREFIX));
             let is_ocr_node = backend_key == Some("ocr")
                 || (popup_key && !matches!(locator, TargetLocator::Coords { .. }));
-            if !is_ocr_node
-                && !popup_key
+            let uia_eligible = !is_ocr_node
                 && *button == anycu_core::MouseButton::Left
-                && *count == 1
+                && *count == 1;
+            let mut uia_reasons = Vec::new();
+
+            if route != crate::windows_logic::WindowsClickRoute::BgMsgOnly && uia_eligible && !popup_key
                 && let Some(path) = backend_key
-                && uia::perform_uia_action(window_id, path, uia::UiaActionKind::Click).is_ok()
             {
-                return Ok((ChannelKind::Uia, Some("delivered via UIA InvokePattern".into())));
+                match uia::perform_uia_action(window_id, path, uia::UiaActionKind::Click) {
+                    Ok(pattern) => {
+                        return Ok((
+                            ChannelKind::Uia,
+                            true,
+                            Some(crate::windows_logic::format_uia_click_delivery_note(
+                                pattern, false,
+                            )),
+                        ));
+                    }
+                    Err(e) => uia_reasons.push(format!("ref: {e}")),
+                }
             }
             let pt = match (resolved_rect, locator) {
                 (Some(r), _) => r.center(),
@@ -328,25 +381,44 @@ pub fn execute_sync(
                 }
             };
             let recipient = win32::observed_input_window(window_id, pt, backend_key)?;
-            if !is_ocr_node
-                && *button == anycu_core::MouseButton::Left
-                && *count == 1
-                && uia::perform_uia_hit_test_invoke(recipient, pt).is_ok()
-            {
-                return Ok((
-                    ChannelKind::Uia,
-                    Some("delivered via UIA hit-test InvokePattern".into()),
-                ));
+            if route != crate::windows_logic::WindowsClickRoute::BgMsgOnly && uia_eligible {
+                match uia::perform_uia_hit_test_invoke(recipient, pt) {
+                    Ok(pattern) => {
+                        return Ok((
+                            ChannelKind::Uia,
+                            true,
+                            Some(crate::windows_logic::format_uia_click_delivery_note(
+                                pattern, true,
+                            )),
+                        ));
+                    }
+                    Err(e) => uia_reasons.push(format!("hit-test: {e}")),
+                }
+            } else if route == crate::windows_logic::WindowsClickRoute::UiaOnly {
+                uia_reasons.push("UIA click requires a single left-click on a non-OCR element".into());
             }
-            win32::post_click(recipient, pt, *button, *count, *hold_ms)?;
+            if route == crate::windows_logic::WindowsClickRoute::UiaOnly {
+                return Err(PlatformError::BackgroundDeliveryUnsupported(format!(
+                    "channel_pref=public requires UIA delivery, which failed ({})",
+                    uia_reasons.join("; ")
+                )));
+            }
+            let uia_reason = (!uia_reasons.is_empty()).then(|| uia_reasons.join("; "));
+            let (verified, visual_checked, target_class) =
+                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                    win32::post_click(recipient, pt, *button, *count, *hold_ms)
+                })?;
             Ok((
                 ChannelKind::BgMsg,
-                Some(match (recipient != window_id, locked) {
-                    (true, _) => "delivered via PostMessageW to same-app popup window",
-                    (false, true) => "delivered via PostMessageW (lock-safe)",
-                    (false, false) => "delivered via PostMessageW (cursor-safe)",
-                }
-                .into()),
+                verified,
+                Some(crate::windows_logic::format_win32_bg_click_note(
+                    &target_class,
+                    recipient != window_id,
+                    locked,
+                    verified,
+                    visual_checked,
+                    uia_reason.as_deref(),
+                )),
             ))
         }
         ActionRequest::SetValue {
@@ -354,56 +426,108 @@ pub fn execute_sync(
         } => {
             let path = backend_key
                 .ok_or_else(|| PlatformError::NotFound("set_value requires UIA ref".into()))?;
-            uia::perform_uia_action(window_id, path, uia::UiaActionKind::SetValue(value))?;
+            let pattern =
+                uia::perform_uia_action(window_id, path, uia::UiaActionKind::SetValue(value))?;
             if *autosubmit {
                 let _ = win32::post_key_sequence(window_id, "return");
             }
-            Ok((ChannelKind::Uia, Some("delivered via UIA ValuePattern".into())))
+            Ok((
+                ChannelKind::Uia,
+                true,
+                Some(format!("delivered via UIA {pattern}")),
+            ))
         }
         ActionRequest::Select { value, .. } => {
             let path = backend_key
                 .ok_or_else(|| PlatformError::NotFound("select requires UIA ref".into()))?;
-            uia::perform_uia_action(window_id, path, uia::UiaActionKind::Select(value))?;
-            Ok((ChannelKind::Uia, Some("selected via UIA".into())))
+            let pattern =
+                uia::perform_uia_action(window_id, path, uia::UiaActionKind::Select(value))?;
+            Ok((
+                ChannelKind::Uia,
+                true,
+                Some(format!("selected via UIA {pattern}")),
+            ))
         }
         ActionRequest::TypeText {
             text, clear, submit, ..
         } => {
             if let Some(path) = backend_key
                 && (*clear || locked)
-                && uia::perform_uia_action(window_id, path, uia::UiaActionKind::SetValue(text)).is_ok()
+                && let Ok(pattern) =
+                    uia::perform_uia_action(window_id, path, uia::UiaActionKind::SetValue(text))
             {
                 if *submit {
                     let _ = win32::post_key_sequence(window_id, "return");
                 }
-                return Ok((ChannelKind::Uia, Some("delivered via UIA ValuePattern".into())));
+                return Ok((
+                    ChannelKind::Uia,
+                    true,
+                    Some(format!("delivered via UIA {pattern}")),
+                ));
             }
-            if *clear {
-                let _ = win32::post_key_sequence(window_id, "ctrl+a backspace");
-            }
-            win32::post_text(window_id, text)?;
-            if *submit {
-                win32::post_key_sequence(window_id, "return")?;
-            }
-            Ok((ChannelKind::BgMsg, Some("delivered via WM_CHAR PostMessageW".into())))
+            let (verified, visual_checked, target_class) =
+                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                    if *clear {
+                        let _ = win32::post_key_sequence(window_id, "ctrl+a backspace");
+                    }
+                    let cls = win32::post_text(window_id, text)?;
+                    if *submit {
+                        win32::post_key_sequence(window_id, "return")?;
+                    }
+                    Ok(cls)
+                })?;
+            Ok((
+                ChannelKind::BgMsg,
+                verified,
+                Some(crate::windows_logic::format_win32_bg_note(
+                    "delivered via WM_CHAR PostMessageW",
+                    Some(&target_class),
+                    verified,
+                    visual_checked,
+                )),
+            ))
         }
         ActionRequest::Paste { text, .. } => {
             if locked {
                 return Err(PlatformError::ScreenLocked);
             }
-            let restored = win32::clipboard_safe_paste(window_id, text)?;
+            let mut restored = false;
+            let (verified, visual_checked, _) =
+                run_bg_msg_with_visual_check(window_id, locked, 0, || {
+                    restored = win32::clipboard_safe_paste(window_id, text)?;
+                    Ok(String::new())
+                })?;
+            let base = if restored {
+                "clipboard-guarded WM_PASTE completed & restored"
+            } else {
+                "WM_PASTE completed"
+            };
             Ok((
                 ChannelKind::BgMsg,
-                Some(if restored {
-                    "clipboard-guarded WM_PASTE completed & restored".into()
-                } else {
-                    "WM_PASTE completed".into()
-                }),
+                verified,
+                Some(crate::windows_logic::format_win32_bg_note(
+                    base,
+                    None,
+                    verified,
+                    visual_checked,
+                )),
             ))
         }
         ActionRequest::PressKey { keys, .. } => {
-            win32::post_key_sequence(window_id, keys)?;
-            Ok((ChannelKind::BgMsg, Some("delivered via PostMessageW".into())))
+            let (verified, visual_checked, target_class) =
+                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                    win32::post_key_sequence(window_id, keys)
+                })?;
+            Ok((
+                ChannelKind::BgMsg,
+                verified,
+                Some(crate::windows_logic::format_win32_bg_note(
+                    "delivered via PostMessageW",
+                    Some(&target_class),
+                    verified,
+                    visual_checked,
+                )),
+            ))
         }
         ActionRequest::Scroll {
             locator,
@@ -426,46 +550,64 @@ pub fn execute_sync(
                 if uia::perform_uia_scroll_at(recipient, pt, sx, sy).unwrap_or(false) {
                     return Ok((
                         ChannelKind::Uia,
+                        true,
                         Some("scroll delivered via UIA ScrollPattern (lock-safe)".into()),
                     ));
                 }
                 return Err(PlatformError::ScreenLocked);
             }
-            let before = wgc::capture_with_popups_or_fallback_rgba(window_id, None, true)
-                .ok()
-                .and_then(|cap| compute_grid_signature(&cap.frame.0, cap.frame.1, cap.frame.2));
+            let before = sample_sig(window_id);
             let recipient = win32::observed_input_window(window_id, pt, backend_key)?;
             let note = win32::post_scroll(recipient, pt, sx, sy)?;
+            let mut verified = false;
+            let mut visual_checked = false;
             if let Some(prev_sig) = before {
                 std::thread::sleep(std::time::Duration::from_millis(45));
-                let after = wgc::capture_with_popups_or_fallback_rgba(window_id, None, true)
-                    .ok()
-                    .and_then(|cap| compute_grid_signature(&cap.frame.0, cap.frame.1, cap.frame.2));
-                let changed = after
-                    .as_ref()
-                    .is_some_and(|a| anycu_core::diff_dirty_roi(&prev_sig, a, 4).is_some());
-                if !changed
-                    && win32::observed_input_window(window_id, pt, backend_key)? == recipient
-                    && uia::perform_uia_scroll_at(recipient, pt, sx, sy).unwrap_or(false)
-                {
-                    return Ok((
-                        ChannelKind::Uia,
-                        Some("PostMessageW scroll had no visual diff; scrolled via UIA ScrollPattern".into()),
-                    ));
+                if let Some(after_sig) = sample_sig(window_id) {
+                    visual_checked = true;
+                    let changed = anycu_core::diff_dirty_roi(&prev_sig, &after_sig, 4).is_some();
+                    if !changed
+                        && win32::observed_input_window(window_id, pt, backend_key)? == recipient
+                        && uia::perform_uia_scroll_at(recipient, pt, sx, sy).unwrap_or(false)
+                    {
+                        return Ok((
+                            ChannelKind::Uia,
+                            true,
+                            Some("PostMessageW scroll had no visual diff; scrolled via UIA ScrollPattern".into()),
+                        ));
+                    }
+                    verified = changed;
                 }
             }
-            Ok((ChannelKind::BgMsg, Some(note)))
+            Ok((
+                ChannelKind::BgMsg,
+                verified,
+                Some(crate::windows_logic::format_win32_bg_note(
+                    &note,
+                    None,
+                    verified,
+                    visual_checked,
+                )),
+            ))
         }
         ActionRequest::Drag {
             from, to, steps, ..
         } => {
-            win32::post_drag(
-                win32::observed_input_window(window_id, *from, backend_key)?,
-                *from,
-                *to,
-                *steps,
-            )?;
-            Ok((ChannelKind::BgMsg, Some("drag delivered via PostMessageW".into())))
+            let recipient = win32::observed_input_window(window_id, *from, backend_key)?;
+            let (verified, visual_checked, target_class) =
+                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                    win32::post_drag(recipient, *from, *to, *steps)
+                })?;
+            Ok((
+                ChannelKind::BgMsg,
+                verified,
+                Some(crate::windows_logic::format_win32_bg_note(
+                    "drag delivered via PostMessageW",
+                    Some(&target_class),
+                    verified,
+                    visual_checked,
+                )),
+            ))
         }
         _ => Err(PlatformError::BackgroundDeliveryUnsupported(
             "action unsupported on Windows".into(),

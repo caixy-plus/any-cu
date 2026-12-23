@@ -726,8 +726,8 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                 .map_err(|e| PlatformError::Internal(e.to_string()))
             };
             return match res {
-                Ok(Ok((_, note))) => {
-                    let mut r = ActionReceipt::success(ChannelKind::Isolated, 0, true);
+                Ok(Ok((_, verified, note))) => {
+                    let mut r = ActionReceipt::success(ChannelKind::Isolated, 0, verified);
                     r.delivery_note = note;
                     r
                 }
