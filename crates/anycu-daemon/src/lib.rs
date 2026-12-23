@@ -10,8 +10,11 @@ pub use audit::{
 };
 pub use engine::{AnyCuEngine, DetectedBrowserSummary, compute_highlight_norm};
 pub use ipc::{
-    IpcError, SingleInstanceGuard, acquire_single_instance_lock, acquire_single_instance_lock_at,
-    bind_ipc_listener, default_ipc_socket_path, default_lock_file_path, send_ipc_request,
-    serve_ipc, serve_ipc_listener,
+    DEFAULT_RELAUNCH_WAIT_LOCK_MS, IpcError, RELAUNCH_DEADLINE_UNIX_MS_ENV, SingleInstanceGuard,
+    acquire_single_instance_lock, acquire_single_instance_lock_at,
+    acquire_single_instance_lock_with_wait, acquire_single_instance_lock_with_wait_at,
+    bind_ipc_listener, bind_ipc_listener_with_retry, default_ipc_socket_path,
+    default_lock_file_path, parse_relaunch_wait_timeout, relaunch_deadline_unix_ms,
+    relaunch_lock_wait_timeout, send_ipc_request, serve_ipc, serve_ipc_listener,
 };
 pub use preview::PreviewHub;

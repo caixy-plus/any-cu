@@ -120,6 +120,70 @@ pub fn acquire_single_instance_lock_at(
     }
 }
 
+pub const RELAUNCH_DEADLINE_UNIX_MS_ENV: &str = "ANYCU_RELAUNCH_DEADLINE_UNIX_MS";
+pub const DEFAULT_RELAUNCH_WAIT_LOCK_MS: u64 = 10_000;
+const MAX_RELAUNCH_WAIT_LOCK_MS: u64 = 15_000;
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Computes an absolute Unix-epoch millisecond deadline `wait` from now.
+pub fn relaunch_deadline_unix_ms(wait: std::time::Duration) -> u64 {
+    let wait_ms = wait.as_millis().min(u128::from(u64::MAX)) as u64;
+    current_unix_ms().saturating_add(wait_ms)
+}
+
+/// Parses a relaunch deadline env value relative to `now_unix_ms`, clamping to
+/// `MAX_RELAUNCH_WAIT_LOCK_MS` and returning `Duration::ZERO` once expired.
+pub fn parse_relaunch_wait_timeout(raw: Option<&str>, now_unix_ms: u64) -> std::time::Duration {
+    let Some(deadline_ms) = raw.and_then(|s| s.trim().parse::<u64>().ok()) else {
+        return std::time::Duration::ZERO;
+    };
+    if deadline_ms <= now_unix_ms {
+        return std::time::Duration::ZERO;
+    }
+    let remaining_ms = (deadline_ms - now_unix_ms).min(MAX_RELAUNCH_WAIT_LOCK_MS);
+    std::time::Duration::from_millis(remaining_ms)
+}
+
+/// Reads the self-expiring relaunch lock-wait timeout from `RELAUNCH_DEADLINE_UNIX_MS_ENV`.
+pub fn relaunch_lock_wait_timeout() -> std::time::Duration {
+    let raw = std::env::var(RELAUNCH_DEADLINE_UNIX_MS_ENV).ok();
+    parse_relaunch_wait_timeout(raw.as_deref(), current_unix_ms())
+}
+
+pub fn acquire_single_instance_lock_with_wait_at(
+    lock_path: &Path,
+    socket_path: Option<PathBuf>,
+    wait_timeout: std::time::Duration,
+) -> Result<Option<SingleInstanceGuard>, IpcError> {
+    let deadline = std::time::Instant::now() + wait_timeout;
+    loop {
+        match acquire_single_instance_lock_at(lock_path, socket_path.clone())? {
+            Some(guard) => return Ok(Some(guard)),
+            None => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let sleep_for = (deadline - now).min(std::time::Duration::from_millis(50));
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+}
+
+pub fn acquire_single_instance_lock_with_wait(
+    wait_timeout: std::time::Duration,
+) -> Result<Option<SingleInstanceGuard>, IpcError> {
+    let sock = (!cfg!(windows)).then(default_ipc_socket_path);
+    acquire_single_instance_lock_with_wait_at(&default_lock_file_path(), sock, wait_timeout)
+}
+
 pub fn acquire_single_instance_lock() -> Result<Option<SingleInstanceGuard>, IpcError> {
     let sock = (!cfg!(windows)).then(default_ipc_socket_path);
     acquire_single_instance_lock_at(&default_lock_file_path(), sock)
@@ -188,6 +252,56 @@ pub async fn bind_ipc_listener(
         }
     }
     Ok(listener)
+}
+
+fn is_transient_bind_error(err: &IpcError) -> bool {
+    let IpcError::Io(io_err) = err else {
+        return false;
+    };
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::AddrInUse
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::AlreadyExists
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        if matches!(
+            io_err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS | ERROR_PIPE_BUSY)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub async fn bind_ipc_listener_with_retry(
+    custom_path: Option<PathBuf>,
+    retry_timeout: std::time::Duration,
+) -> Result<interprocess::local_socket::tokio::Listener, IpcError> {
+    let deadline = tokio::time::Instant::now() + retry_timeout;
+    loop {
+        match bind_ipc_listener(custom_path.clone()).await {
+            Ok(listener) => return Ok(listener),
+            Err(err) if is_transient_bind_error(&err) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let sleep_for = (deadline - now).min(std::time::Duration::from_millis(50));
+                tokio::time::sleep(sleep_for).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub async fn serve_ipc_listener(
@@ -306,5 +420,70 @@ mod tests {
 
         let mut ok_cursor = std::io::Cursor::new(b"hello\n".to_vec());
         assert_eq!(read_bounded_line(&mut ok_cursor, 64).await.unwrap(), "hello\n");
+    }
+
+    #[test]
+    fn relaunch_deadline_parses_clamps_and_self_expires() {
+        let now = 1_700_000_000_000u64;
+        assert_eq!(parse_relaunch_wait_timeout(None, now), std::time::Duration::ZERO);
+        assert_eq!(
+            parse_relaunch_wait_timeout(Some("not-a-number"), now),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            parse_relaunch_wait_timeout(Some(&now.to_string()), now),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            parse_relaunch_wait_timeout(Some(&(now - 1).to_string()), now),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            parse_relaunch_wait_timeout(Some(&(now + 4_250).to_string()), now),
+            std::time::Duration::from_millis(4_250)
+        );
+        assert_eq!(
+            parse_relaunch_wait_timeout(Some(&(now + 999_999).to_string()), now),
+            std::time::Duration::from_millis(MAX_RELAUNCH_WAIT_LOCK_MS)
+        );
+    }
+
+    #[test]
+    fn single_instance_lock_with_wait_acquires_after_predecessor_drops() {
+        let dir = std::env::temp_dir().join(format!("anycu-lock-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("anycu.lock");
+
+        let held = acquire_single_instance_lock_at(&lock_path, None)
+            .unwrap()
+            .expect("initial lock should succeed");
+
+        let timed_out = acquire_single_instance_lock_with_wait_at(
+            &lock_path,
+            None,
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap();
+        assert!(timed_out.is_none(), "must return None when lock stays held");
+
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+
+        let acquired = acquire_single_instance_lock_with_wait_at(
+            &lock_path,
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(
+            acquired.is_some(),
+            "must acquire lock after predecessor drops it"
+        );
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

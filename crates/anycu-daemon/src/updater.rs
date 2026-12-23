@@ -705,16 +705,60 @@ pub fn install_binary_safely(current_exe: &Path, new_binary: &[u8]) -> Result<Pa
     Ok(current_exe.to_path_buf())
 }
 
+/// Returns the `<exe>.old` backup path created during a Windows self-update.
+pub fn stale_old_binary_path(exe: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let parent = exe.parent()?;
+        let file_name = exe.file_name().and_then(|s| s.to_str())?;
+        Some(parent.join(format!("{file_name}.old")))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+/// Returns true when a leftover `<exe>.old` backup sits beside the running executable on Windows.
+pub fn stale_old_binary_exists() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| stale_old_binary_path(&exe))
+        .is_some_and(|old_path| old_path.is_file())
+}
+
+/// Normalizes a candidate relaunch path after an in-place binary replacement (stripping Linux's
+/// `" (deleted)"` suffix and Windows's `.old` suffix when the replacement file exists).
+pub fn resolve_relaunch_binary_path(exe: &Path) -> PathBuf {
+    let raw = exe.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        let candidate = PathBuf::from(stripped);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    if cfg!(windows)
+        && let (Some(parent), Some(file_name)) =
+            (exe.parent(), exe.file_name().and_then(|s| s.to_str()))
+        && file_name.len() > 4
+        && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".old")
+    {
+        let candidate = parent.join(&file_name[..file_name.len() - 4]);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    exe.to_path_buf()
+}
+
 /// Best-effort cleanup of a leftover `<exe>.old` binary from a previous Windows self-update.
 pub fn cleanup_stale_old_binary() {
-    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe()
-        && let (Some(parent), Some(file_name)) = (exe.parent(), exe.file_name().and_then(|s| s.to_str()))
+        && let Some(old_path) = stale_old_binary_path(&exe)
+        && old_path.is_file()
     {
-        let old_path = parent.join(format!("{file_name}.old"));
-        if old_path.is_file() {
-            let _ = fs::remove_file(old_path);
-        }
+        let _ = fs::remove_file(old_path);
     }
 }
 
@@ -1257,5 +1301,28 @@ mod tests {
         );
         assert!(!dev_cert.developer_id_authority);
         assert!(verify_macos_bundle_identity_match(&signed, &dev_cert).is_err());
+    }
+
+    #[test]
+    fn resolve_relaunch_binary_path_strips_deleted_and_windows_old_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_bin = dir.path().join("anycu.exe");
+        fs::write(&real_bin, b"new").unwrap();
+
+        let deleted = PathBuf::from(format!("{} (deleted)", real_bin.display()));
+        assert_eq!(resolve_relaunch_binary_path(&deleted), real_bin);
+
+        let missing_base = dir.path().join("missing.exe");
+        let missing_deleted = PathBuf::from(format!("{} (deleted)", missing_base.display()));
+        assert_eq!(resolve_relaunch_binary_path(&missing_deleted), missing_deleted);
+
+        let old_bin = dir.path().join("anycu.exe.old");
+        fs::write(&old_bin, b"old").unwrap();
+        #[cfg(windows)]
+        assert_eq!(resolve_relaunch_binary_path(&old_bin), real_bin);
+        #[cfg(not(windows))]
+        assert_eq!(resolve_relaunch_binary_path(&old_bin), old_bin);
+
+        assert_eq!(resolve_relaunch_binary_path(&real_bin), real_bin);
     }
 }
