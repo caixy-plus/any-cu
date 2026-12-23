@@ -56,7 +56,7 @@ export function DashboardApp({
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [tabSlideClass, setTabSlideClass] = useState("");
   const [isMacOs, setIsMacOs] = useState(true);
-  const [currentVersion, setCurrentVersion] = useState("0.2.3");
+  const [currentVersion, setCurrentVersion] = useState("0.2.4");
   const [exePath, setExePath] = useState("anycu");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
