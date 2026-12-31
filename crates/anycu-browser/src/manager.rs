@@ -632,18 +632,14 @@ impl BrowserManager {
 
         let (png_bytes, image_mime, width, height, view_bounds) =
             if matches!(mode, ObservationMode::Image | ObservationMode::Full) {
-                let capture_params = if fast_jpeg {
-                    json!({ "format": "jpeg", "quality": 80 })
-                } else {
-                    json!({ "format": "png" })
-                };
-                let shot = client
-                    .send(
-                        "Page.captureScreenshot",
-                        Some(capture_params),
-                        Some(&session_id),
-                    )
-                    .await?;
+                let shot = capture_screenshot_with_fallback(
+                    &client,
+                    &session_id,
+                    fast_jpeg,
+                    Duration::from_secs(6),
+                    Duration::from_secs(4),
+                )
+                .await?;
                 let b64 = shot
                     .get("data")
                     .and_then(|v| v.as_str())
@@ -654,7 +650,12 @@ impl BrowserManager {
                     .map_err(|e| BrowserError::InvalidResponse(e.to_string()))?;
                 let dims = parse_image_dimensions(&bytes);
                 let metrics = client
-                    .send("Page.getLayoutMetrics", None, Some(&session_id))
+                    .send_with_timeout(
+                        "Page.getLayoutMetrics",
+                        None,
+                        Some(&session_id),
+                        Duration::from_secs(2),
+                    )
                     .await
                     .ok();
                 let view_bounds = metrics.as_ref().and_then(extract_css_viewport_bounds);
@@ -1308,6 +1309,45 @@ impl BrowserManager {
     }
 }
 
+async fn capture_screenshot_with_fallback(
+    client: &CdpClient,
+    session_id: &str,
+    fast_jpeg: bool,
+    primary_timeout: Duration,
+    fallback_timeout: Duration,
+) -> Result<Value, BrowserError> {
+    let mut primary = if fast_jpeg {
+        json!({ "format": "jpeg", "quality": 80 })
+    } else {
+        json!({ "format": "png" })
+    };
+    match client
+        .send_with_timeout(
+            "Page.captureScreenshot",
+            Some(primary.clone()),
+            Some(session_id),
+            primary_timeout,
+        )
+        .await
+    {
+        Ok(shot) => Ok(shot),
+        Err(BrowserError::Timeout) => {
+            // Retry once without forcing a fresh composited surface; never call Page.bringToFront.
+            primary["fromSurface"] = Value::Bool(false);
+            primary["optimizeForSpeed"] = Value::Bool(true);
+            client
+                .send_with_timeout(
+                    "Page.captureScreenshot",
+                    Some(primary),
+                    Some(session_id),
+                    fallback_timeout,
+                )
+                .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn extract_css_viewport_bounds(metrics: &Value) -> Option<Rect> {
     let vp = metrics
         .get("cssVisualViewport")
@@ -1917,5 +1957,53 @@ mod tests {
             recorded.last().map(|(m, _)| m.as_str()),
             Some("Input.insertText")
         );
+    }
+
+    #[tokio::test]
+    async fn capture_screenshot_timeout_falls_back_without_bring_to_front() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_c = Arc::clone(&seen);
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap().to_string();
+                let params = v.get("params").cloned().unwrap_or(Value::Null);
+                seen_c.lock().await.push((method.clone(), params.clone()));
+                if method == "Page.captureScreenshot" && params.get("fromSurface") == Some(&Value::Bool(false)) {
+                    let reply = json!({ "id": id, "result": { "data": "ok_fallback" } });
+                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                }
+                // Deliberately hang the first Page.captureScreenshot call.
+            }
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        let shot = capture_screenshot_with_fallback(
+            &client,
+            "s1",
+            true,
+            Duration::from_millis(80),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shot["data"], "ok_fallback");
+
+        let calls = seen.lock().await.clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "Page.captureScreenshot");
+        assert_eq!(calls[1].0, "Page.captureScreenshot");
+        assert_eq!(calls[1].1["fromSurface"], false);
+        assert_eq!(calls[1].1["optimizeForSpeed"], true);
+        assert!(!calls.iter().any(|(m, _)| m == "Page.bringToFront" || m == "Target.activateTarget"));
     }
 }

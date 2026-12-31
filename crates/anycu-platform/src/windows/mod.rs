@@ -106,11 +106,28 @@ impl DesktopBackend for WindowsBackend {
         resolved_backend_key: Option<&str>,
         resolved_rect: Option<Rect>,
     ) -> ActionReceipt {
+        self.execute_action_with_node(req, None, resolved_backend_key, resolved_rect)
+            .await
+    }
+
+    async fn execute_action_with_node(
+        &self,
+        req: &ActionRequest,
+        node_hint: Option<&anycu_core::UiNode>,
+        resolved_backend_key: Option<&str>,
+        resolved_rect: Option<Rect>,
+    ) -> ActionReceipt {
         let start = Instant::now();
         let req_clone = req.clone();
+        let hint_owned = node_hint.cloned();
         let key_owned = resolved_backend_key.map(ToString::to_string);
         let res = tokio::task::spawn_blocking(move || {
-            execute_sync(&req_clone, key_owned.as_deref(), resolved_rect)
+            execute_sync_with_hint(
+                &req_clone,
+                hint_owned.as_ref(),
+                key_owned.as_deref(),
+                resolved_rect,
+            )
         })
         .await;
 
@@ -253,6 +270,7 @@ fn run_bg_msg_with_visual_check<F>(
     window_id: u64,
     locked: bool,
     settle_ms: u64,
+    retry_settle_ms: u64,
     send: F,
 ) -> Result<(bool, bool, String), PlatformError>
 where
@@ -270,15 +288,31 @@ where
     if settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
     }
-    let Some(after_sig) = sample_sig(window_id) else {
+    let Some(mut after_sig) = sample_sig(window_id) else {
         return Ok((false, false, cls));
     };
-    let changed = anycu_core::diff_dirty_roi(&prev_sig, &after_sig, 4).is_some();
+    let mut changed = anycu_core::diff_dirty_roi(&prev_sig, &after_sig, 4).is_some();
+    if !changed && retry_settle_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(retry_settle_ms));
+        if let Some(second_sig) = sample_sig(window_id) {
+            after_sig = second_sig;
+            changed = anycu_core::diff_dirty_roi(&prev_sig, &after_sig, 4).is_some();
+        }
+    }
     Ok((changed, true, cls))
 }
 
 pub fn execute_sync(
     req: &ActionRequest,
+    backend_key: Option<&str>,
+    resolved_rect: Option<Rect>,
+) -> Result<(ChannelKind, bool, Option<String>), PlatformError> {
+    execute_sync_with_hint(req, None, backend_key, resolved_rect)
+}
+
+pub fn execute_sync_with_hint(
+    req: &ActionRequest,
+    node_hint: Option<&anycu_core::UiNode>,
     backend_key: Option<&str>,
     resolved_rect: Option<Rect>,
 ) -> Result<(ChannelKind, bool, Option<String>), PlatformError> {
@@ -356,17 +390,27 @@ pub fn execute_sync(
             let mut uia_reasons = Vec::new();
 
             if route != crate::windows_logic::WindowsClickRoute::BgMsgOnly && uia_eligible && !popup_key
-                && let Some(path) = backend_key
+                && (backend_key.is_some() || node_hint.is_some())
             {
-                match uia::perform_uia_action(window_id, path, uia::UiaActionKind::Click) {
-                    Ok(pattern) => {
-                        return Ok((
-                            ChannelKind::Uia,
-                            true,
-                            Some(crate::windows_logic::format_uia_click_delivery_note(
-                                pattern, false,
-                            )),
-                        ));
+                let hint = node_hint.map(|n| uia::UiaRebindHint {
+                    role: &n.role,
+                    name: n.name.as_deref(),
+                    identifier: n.identifier.as_deref(),
+                    bounds: resolved_rect.or(n.bounds),
+                });
+                match uia::perform_uia_action_with_hint(
+                    window_id,
+                    backend_key,
+                    hint.as_ref(),
+                    uia::UiaActionKind::Click,
+                ) {
+                    Ok((pattern, was_rebound)) => {
+                        let note = if was_rebound {
+                            crate::windows_logic::format_uia_rebind_delivery_note(pattern)
+                        } else {
+                            crate::windows_logic::format_uia_click_delivery_note(pattern, false)
+                        };
+                        return Ok((ChannelKind::Uia, true, Some(note)));
                     }
                     Err(e) => uia_reasons.push(format!("ref: {e}")),
                 }
@@ -405,7 +449,7 @@ pub fn execute_sync(
             }
             let uia_reason = (!uia_reasons.is_empty()).then(|| uia_reasons.join("; "));
             let (verified, visual_checked, target_class) =
-                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                run_bg_msg_with_visual_check(window_id, locked, 45, 65, || {
                     win32::post_click(recipient, pt, *button, *count, *hold_ms)
                 })?;
             Ok((
@@ -466,7 +510,7 @@ pub fn execute_sync(
                 ));
             }
             let (verified, visual_checked, target_class) =
-                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                run_bg_msg_with_visual_check(window_id, locked, 45, 0, || {
                     if *clear {
                         let _ = win32::post_key_sequence(window_id, "ctrl+a backspace");
                     }
@@ -493,7 +537,7 @@ pub fn execute_sync(
             }
             let mut restored = false;
             let (verified, visual_checked, _) =
-                run_bg_msg_with_visual_check(window_id, locked, 0, || {
+                run_bg_msg_with_visual_check(window_id, locked, 0, 0, || {
                     restored = win32::clipboard_safe_paste(window_id, text)?;
                     Ok(String::new())
                 })?;
@@ -515,7 +559,7 @@ pub fn execute_sync(
         }
         ActionRequest::PressKey { keys, .. } => {
             let (verified, visual_checked, target_class) =
-                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                run_bg_msg_with_visual_check(window_id, locked, 45, 0, || {
                     win32::post_key_sequence(window_id, keys)
                 })?;
             Ok((
@@ -595,7 +639,7 @@ pub fn execute_sync(
         } => {
             let recipient = win32::observed_input_window(window_id, *from, backend_key)?;
             let (verified, visual_checked, target_class) =
-                run_bg_msg_with_visual_check(window_id, locked, 45, || {
+                run_bg_msg_with_visual_check(window_id, locked, 45, 0, || {
                     win32::post_drag(recipient, *from, *to, *steps)
                 })?;
             Ok((

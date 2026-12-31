@@ -25,8 +25,8 @@ use crate::PlatformError;
 use crate::windows::win32::hwnd_from_u64;
 use crate::windows_logic::{
     MAX_UIA_DEPTH, MAX_UIA_HIT_TEST_ANCESTORS, MAX_UIA_NODES, MAX_UIA_RAW_DEPTH,
-    MAX_UIA_WALKER_NODES, UiaExpandAction, is_passthrough_uia_wrapper, parse_uia_path,
-    uia_expand_collapse_action,
+    MAX_UIA_WALKER_NODES, UiaExpandAction, UiaRebindCandidate, is_passthrough_uia_wrapper,
+    parse_uia_path, select_uia_rebind_candidate, uia_expand_collapse_action,
 };
 
 struct ComGuard(bool);
@@ -552,8 +552,220 @@ fn try_uia_click_with_mode(
     ))
 }
 
-fn try_uia_click(elem: &IUIAutomationElement) -> Result<&'static str, PlatformError> {
-    try_uia_click_with_mode(elem, false)
+pub struct UiaRebindHint<'a> {
+    pub role: &'a str,
+    pub name: Option<&'a str>,
+    pub identifier: Option<&'a str>,
+    pub bounds: Option<Rect>,
+}
+
+fn role_matches_hint(actual: &str, expected: &str) -> bool {
+    fn bare(s: &str) -> &str {
+        if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("AX")) {
+            &s[2..]
+        } else {
+            s
+        }
+    }
+    bare(actual).eq_ignore_ascii_case(bare(expected))
+}
+
+fn element_matches_hint(elem: &IUIAutomationElement, hint: &UiaRebindHint<'_>) -> bool {
+    let role_id = unsafe { elem.CurrentControlType() }.map(|c| c.0).unwrap_or(0);
+    let actual_role = control_type_name(role_id);
+    if !role_matches_hint(actual_role, hint.role) {
+        return false;
+    }
+    if let Some(exp_name) = hint.name.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual_name = unsafe { elem.CurrentName() }
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if actual_name.trim() != exp_name {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_rebind_candidates(
+    elem: &IUIAutomationElement,
+    hint: &UiaRebindHint<'_>,
+    raw_depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<(IUIAutomationElement, UiaRebindCandidate)>,
+) {
+    if *visited >= MAX_UIA_NODES || raw_depth > MAX_UIA_RAW_DEPTH || out.len() >= 64 {
+        return;
+    }
+    *visited += 1;
+
+    let role_id = unsafe { elem.CachedControlType() }.map(|c| c.0).unwrap_or(0);
+    let role = control_type_name(role_id);
+    if role_matches_hint(role, hint.role) {
+        let name = unsafe { elem.CachedName() }
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let identifier = unsafe { elem.CachedAutomationId() }
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let name_match = hint
+            .name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .zip(name.as_deref().map(str::trim))
+            .is_some_and(|(e, a)| e == a);
+        let id_match = hint
+            .identifier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .zip(identifier.as_deref().map(str::trim))
+            .is_some_and(|(e, a)| e == a);
+        if name_match || id_match {
+            let enabled = unsafe { elem.CachedIsEnabled() }
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let bounds = unsafe { elem.CachedBoundingRectangle() }.ok().map(|r| Rect {
+                x: r.left as f64,
+                y: r.top as f64,
+                width: (r.right - r.left).max(0) as f64,
+                height: (r.bottom - r.top).max(0) as f64,
+            });
+            let idx = out.len();
+            out.push((
+                elem.clone(),
+                UiaRebindCandidate {
+                    index: idx,
+                    role: role.to_string(),
+                    name,
+                    identifier,
+                    bounds,
+                    enabled,
+                },
+            ));
+        }
+    }
+
+    if *visited < MAX_UIA_NODES
+        && raw_depth < MAX_UIA_RAW_DEPTH
+        && out.len() < 64
+        && let Ok(arr) = unsafe { elem.GetCachedChildren() }
+        && let Ok(len) = unsafe { arr.Length() }
+    {
+        for idx in 0..len {
+            if *visited >= MAX_UIA_NODES || out.len() >= 64 {
+                break;
+            }
+            if let Ok(child) = unsafe { arr.GetElement(idx) } {
+                collect_rebind_candidates(&child, hint, raw_depth + 1, visited, out);
+            }
+        }
+    }
+}
+
+fn rebind_uia_element(
+    hwnd_u64: u64,
+    hint: &UiaRebindHint<'_>,
+) -> Result<IUIAutomationElement, PlatformError> {
+    let hwnd = hwnd_from_u64(hwnd_u64)?;
+    let uia = create_uia()?;
+    let cache_req = build_subtree_cache_request(&uia)?;
+    let cached_root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &cache_req) }
+        .map_err(|e| PlatformError::NotFound(format!("UIA rebind cache failed: {e}")))?;
+
+    let mut visited = 0usize;
+    let mut pairs = Vec::new();
+    collect_rebind_candidates(&cached_root, hint, 0, &mut visited, &mut pairs);
+    let candidates: Vec<UiaRebindCandidate> = pairs.iter().map(|(_, c)| c.clone()).collect();
+    let Some(picked) = select_uia_rebind_candidate(
+        hint.role,
+        hint.name,
+        hint.identifier,
+        hint.bounds,
+        &candidates,
+    ) else {
+        return Err(PlatformError::NotFound(format!(
+            "UIA rebind found no unique match for {} {:?}",
+            hint.role, hint.name
+        )));
+    };
+    Ok(pairs.swap_remove(picked).0)
+}
+
+fn execute_uia_action_on_element(
+    elem: &IUIAutomationElement,
+    action: UiaActionKind<'_>,
+    use_cache: bool,
+) -> Result<&'static str, PlatformError> {
+    match action {
+        UiaActionKind::Click => try_uia_click_with_mode(elem, use_cache),
+        UiaActionKind::SetValue(val) => {
+            let vp = get_pattern::<IUIAutomationValuePattern>(elem, UIA_ValuePatternId, use_cache)
+                .ok_or_else(|| {
+                    PlatformError::BackgroundDeliveryUnsupported(
+                        "element does not support ValuePattern".into(),
+                    )
+                })?;
+            let bstr = BSTR::from(val);
+            unsafe { vp.SetValue(&bstr) }
+                .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+            Ok("ValuePattern")
+        }
+        UiaActionKind::Select(target_val) => {
+            if let Some(sel) = get_pattern::<IUIAutomationSelectionItemPattern>(
+                elem,
+                UIA_SelectionItemPatternId,
+                use_cache,
+            ) {
+                unsafe { sel.Select() }
+                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+                return Ok("SelectionItemPattern");
+            }
+            if let Some(vp) =
+                get_pattern::<IUIAutomationValuePattern>(elem, UIA_ValuePatternId, use_cache)
+            {
+                let bstr = BSTR::from(target_val);
+                unsafe { vp.SetValue(&bstr) }
+                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
+                return Ok("ValuePattern");
+            }
+            let _ = Interface::as_raw(elem);
+            Err(PlatformError::BackgroundDeliveryUnsupported(
+                "element does not support SelectionItem or Value pattern".into(),
+            ))
+        }
+    }
+}
+
+pub fn perform_uia_action_with_hint(
+    hwnd_u64: u64,
+    path: Option<&str>,
+    hint: Option<&UiaRebindHint<'_>>,
+    action: UiaActionKind<'_>,
+) -> Result<(&'static str, bool), PlatformError> {
+    let _com = ComGuard::init();
+    let mut path_err = None;
+    if let Some(p) = path {
+        match resolve_uia_by_path(hwnd_u64, p) {
+            Ok(elem) => {
+                let consistent = hint.is_none_or(|h| element_matches_hint(&elem, h));
+                if consistent {
+                    return execute_uia_action_on_element(&elem, action, false).map(|pat| (pat, false));
+                }
+                path_err = Some(PlatformError::NotFound(format!(
+                    "UIA node `{p}` drifted from expected identity"
+                )));
+            }
+            Err(e) => path_err = Some(e),
+        }
+    }
+    if let Some(h) = hint {
+        let rebound = rebind_uia_element(hwnd_u64, h)?;
+        return execute_uia_action_on_element(&rebound, action, true).map(|pat| (pat, true));
+    }
+    Err(path_err.unwrap_or_else(|| PlatformError::NotFound("UIA path missing".into())))
 }
 
 pub fn perform_uia_action(
@@ -561,43 +773,7 @@ pub fn perform_uia_action(
     path: &str,
     action: UiaActionKind<'_>,
 ) -> Result<&'static str, PlatformError> {
-    let _com = ComGuard::init();
-    let elem = resolve_uia_by_path(hwnd_u64, path)?;
-    match action {
-        UiaActionKind::Click => try_uia_click(&elem),
-        UiaActionKind::SetValue(val) => {
-            let vp =
-                unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
-            let bstr = BSTR::from(val);
-            unsafe { vp.SetValue(&bstr) }
-                .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
-            Ok("ValuePattern")
-        }
-        UiaActionKind::Select(target_val) => {
-            if let Ok(sel) = unsafe {
-                elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                )
-            } {
-                unsafe { sel.Select() }
-                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
-                return Ok("SelectionItemPattern");
-            }
-            if let Ok(vp) =
-                unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            {
-                let bstr = BSTR::from(target_val);
-                unsafe { vp.SetValue(&bstr) }
-                    .map_err(|e| PlatformError::BackgroundDeliveryUnsupported(e.to_string()))?;
-                return Ok("ValuePattern");
-            }
-            let _ = Interface::as_raw(&elem);
-            Err(PlatformError::BackgroundDeliveryUnsupported(
-                "element does not support SelectionItem or Value pattern".into(),
-            ))
-        }
-    }
+    perform_uia_action_with_hint(hwnd_u64, Some(path), None, action).map(|(p, _)| p)
 }
 
 /// Resolve membership before trying any pattern. A desktop-wide hit may belong to an

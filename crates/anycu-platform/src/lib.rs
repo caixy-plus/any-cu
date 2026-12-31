@@ -176,6 +176,16 @@ pub trait DesktopBackend: Send + Sync {
         resolved_backend_key: Option<&str>,
         resolved_rect: Option<Rect>,
     ) -> ActionReceipt;
+    async fn execute_action_with_node(
+        &self,
+        req: &ActionRequest,
+        _node_hint: Option<&anycu_core::UiNode>,
+        resolved_backend_key: Option<&str>,
+        resolved_rect: Option<Rect>,
+    ) -> ActionReceipt {
+        self.execute_action(req, resolved_backend_key, resolved_rect)
+            .await
+    }
     /// Re-read a single grounded control. Native AX overrides this to avoid walking the tree.
     async fn read_toggle(
         &self,

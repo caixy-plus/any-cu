@@ -78,6 +78,124 @@ pub fn format_uia_click_delivery_note(pattern: &str, hit_test: bool) -> String {
     }
 }
 
+pub fn format_uia_rebind_delivery_note(pattern: &str) -> String {
+    format!("delivered via UIA rebind {pattern}")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiaRebindCandidate {
+    pub index: usize,
+    pub role: String,
+    pub name: Option<String>,
+    pub identifier: Option<String>,
+    pub bounds: Option<Rect>,
+    pub enabled: bool,
+}
+
+fn bare_role_eq(a: &str, b: &str) -> bool {
+    fn bare(s: &str) -> &str {
+        if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("AX")) {
+            &s[2..]
+        } else {
+            s
+        }
+    }
+    bare(a).eq_ignore_ascii_case(bare(b))
+}
+
+fn center_distance(a: Rect, b: Rect) -> f64 {
+    let ca = a.center();
+    let cb = b.center();
+    ((ca.x - cb.x).powi(2) + (ca.y - cb.y).powi(2)).sqrt()
+}
+
+/// Selects a unique, occlusion-proof UIA rebind candidate matching role + (identifier or name)
+/// and proximity when a previously observed UIA path vanished or drifted after a WebView2 re-render.
+pub fn select_uia_rebind_candidate(
+    expected_role: &str,
+    expected_name: Option<&str>,
+    expected_identifier: Option<&str>,
+    expected_bounds: Option<Rect>,
+    candidates: &[UiaRebindCandidate],
+) -> Option<usize> {
+    let exp_name = expected_name.map(str::trim).filter(|s| !s.is_empty());
+    let exp_id = expected_identifier.map(str::trim).filter(|s| !s.is_empty());
+    if exp_name.is_none() && exp_id.is_none() {
+        return None;
+    }
+
+    let mut matched: Vec<&UiaRebindCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            if !c.enabled || !bare_role_eq(&c.role, expected_role) {
+                return false;
+            }
+            let id_ok = exp_id
+                .zip(c.identifier.as_deref().map(str::trim))
+                .is_some_and(|(e, actual)| !actual.is_empty() && e == actual);
+            let name_ok = exp_name
+                .zip(c.name.as_deref().map(str::trim))
+                .is_some_and(|(e, actual)| !actual.is_empty() && e == actual);
+            match (exp_id, exp_name) {
+                (Some(_), Some(_)) => id_ok && name_ok,
+                (Some(_), None) => id_ok,
+                (None, Some(_)) => name_ok,
+                (None, None) => false,
+            }
+        })
+        .collect();
+
+    // If identifier+name was too strict (e.g. dynamic automation ID), fall back to exact name match.
+    if matched.is_empty()
+        && let Some(name) = exp_name
+        && exp_id.is_some()
+    {
+        matched = candidates
+            .iter()
+            .filter(|c| {
+                c.enabled
+                    && bare_role_eq(&c.role, expected_role)
+                    && c.name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|actual| !actual.is_empty() && actual == name)
+            })
+            .collect();
+    }
+
+    if matched.is_empty() {
+        return None;
+    }
+    if matched.len() == 1 {
+        let only = matched[0];
+        let ok = match (expected_bounds, only.bounds) {
+            (Some(eb), Some(cb)) => center_distance(eb, cb) <= 240.0,
+            _ => true,
+        };
+        return ok.then_some(only.index);
+    }
+
+    let exp_b = expected_bounds?;
+    let mut scored: Vec<(f64, &UiaRebindCandidate)> = matched
+        .into_iter()
+        .filter_map(|c| c.bounds.map(|cb| (center_distance(exp_b, cb), c)))
+        .collect();
+    if scored.len() < 2 {
+        return scored.first().filter(|(d, _)| *d <= 96.0).map(|(_, c)| c.index);
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (best_dist, best) = scored[0];
+    let (second_dist, second) = scored[1];
+    let best_bounds = best.bounds?;
+    let second_bounds = second.bounds?;
+    let unique_overlap = rects_intersect(best_bounds, exp_b) && !rects_intersect(second_bounds, exp_b);
+    if best_dist <= 96.0 && (second_dist - best_dist >= 16.0 || unique_overlap) {
+        Some(best.index)
+    } else {
+        None
+    }
+}
+
 pub fn format_win32_bg_note(
     base: &str,
     target_class: Option<&str>,
@@ -1143,5 +1261,50 @@ mod tests {
         assert_eq!(ok_note, "delivered via PostMessageW -> Tao");
         let unverified_note = format_win32_bg_note("delivered via PostMessageW", Some("Tao"), false, false);
         assert!(unverified_note.contains("unverified enqueue"));
+    }
+
+    #[test]
+    fn uia_rebind_selects_unique_or_unambiguous_candidate_and_rejects_ambiguity() {
+        let mk = |index: usize, role: &str, name: Option<&str>, id: Option<&str>, y: f64, enabled: bool| {
+            UiaRebindCandidate {
+                index,
+                role: role.into(),
+                name: name.map(Into::into),
+                identifier: id.map(Into::into),
+                bounds: Some(Rect { x: 100.0, y, width: 80.0, height: 32.0 }),
+                enabled,
+            }
+        };
+        let exp_b = Some(Rect { x: 100.0, y: 200.0, width: 80.0, height: 32.0 });
+
+        // Unique match shifted vertically within 240px succeeds.
+        let single = vec![mk(0, "Button", Some("Run"), None, 320.0, true)];
+        assert_eq!(select_uia_rebind_candidate("Button", Some("Run"), None, exp_b, &single), Some(0));
+
+        // Unique match shifted beyond 240px is rejected.
+        let too_far = vec![mk(0, "Button", Some("Run"), None, 600.0, true)];
+        assert_eq!(select_uia_rebind_candidate("Button", Some("Run"), None, exp_b, &too_far), None);
+
+        // Disabled candidate is skipped.
+        let disabled = vec![mk(0, "Button", Some("Run"), None, 200.0, false)];
+        assert_eq!(select_uia_rebind_candidate("Button", Some("Run"), None, exp_b, &disabled), None);
+
+        // Anonymous candidate is rejected.
+        let anon = vec![mk(0, "Button", None, None, 200.0, true)];
+        assert_eq!(select_uia_rebind_candidate("Button", None, None, exp_b, &anon), None);
+
+        // Ambiguous duplicate buttons equidistant from expected bounds are rejected.
+        let ambig = vec![
+            mk(0, "Button", Some("Run"), None, 180.0, true),
+            mk(1, "Button", Some("Run"), None, 220.0, true),
+        ];
+        assert_eq!(select_uia_rebind_candidate("Button", Some("Run"), None, exp_b, &ambig), None);
+
+        // Duplicate buttons where one is clearly closer succeeds.
+        let clear = vec![
+            mk(0, "Button", Some("Run"), None, 205.0, true),
+            mk(1, "Button", Some("Run"), None, 310.0, true),
+        ];
+        assert_eq!(select_uia_rebind_candidate("Button", Some("Run"), None, exp_b, &clear), Some(0));
     }
 }

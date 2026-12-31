@@ -278,6 +278,29 @@ impl BrowserDiscovery {
         }
     }
 
+    /// Chromium launch arguments that prevent occluded/background windows from throttling input
+    /// ACKs (~5s stall) or stalling `Page.captureScreenshot` without stealing focus or adding
+    /// automation detection flags.
+    pub fn stealth_launch_extra_args() -> &'static [&'static str] {
+        #[cfg(target_os = "windows")]
+        {
+            &[
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+                "--disable-features=CalculateNativeWinOcclusion",
+            ]
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            &[
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+            ]
+        }
+    }
+
     #[cfg(unix)]
     async fn launch_unix_pipe(
         executable: &Path,
@@ -297,6 +320,7 @@ impl BrowserDiscovery {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .args(Self::stealth_launch_extra_args())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -386,6 +410,7 @@ impl BrowserDiscovery {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .args(Self::stealth_launch_extra_args())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -658,6 +683,17 @@ mod tests {
         assert!(is_local_port_reachable(p2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stealth_launch_flags_prevent_occlusion_without_automation_markers() {
+        let args = BrowserDiscovery::stealth_launch_extra_args();
+        assert!(args.contains(&"--disable-backgrounding-occluded-windows"));
+        assert!(args.contains(&"--disable-renderer-backgrounding"));
+        assert!(args.contains(&"--disable-background-timer-throttling"));
+        assert!(!args.iter().any(|a| a.contains("enable-automation")));
+        #[cfg(target_os = "windows")]
+        assert!(args.contains(&"--disable-features=CalculateNativeWinOcclusion"));
     }
 
     #[cfg(unix)]

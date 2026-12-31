@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anycu_core::{
     LinkedEmulatorWindow, MobileDeviceInfo, MobileEnvironmentStatus, MobilePlatform,
@@ -10,7 +10,7 @@ use anycu_core::{
 };
 use async_trait::async_trait;
 use image::ImageFormat;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::driver::{
     ActiveRecording, DefaultMobileDriver, MobileAppInfo, MobileCrashInfo, MobileDriver,
@@ -32,6 +32,8 @@ pub struct MobileManager {
     driver: Arc<dyn MobileDriver>,
     linked_overrides: RwLock<HashMap<String, LinkedEmulatorWindow>>,
     active_recordings: Mutex<HashMap<String, ActiveRecording>>,
+    last_status: Arc<RwLock<Option<MobileEnvironmentStatus>>>,
+    refresh_in_flight: Arc<Mutex<Option<Arc<Notify>>>>,
 }
 
 impl MobileManager {
@@ -40,6 +42,8 @@ impl MobileManager {
             driver,
             linked_overrides: RwLock::new(HashMap::new()),
             active_recordings: Mutex::new(HashMap::new()),
+            last_status: Arc::new(RwLock::new(None)),
+            refresh_in_flight: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -55,11 +59,60 @@ impl MobileManager {
         &self.driver
     }
 
-    pub async fn discover_environment(
+    /// Probes raw mobile environment status. When `soft_budget` is `Some`, spawns at most one
+    /// single-flight refresh task (zero background timers when idle) and returns cached status
+    /// if a cold-start `adb` probe exceeds the budget.
+    pub async fn probe_raw_environment(
         &self,
+        soft_budget: Option<Duration>,
+    ) -> MobileEnvironmentStatus {
+        let Some(budget) = soft_budget else {
+            let fresh = self.driver.environment_status().await;
+            *self.last_status.write().await = Some(fresh.clone());
+            return fresh;
+        };
+
+        let mut in_flight = self.refresh_in_flight.lock().await;
+        let notify = if let Some(existing) = in_flight.as_ref() {
+            Arc::clone(existing)
+        } else {
+            let notify = Arc::new(Notify::new());
+            *in_flight = Some(Arc::clone(&notify));
+            let driver = Arc::clone(&self.driver);
+            let cache = Arc::clone(&self.last_status);
+            let slot = Arc::clone(&self.refresh_in_flight);
+            let notify_task = Arc::clone(&notify);
+            tokio::spawn(async move {
+                let fresh = driver.environment_status().await;
+                *cache.write().await = Some(fresh);
+                let mut guard = slot.lock().await;
+                if guard.as_ref().is_some_and(|n| Arc::ptr_eq(n, &notify_task)) {
+                    *guard = None;
+                }
+                notify_task.notify_waiters();
+            });
+            notify
+        };
+
+        // Register waiter while still holding `in_flight` so a fast task cannot notify before we listen.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(in_flight);
+        let _ = tokio::time::timeout(budget, notified).await;
+
+        self.last_status
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    }
+
+    pub async fn link_environment_windows(
+        &self,
+        mut status: MobileEnvironmentStatus,
         desktop_windows: &[WindowInfo],
     ) -> MobileEnvironmentStatus {
-        let mut status = self.driver.environment_status().await;
         let auto_links = match_emulator_windows(&status.devices, desktop_windows);
         let overrides = self.linked_overrides.read().await;
 
@@ -84,6 +137,14 @@ impl MobileManager {
         }
 
         status
+    }
+
+    pub async fn discover_environment(
+        &self,
+        desktop_windows: &[WindowInfo],
+    ) -> MobileEnvironmentStatus {
+        let status = self.probe_raw_environment(None).await;
+        self.link_environment_windows(status, desktop_windows).await
     }
 
     pub async fn set_linked_window(
@@ -521,5 +582,107 @@ mod tests {
             mgr.driver().tap("emulator-5554", 10.0, 20.0, 1, 35).await,
             Err(MobileError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn probe_raw_environment_respects_soft_budget_and_warms_cache() {
+        struct SlowDriver;
+
+        #[async_trait]
+        impl MobileDriver for SlowDriver {
+            async fn environment_status(&self) -> MobileEnvironmentStatus {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                MobileEnvironmentStatus {
+                    adb_path: Some("/usr/bin/adb".into()),
+                    ..Default::default()
+                }
+            }
+            async fn list_devices(&self) -> Result<Vec<MobileDeviceInfo>, MobileError> { Ok(vec![]) }
+            async fn list_offline_emulators(&self) -> Result<Vec<OfflineEmulatorProfile>, MobileError> { Ok(vec![]) }
+            async fn connect(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn disconnect(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn launch_emulator(&self, _: &str, _: Option<MobilePlatform>, _: bool) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_screen_size(&self, _: &str) -> Result<MobileScreenSize, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn observe(&self, _: &str, _: bool, _: bool) -> Result<MobileObserveData, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn screenshot_png(&self, _: &str) -> Result<Vec<u8>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn tap(&self, _: &str, _: f64, _: f64, _: u8, _: u64) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn swipe(&self, _: &str, _: f64, _: f64, _: f64, _: f64, _: u64) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn press_button(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn type_text(&self, _: &str, _: &str, _: bool) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn list_apps(&self, _: &str) -> Result<Vec<MobileAppInfo>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn foreground_app(&self, _: &str) -> Result<Option<String>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn launch_app(&self, _: &str, _: &str, _: Option<&str>, _: Option<&[String]>, _: Option<&BTreeMap<String, String>>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn terminate_app(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn clear_app_data(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn install_app(&self, _: &str, _: &Path) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn uninstall_app(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn open_url(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_orientation(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_orientation(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn fold(&self, _: &str, _: Option<&str>, _: Option<f64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_location(&self, _: &str, _: Option<f64>, _: Option<f64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_clipboard(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_clipboard(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_logs(&self, _: &str, _: usize, _: Option<&[String]>) -> Result<Vec<String>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn list_crashes(&self, _: &str) -> Result<Vec<MobileCrashInfo>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_crash(&self, _: &str, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn start_recording(&self, _: &str, _: &str, _: Option<u64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn stop_recording(&self, _: &str, _: &str, _: &Path) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+        }
+
+        let mgr = MobileManager::new(Arc::new(SlowDriver));
+        let started = std::time::Instant::now();
+        let first = mgr.probe_raw_environment(Some(Duration::from_millis(40))).await;
+        assert!(started.elapsed() < Duration::from_millis(160));
+        assert!(first.adb_path.is_none());
+
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        let second = mgr.probe_raw_environment(Some(Duration::from_millis(20))).await;
+        assert_eq!(second.adb_path.as_deref(), Some("/usr/bin/adb"));
+
+        // Fast driver (0ms) must return well before a large soft_budget without missed-notify stall.
+        struct FastDriver;
+        #[async_trait]
+        impl MobileDriver for FastDriver {
+            async fn environment_status(&self) -> MobileEnvironmentStatus {
+                MobileEnvironmentStatus { adb_path: Some("/fast/adb".into()), ..Default::default() }
+            }
+            async fn list_devices(&self) -> Result<Vec<MobileDeviceInfo>, MobileError> { Ok(vec![]) }
+            async fn list_offline_emulators(&self) -> Result<Vec<OfflineEmulatorProfile>, MobileError> { Ok(vec![]) }
+            async fn connect(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn disconnect(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn launch_emulator(&self, _: &str, _: Option<MobilePlatform>, _: bool) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_screen_size(&self, _: &str) -> Result<MobileScreenSize, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn observe(&self, _: &str, _: bool, _: bool) -> Result<MobileObserveData, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn screenshot_png(&self, _: &str) -> Result<Vec<u8>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn tap(&self, _: &str, _: f64, _: f64, _: u8, _: u64) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn swipe(&self, _: &str, _: f64, _: f64, _: f64, _: f64, _: u64) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn press_button(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn type_text(&self, _: &str, _: &str, _: bool) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn list_apps(&self, _: &str) -> Result<Vec<MobileAppInfo>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn foreground_app(&self, _: &str) -> Result<Option<String>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn launch_app(&self, _: &str, _: &str, _: Option<&str>, _: Option<&[String]>, _: Option<&BTreeMap<String, String>>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn terminate_app(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn clear_app_data(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn install_app(&self, _: &str, _: &Path) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn uninstall_app(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn open_url(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_orientation(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_orientation(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn fold(&self, _: &str, _: Option<&str>, _: Option<f64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_location(&self, _: &str, _: Option<f64>, _: Option<f64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_clipboard(&self, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn set_clipboard(&self, _: &str, _: &str) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_logs(&self, _: &str, _: usize, _: Option<&[String]>) -> Result<Vec<String>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn list_crashes(&self, _: &str) -> Result<Vec<MobileCrashInfo>, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn get_crash(&self, _: &str, _: &str) -> Result<String, MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn start_recording(&self, _: &str, _: &str, _: Option<u64>) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+            async fn stop_recording(&self, _: &str, _: &str, _: &Path) -> Result<(), MobileError> { Err(MobileError::Unsupported("".into())) }
+        }
+        let fast_mgr = MobileManager::new(Arc::new(FastDriver));
+        let fast_start = std::time::Instant::now();
+        let fast = fast_mgr.probe_raw_environment(Some(Duration::from_millis(500))).await;
+        assert_eq!(fast.adb_path.as_deref(), Some("/fast/adb"));
+        assert!(fast_start.elapsed() < Duration::from_millis(150));
     }
 }

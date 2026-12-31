@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anycu_core::{
     MobileDeviceInfo, MobileEnvironmentStatus, MobilePlatform, OfflineEmulatorProfile, UiTree,
@@ -301,11 +301,14 @@ pub trait MobileDriver: Send + Sync {
     ) -> Result<(), MobileError>;
 }
 
+const OFFLINE_EMULATORS_CACHE_TTL: Duration = Duration::from_secs(60);
+
 pub struct DefaultMobileDriver {
     android: AndroidBackend,
     ios: IosBackend,
     mobilecli: MobileCliAdapter,
     platform_cache: RwLock<HashMap<String, MobilePlatform>>,
+    offline_cache: RwLock<Option<(Instant, Vec<OfflineEmulatorProfile>)>>,
 }
 
 impl DefaultMobileDriver {
@@ -331,6 +334,7 @@ impl DefaultMobileDriver {
             ios,
             mobilecli,
             platform_cache: RwLock::new(HashMap::new()),
+            offline_cache: RwLock::new(None),
         }
     }
 
@@ -369,13 +373,26 @@ impl DefaultMobileDriver {
             guard.insert(d.device_id.clone(), d.platform);
         }
     }
+    async fn cached_offline_emulators(&self) -> Vec<OfflineEmulatorProfile> {
+        if let Some((fetched_at, cached)) = self.offline_cache.read().await.as_ref()
+            && fetched_at.elapsed() < OFFLINE_EMULATORS_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        let fresh = self.list_offline_emulators().await.unwrap_or_default();
+        *self.offline_cache.write().await = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
 }
 
 #[async_trait]
 impl MobileDriver for DefaultMobileDriver {
     async fn environment_status(&self) -> MobileEnvironmentStatus {
-        let devices = self.list_devices().await.unwrap_or_default();
-        let offline_emulators = self.list_offline_emulators().await.unwrap_or_default();
+        let (devices_res, offline_emulators) = tokio::join!(
+            self.list_devices(),
+            self.cached_offline_emulators(),
+        );
+        let devices = devices_res.unwrap_or_default();
         MobileEnvironmentStatus {
             adb_path: self
                 .android
@@ -449,6 +466,7 @@ impl MobileDriver for DefaultMobileDriver {
         platform: Option<MobilePlatform>,
         headless: bool,
     ) -> Result<String, MobileError> {
+        *self.offline_cache.write().await = None;
         match platform {
             Some(MobilePlatform::Ios) => self.ios.boot_simulator(name).await,
             Some(MobilePlatform::Android) | None => self.android.launch_avd(name, headless).await,
