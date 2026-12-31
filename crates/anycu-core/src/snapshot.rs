@@ -37,6 +37,7 @@ pub struct SnapshotRecord {
 pub struct DisplayGeometry {
     pub screen_bounds: Option<Rect>,
     pub image_bounds: Option<Rect>,
+    pub include_offscreen: bool,
 }
 
 #[derive(Debug, Clone)]

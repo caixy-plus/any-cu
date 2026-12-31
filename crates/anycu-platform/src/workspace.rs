@@ -537,6 +537,9 @@ impl IsolatedWorkspaceProvider for DefaultWorkspaceProvider {
                             fast_jpeg: false,
                             include_ocr: None,
                             som: false,
+                            include_offscreen: None,
+                            wait_for_ms: None,
+                            wait_gone: false,
                         },
                     )
                 })

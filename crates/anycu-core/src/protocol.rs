@@ -531,6 +531,8 @@ pub struct ObserveResult {
     pub dirty_roi_norm: Option<Rect>,
     pub screen_locked: bool,
     pub window_minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_matched: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -567,6 +569,12 @@ pub enum DaemonRequest {
         include_ocr: Option<bool>,
         #[serde(default)]
         som: bool,
+        #[serde(default)]
+        include_offscreen: Option<bool>,
+        #[serde(default)]
+        wait_for_ms: Option<u64>,
+        #[serde(default)]
+        wait_gone: bool,
     },
     WaitSettled {
         target: TargetId,

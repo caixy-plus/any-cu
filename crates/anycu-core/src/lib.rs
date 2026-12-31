@@ -32,8 +32,9 @@ pub use snapshot::{
 };
 pub use som::render_som_annotated_jpeg;
 pub use tree::{
-    NodeMatch, NodeQuery, ObservationOutput, TreeDiff, UiNode, UiTree, diff_trees, find_nodes,
-    render_tree,
+    NodeMatch, NodeQuery, ObservationOutput, RenderTreeOptions, TreeDiff, UiNode, UiTree,
+    diff_trees, find_nodes, render_tree, render_tree_lines, render_tree_lines_with_options,
+    render_tree_with_options,
 };
 pub use types::{
     AppInfo, ChannelKind, EmulatorKind, LinkedEmulatorWindow, MobileDeviceInfo, MobileDeviceType,

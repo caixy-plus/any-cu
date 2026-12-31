@@ -158,7 +158,16 @@ pub struct TreeDiff {
     pub base_snapshot_id: SnapshotId,
     pub unchanged: bool,
     pub removed_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub patch_text: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RenderTreeOptions {
+    /// Projected viewport rectangle (e.g. `(0, 0, width, height)`). When `Some` and `!include_offscreen`,
+    /// nodes outside the viewport + 0.5x half-screen buffer are folded into concise summary lines.
+    pub viewport: Option<Rect>,
+    pub include_offscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,16 +177,37 @@ pub struct ObservationOutput {
     pub offset: usize,
     pub limit: usize,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<TreeDiff>,
+}
+
+fn clip_display_text(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    if single_line.chars().count() > max_chars {
+        let mut out: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        single_line
+    }
 }
 
 pub fn format_node_line(node: &UiNode, depth: usize) -> String {
     let indent = "  ".repeat(depth);
     let mut line = format!("{indent}- {}", node.role);
     if let Some(name) = node.name.as_deref().filter(|s| !s.trim().is_empty()) {
-        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let max_chars = if node.is_interactive() { 160 } else { 100 };
+        let clipped = clip_display_text(name, max_chars);
+        let escaped = clipped.replace('\\', "\\\\").replace('"', "\\\"");
         line.push_str(&format!(" \"{escaped}\""));
     }
 
@@ -216,7 +246,7 @@ pub fn format_node_line(node: &UiNode, depth: usize) -> String {
     line.push_str(&format!(" [{}]", meta.join(", ")));
 
     if let Some(val) = node.value.as_deref().filter(|s| !s.is_empty()) {
-        let clipped: String = val.chars().take(120).collect();
+        let clipped = clip_display_text(val, 120);
         line.push_str(&format!(": {clipped}"));
     }
     line
@@ -267,14 +297,16 @@ impl<'a> TreeFilter<'a> {
     }
 
     fn matches(&self, node: &UiNode, line: &str) -> bool {
+        let text_match = |s: &str| match &self.regex {
+            Some(re) => re.is_match(s),
+            None => self.literal.is_empty() || s.to_lowercase().contains(&self.literal),
+        };
         (!self.interactive || node.is_interactive())
             && self.role.is_none_or(|r| node.matches_role(r))
-            && match &self.regex {
-                Some(re) => re.is_match(line),
-                None => {
-                    self.literal.is_empty() || line.to_lowercase().contains(&self.literal)
-                }
-            }
+            && (text_match(line)
+                || node.name.as_deref().is_some_and(text_match)
+                || node.value.as_deref().is_some_and(text_match)
+                || node.identifier.as_deref().is_some_and(text_match))
     }
 }
 
@@ -283,22 +315,92 @@ pub fn render_tree_lines(
     view: ObservationView,
     filter: Option<&str>,
 ) -> Vec<String> {
-    let filter = TreeFilter::parse(filter.unwrap_or_default());
-    let mut lines = Vec::new();
+    render_tree_lines_with_options(tree, view, filter, RenderTreeOptions::default())
+}
 
+pub fn render_tree_lines_with_options(
+    tree: &UiTree,
+    view: ObservationView,
+    filter: Option<&str>,
+    options: RenderTreeOptions,
+) -> Vec<String> {
+    let raw_filter = filter.unwrap_or_default();
+    let has_filter = !raw_filter.trim().is_empty();
+    let filter = TreeFilter::parse(raw_filter);
+    let flat_filter = has_filter && filter.context == 0;
+    let buffered_vp = if options.include_offscreen {
+        None
+    } else {
+        options.viewport.filter(|vp| vp.width > 0.0 && vp.height > 0.0).map(|vp| {
+            let margin_x = vp.width * 0.5;
+            let margin_y = vp.height * 0.5;
+            (
+                vp.x - margin_x,
+                vp.x + vp.width + margin_x,
+                vp.y - margin_y,
+                vp.y + vp.height + margin_y,
+            )
+        })
+    };
+
+    #[derive(Default)]
+    struct OffscreenCounts {
+        above: usize,
+        below: usize,
+        side: usize,
+    }
+
+    impl OffscreenCounts {
+        fn record(&mut self, b: Rect, min_y: f64, max_y: f64) {
+            if b.y + b.height < min_y {
+                self.above += 1;
+            } else if b.y > max_y {
+                self.below += 1;
+            } else {
+                self.side += 1;
+            }
+        }
+    }
+
+    fn node_is_onscreen(node: &UiNode, vp: Option<(f64, f64, f64, f64)>) -> bool {
+        let Some((min_x, max_x, min_y, max_y)) = vp else {
+            return true;
+        };
+        if node.focused {
+            return true;
+        }
+        let Some(b) = node.bounds else {
+            return true;
+        };
+        if b.width <= 0.0 || b.height <= 0.0 {
+            return true;
+        }
+        b.x <= max_x && b.x + b.width >= min_x && b.y <= max_y && b.y + b.height >= min_y
+    }
+
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    let mut offscreen = OffscreenCounts::default();
+
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         nodes: &[UiNode],
         depth: usize,
         view: ObservationView,
         filter: &TreeFilter<'_>,
+        flat_filter: bool,
+        vp: Option<(f64, f64, f64, f64)>,
         inherited: usize,
         out: &mut Vec<(String, bool)>,
-    ) -> (bool, usize) {
+        offscreen: &mut OffscreenCounts,
+    ) -> (bool, usize, bool) {
         let mut interactive = false;
         let mut up = 0;
+        let mut any_onscreen = false;
         for node in nodes {
-            let line = format_node_line(node, depth);
+            let line_depth = if flat_filter { 0 } else { depth };
+            let line = format_node_line(node, line_depth);
             let hit = filter.matches(node, &line);
+            let own_onscreen = node_is_onscreen(node, vp);
             let index = out.len();
             out.push((line, false));
             let down = if hit {
@@ -306,8 +408,17 @@ pub fn render_tree_lines(
             } else {
                 inherited.saturating_sub(1)
             };
-            let (child_interactive, child_context) =
-                walk(&node.children, depth + 1, view, filter, down, out);
+            let (child_interactive, child_context, child_onscreen) = walk(
+                &node.children,
+                depth + 1,
+                view,
+                filter,
+                flat_filter,
+                vp,
+                down,
+                out,
+                offscreen,
+            );
             let active = node.is_interactive() || child_interactive;
             interactive |= active;
             let visible = match view {
@@ -316,13 +427,25 @@ pub fn render_tree_lines(
                 }
                 ObservationView::Interactive => active,
             };
+            let keep_for_vp = own_onscreen || child_onscreen;
+            any_onscreen |= keep_for_vp;
+            if let Some(vp_bounds) = vp
+                && !keep_for_vp
+            {
+                // This node and its entire subtree are off-screen; children already counted themselves.
+                out.truncate(index);
+                if visible && let Some(b) = node.bounds {
+                    offscreen.record(b, vp_bounds.2, vp_bounds.3);
+                }
+                continue;
+            }
             out[index].1 = (visible && hit) || inherited > 0 || child_context > 0;
             if visible && hit {
                 up = up.max(filter.context);
             }
             up = up.max(child_context.saturating_sub(1));
         }
-        (interactive, up)
+        (interactive, up, any_onscreen)
     }
 
     let roots = if filter.dialog {
@@ -335,11 +458,45 @@ pub fn render_tree_lines(
     } else {
         &tree.roots
     };
-    walk(roots, 0, view, &filter, 0, &mut lines);
-    lines
+    walk(
+        roots,
+        0,
+        view,
+        &filter,
+        flat_filter,
+        buffered_vp,
+        0,
+        &mut lines,
+        &mut offscreen,
+    );
+    let mut rendered: Vec<String> = lines
         .into_iter()
         .filter_map(|(line, show)| show.then_some(line))
-        .collect()
+        .collect();
+    if !has_filter {
+        if offscreen.above > 0 {
+            rendered.insert(
+                0,
+                format!(
+                    "... {} off-screen nodes above (pass include_offscreen:true)",
+                    offscreen.above
+                ),
+            );
+        }
+        if offscreen.below > 0 {
+            rendered.push(format!(
+                "... {} off-screen nodes below (pass include_offscreen:true)",
+                offscreen.below
+            ));
+        }
+        if offscreen.side > 0 {
+            rendered.push(format!(
+                "... {} off-screen nodes outside viewport (pass include_offscreen:true)",
+                offscreen.side
+            ));
+        }
+    }
+    rendered
 }
 
 pub fn render_tree(
@@ -350,7 +507,27 @@ pub fn render_tree(
     limit: usize,
     base: Option<(&SnapshotId, &UiTree)>,
 ) -> ObservationOutput {
-    let lines = render_tree_lines(tree, view, filter);
+    render_tree_with_options(
+        tree,
+        view,
+        filter,
+        offset,
+        limit,
+        base,
+        RenderTreeOptions::default(),
+    )
+}
+
+pub fn render_tree_with_options(
+    tree: &UiTree,
+    view: ObservationView,
+    filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+    base: Option<(&SnapshotId, &UiTree)>,
+    options: RenderTreeOptions,
+) -> ObservationOutput {
+    let lines = render_tree_lines_with_options(tree, view, filter, options);
     let total_lines = lines.len();
     let effective_limit = limit.clamp(1, 1000);
     let start = offset.min(total_lines);
@@ -360,19 +537,35 @@ pub fn render_tree(
     let truncated = has_more || start > 0;
     let page_text = lines[start..end].join("\n");
 
-    let diff = if offset == 0 && filter.is_none() {
+    let raw_diff = if offset == 0 && filter.is_none() {
         base.map(|(base_id, base_tree)| {
-            let base_lines = render_tree_lines(base_tree, view, None);
+            let base_lines = render_tree_lines_with_options(base_tree, view, None, options);
             diff_line_slices(base_id, &base_lines, &lines)
         })
     } else {
         None
     };
 
-    let tree_text = match &diff {
-        Some(d) if d.unchanged => format!("[unchanged since {}]", d.base_snapshot_id.as_str()),
-        Some(d) if d.patch_text.len() < page_text.len() => d.patch_text.clone(),
-        _ => page_text,
+    let (tree_text, diff) = match raw_diff {
+        Some(d) if d.unchanged => (
+            format!("[unchanged since {}]", d.base_snapshot_id.as_str()),
+            Some(TreeDiff {
+                base_snapshot_id: d.base_snapshot_id,
+                unchanged: true,
+                removed_count: 0,
+                patch_text: String::new(),
+            }),
+        ),
+        Some(d) if d.patch_text.len() * 100 <= page_text.len() * 60 => (
+            d.patch_text,
+            Some(TreeDiff {
+                base_snapshot_id: d.base_snapshot_id,
+                unchanged: false,
+                removed_count: d.removed_count,
+                patch_text: String::new(),
+            }),
+        ),
+        _ => (page_text, None),
     };
 
     ObservationOutput {
@@ -393,7 +586,7 @@ pub fn diff_trees(base_id: &SnapshotId, base: &UiTree, current: &UiTree, view: O
     diff_line_slices(base_id, &base_lines, &curr_lines)
 }
 
-fn normalize_line_for_diff(line: &str) -> String {
+fn find_meta_bracket_span(line: &str) -> Option<(usize, usize)> {
     // Skip any quoted node name/value segment before looking for trailing `[ref=..., ...]` metadata.
     let mut in_quotes = false;
     let mut escaped = false;
@@ -414,21 +607,59 @@ fn normalize_line_for_diff(line: &str) -> String {
             break;
         }
     }
-    let Some(open) = open else {
+    let open = open?;
+    let rel_close = line[open..].find(']')?;
+    Some((open, open + rel_close))
+}
+
+fn is_ref_meta_token(part: &str) -> bool {
+    part.strip_prefix("ref=e")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_bounds_meta_token(part: &str) -> Option<(i64, i64, i64, i64)> {
+    let inner = part.strip_prefix("@(")?.strip_suffix(')')?;
+    let mut parts = inner.split(',');
+    let x = parts.next()?.parse::<i64>().ok()?;
+    let y = parts.next()?.parse::<i64>().ok()?;
+    let wh = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (w_s, h_s) = wh.split_once('x')?;
+    let w = w_s.parse::<i64>().ok()?;
+    let h = h_s.parse::<i64>().ok()?;
+    Some((x, y, w, h))
+}
+
+fn extract_line_bounds(line: &str) -> Option<(i64, i64, i64, i64)> {
+    let (open, close) = find_meta_bracket_span(line)?;
+    line[open + 1..close]
+        .split(", ")
+        .find_map(parse_bounds_meta_token)
+}
+
+fn bounds_shift_exceeds(a: Option<(i64, i64, i64, i64)>, b: Option<(i64, i64, i64, i64)>, max_px: i64) -> bool {
+    match (a, b) {
+        (Some(ra), Some(rb)) => {
+            (ra.0 - rb.0).abs() > max_px
+                || (ra.1 - rb.1).abs() > max_px
+                || (ra.2 - rb.2).abs() > max_px
+                || (ra.3 - rb.3).abs() > max_px
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn normalize_line_for_diff(line: &str) -> String {
+    let Some((open, close)) = find_meta_bracket_span(line) else {
         return line.to_string();
     };
-    let Some(rel_close) = line[open..].find(']') else {
-        return line.to_string();
-    };
-    let close = open + rel_close;
     let meta = &line[open + 1..close];
     let kept: Vec<&str> = meta
         .split(", ")
-        .filter(|part| {
-            !part
-                .strip_prefix("ref=e")
-                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        })
+        .filter(|part| !is_ref_meta_token(part) && parse_bounds_meta_token(part).is_none())
         .collect();
     let mut out = String::with_capacity(line.len());
     out.push_str(&line[..open]);
@@ -485,12 +716,36 @@ fn diff_line_slices(base_id: &SnapshotId, base_lines: &[String], curr_lines: &[S
     }
 
     if removed.is_empty() && added.is_empty() {
-        return TreeDiff {
-            base_snapshot_id: base_id.clone(),
-            unchanged: true,
-            removed_count: 0,
-            patch_text: String::new(),
-        };
+        // Guard against pure layout/scroll shifts (>8px) where text/roles are identical.
+        let mut base_by_key: HashMap<&str, std::collections::VecDeque<&str>> = HashMap::new();
+        for (idx, line) in base_lines.iter().enumerate() {
+            base_by_key
+                .entry(base_norm[idx].as_str())
+                .or_default()
+                .push_back(line.as_str());
+        }
+        for (idx, curr_line) in curr_lines.iter().enumerate() {
+            if let Some(base_line) = base_by_key
+                .get_mut(curr_norm[idx].as_str())
+                .and_then(|q| q.pop_front())
+                && bounds_shift_exceeds(
+                    extract_line_bounds(base_line),
+                    extract_line_bounds(curr_line.as_str()),
+                    8,
+                )
+            {
+                removed.push(base_line);
+                added.push(curr_line.as_str());
+            }
+        }
+        if removed.is_empty() && added.is_empty() {
+            return TreeDiff {
+                base_snapshot_id: base_id.clone(),
+                unchanged: true,
+                removed_count: 0,
+                patch_text: String::new(),
+            };
+        }
     }
 
     let mut out = Vec::with_capacity(removed.len() + added.len() + 2);
@@ -713,13 +968,20 @@ mod tests {
 
         let unchanged = render_tree(&t1, ObservationView::Compact, None, 0, 100, Some((&base_id, &t1)));
         assert!(unchanged.diff.as_ref().unwrap().unchanged);
+        assert!(unchanged.diff.as_ref().unwrap().patch_text.is_empty());
         assert!(unchanged.tree_text.contains("unchanged since snap_1"));
 
+        // Standalone diff_trees returns full patch_text.
+        let standalone = diff_trees(&base_id, &t1, &t2, ObservationView::Compact);
+        assert!(!standalone.unchanged);
+        assert_eq!(standalone.removed_count, 1);
+        assert!(standalone.patch_text.contains("Continue"));
+
+        // render_tree drops bloated diff (>60% of page_text) and returns page_text directly.
         let changed = render_tree(&t2, ObservationView::Compact, None, 0, 100, Some((&base_id, &t1)));
-        let diff = changed.diff.unwrap();
-        assert!(!diff.unchanged);
-        assert_eq!(diff.removed_count, 1);
-        assert!(diff.patch_text.contains("Continue"));
+        assert!(changed.diff.is_none());
+        assert!(changed.tree_text.contains("Continue"));
+        assert!(!changed.tree_text.contains("@@ diff"));
 
         let page1 = render_tree(&t1, ObservationView::Compact, None, 0, 2, None);
         assert_eq!(page1.total_lines, 3);
@@ -778,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_diff_ignores_ref_renumbering_when_top_node_inserted() {
+    fn tree_diff_ignores_ref_and_bounds_shift_when_top_node_inserted() {
         let mk_btn = |ref_id: &str, name: &str, y: f64| UiNode {
             ref_id: ref_id.into(),
             role: "AXButton".into(),
@@ -819,13 +1081,20 @@ mod tests {
                 checked: None,
                 actions: vec![],
                 backend_key: None,
-                children: vec![
-                    mk_btn("e2", "MsgA", 50.0),
-                    mk_btn("e3", "MsgB", 90.0),
-                ],
+                children: (0..10)
+                    .map(|i| mk_btn(&format!("e{}", i + 2), &format!("Msg{i}"), 50.0 + i as f64 * 40.0))
+                    .collect(),
             }],
         };
-        // Inserting "Banner" at top shifts MsgA -> e3, MsgB -> e4.
+        // Inserting "Banner" at top shifts every sibling's ref AND y coordinate by +40px.
+        let mut curr_children = vec![mk_btn("e2", "Banner", 10.0)];
+        for i in 0..10 {
+            curr_children.push(mk_btn(
+                &format!("e{}", i + 3),
+                &format!("Msg{i}"),
+                90.0 + i as f64 * 40.0,
+            ));
+        }
         let t_curr = UiTree {
             title: "List".into(),
             url: None,
@@ -844,11 +1113,7 @@ mod tests {
                 checked: None,
                 actions: vec![],
                 backend_key: None,
-                children: vec![
-                    mk_btn("e2", "Banner", 10.0),
-                    mk_btn("e3", "MsgA", 50.0),
-                    mk_btn("e4", "MsgB", 90.0),
-                ],
+                children: curr_children,
             }],
         };
 
@@ -860,12 +1125,183 @@ mod tests {
             100,
             Some((&SnapshotId("snap_1".into()), &t_base)),
         );
-        let diff = out.diff.unwrap();
+        let diff = out.diff.as_ref().expect("compact diff should be kept");
         assert!(!diff.unchanged);
         assert_eq!(diff.removed_count, 0);
-        assert!(diff.patch_text.contains("+   - AXButton \"Banner\" [ref=e2, @(10,10,100x30)]"));
-        assert!(!diff.patch_text.contains("MsgA"));
-        assert!(!diff.patch_text.contains("MsgB"));
+        // Mutual exclusion: patch lives strictly in tree_text, never duplicated in diff.patch_text.
+        assert!(diff.patch_text.is_empty());
+        assert!(out.tree_text.contains("+   - AXButton \"Banner\" [ref=e2, @(10,10,100x30)]"));
+        assert!(!out.tree_text.contains("Msg0"));
+        assert!(!out.tree_text.contains("Msg9"));
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("patch_text"));
+    }
+
+    #[test]
+    fn tree_diff_reports_pure_layout_shift_over_8px_without_false_unchanged() {
+        let mk_btn = |y: f64| UiNode {
+            ref_id: "e1".into(),
+            role: "Button".into(),
+            name: Some("Run".into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect {
+                x: 10.0,
+                y,
+                width: 80.0,
+                height: 30.0,
+            }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec!["Invoke".into()],
+            backend_key: None,
+            children: vec![],
+        };
+        let t_base = UiTree {
+            title: "Shift".into(),
+            url: None,
+            roots: vec![mk_btn(100.0)],
+        };
+        let t_small = UiTree {
+            title: "Shift".into(),
+            url: None,
+            roots: vec![mk_btn(106.0)],
+        };
+        let t_large = UiTree {
+            title: "Shift".into(),
+            url: None,
+            roots: vec![mk_btn(140.0)],
+        };
+        let base_id = SnapshotId("s1".into());
+        assert!(diff_trees(&base_id, &t_base, &t_small, ObservationView::Compact).unchanged);
+        let shifted = diff_trees(&base_id, &t_base, &t_large, ObservationView::Compact);
+        assert!(!shifted.unchanged);
+        assert_eq!(shifted.removed_count, 1);
+        assert!(shifted.patch_text.contains("@(10,140,80x30)"));
+    }
+
+    #[test]
+    fn viewport_culling_folds_offscreen_nodes_and_keeps_focused_and_unbounded() {
+        let mk_text = |r: &str, name: &str, bounds: Option<Rect>, focused: bool| UiNode {
+            ref_id: r.into(),
+            role: "Text".into(),
+            name: Some(name.into()),
+            value: None,
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds,
+            enabled: true,
+            focused,
+            checked: None,
+            actions: vec![],
+            backend_key: None,
+            children: vec![],
+        };
+        let rect = |y: f64| Some(Rect { x: 10.0, y, width: 200.0, height: 40.0 });
+        let tree = UiTree {
+            title: "Long".into(),
+            url: None,
+            roots: vec![
+                mk_text("e1", "FarAbove", rect(-1000.0), false),
+                mk_text("e2", "InView", rect(200.0), false),
+                mk_text("e3", "InBufferBelow", rect(700.0), false),
+                mk_text("e4", "FarBelow", rect(1500.0), false),
+                mk_text("e5", "FocusedFar", rect(2500.0), true),
+                mk_text("e6", "Unbounded", None, false),
+            ],
+        };
+        let vp = Some(Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 });
+        let culled = render_tree_lines_with_options(
+            &tree,
+            ObservationView::Compact,
+            None,
+            RenderTreeOptions { viewport: vp, include_offscreen: false },
+        );
+        let joined = culled.join("\n");
+        assert!(joined.contains("1 off-screen nodes above"));
+        assert!(joined.contains("1 off-screen nodes below"));
+        assert!(joined.contains("InView"));
+        assert!(joined.contains("InBufferBelow"));
+        assert!(joined.contains("FocusedFar"));
+        assert!(joined.contains("Unbounded"));
+        assert!(!joined.contains("FarAbove"));
+        assert!(!joined.contains("FarBelow"));
+
+        let full = render_tree_lines_with_options(
+            &tree,
+            ObservationView::Compact,
+            None,
+            RenderTreeOptions { viewport: vp, include_offscreen: true },
+        );
+        let full_joined = full.join("\n");
+        assert!(full_joined.contains("FarAbove") && full_joined.contains("FarBelow"));
+        assert!(!full_joined.contains("off-screen nodes"));
+
+        // Nested 3-level off-screen subtree must count each node exactly once (3, not 6/7).
+        let mut grandchild = mk_text("e12", "Grandchild", rect(2080.0), false);
+        grandchild.children = vec![];
+        let mut child = mk_text("e11", "Child", rect(2040.0), false);
+        child.children = vec![grandchild];
+        let mut parent = mk_text("e10", "Parent", rect(2000.0), false);
+        parent.children = vec![child];
+        let nested_tree = UiTree {
+            title: "NestedOffscreen".into(),
+            url: None,
+            roots: vec![mk_text("e1", "OnScreen", rect(100.0), false), parent],
+        };
+        let nested_culled = render_tree_lines_with_options(
+            &nested_tree,
+            ObservationView::Compact,
+            None,
+            RenderTreeOptions { viewport: vp, include_offscreen: false },
+        );
+        let nested_joined = nested_culled.join("\n");
+        assert!(
+            nested_joined.contains("... 3 off-screen nodes below (pass include_offscreen:true)"),
+            "expected exact count 3 for 3-level off-screen subtree, got:\n{nested_joined}"
+        );
+    }
+
+    #[test]
+    fn name_clipping_and_flat_filter_preserve_searchability() {
+        let long_name = format!("{} NEEDLE_END", "A".repeat(140));
+        let mut tree = sample_tree("Submit");
+        tree.roots[0].children.push(UiNode {
+            ref_id: "e9".into(),
+            role: "Text".into(),
+            name: Some(long_name),
+            value: Some("line1\nline2\tvalue".into()),
+            description: None,
+            url: None,
+            identifier: None,
+            placeholder: None,
+            bounds: Some(Rect { x: 10.0, y: 120.0, width: 300.0, height: 40.0 }),
+            enabled: true,
+            focused: false,
+            checked: None,
+            actions: vec![],
+            backend_key: None,
+            children: vec![],
+        });
+        let line = format_node_line(&tree.roots[0].children[2], 0);
+        assert!(line.contains('…'));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("line1 line2 value"));
+
+        // Filter matches unclipped raw name beyond 100 chars and returns flat depth=0 output.
+        let flat = render_tree_lines(&tree, ObservationView::Compact, Some("NEEDLE_END"));
+        assert_eq!(flat.len(), 1);
+        assert!(flat[0].starts_with("- Text"), "expected flat unindented line, got {:?}", flat[0]);
+
+        // With context:1 indentation is preserved.
+        let ctx = render_tree_lines(&tree, ObservationView::Compact, Some("context:1 NEEDLE_END"));
+        assert!(ctx.iter().any(|l| l.starts_with("  - Text")));
     }
 
     #[test]

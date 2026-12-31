@@ -740,6 +740,9 @@ async fn observe_normalizes_fast_jpeg_crop_and_flag_secure_to_device_pixel_space
             fast_jpeg: true,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -808,6 +811,9 @@ async fn observe_normalizes_fast_jpeg_crop_and_flag_secure_to_device_pixel_space
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -905,6 +911,9 @@ async fn observe_normalizes_fast_jpeg_crop_and_flag_secure_to_device_pixel_space
             fast_jpeg: false,
             include_ocr: Some(true),
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1046,6 +1055,9 @@ async fn r2_bg_msg_routes_global_screen_coords_checks_policy_and_enforces_auto_v
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1272,6 +1284,9 @@ async fn non_ascii_type_text_set_value_and_select_behavior() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1611,6 +1626,9 @@ async fn mobile_batch_and_link_window_validation() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1706,6 +1724,9 @@ async fn concurrent_mobile_bg_msg_and_direct_desktop_observe_click_never_deadloc
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1726,6 +1747,9 @@ async fn concurrent_mobile_bg_msg_and_direct_desktop_observe_click_never_deadloc
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1762,6 +1786,9 @@ async fn concurrent_mobile_bg_msg_and_direct_desktop_observe_click_never_deadloc
                     fast_jpeg: false,
                     include_ocr: None,
                     som: false,
+                    include_offscreen: None,
+                    wait_for_ms: None,
+                    wait_gone: false,
                 }),
                 engine.dispatch(DaemonRequest::ExecuteAction {
                     request: ActionRequest::Click {
@@ -1789,6 +1816,9 @@ async fn concurrent_mobile_bg_msg_and_direct_desktop_observe_click_never_deadloc
                     fast_jpeg: false,
                     include_ocr: None,
                     som: false,
+                    include_offscreen: None,
+                    wait_for_ms: None,
+                    wait_gone: false,
                 }),
             );
             assert!(matches!(r_mob_click, DaemonResponse::Action(r) if r.ok));
@@ -1939,6 +1969,9 @@ async fn r2_bg_msg_rejects_minimized_or_zero_size_linked_emulator_window() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {

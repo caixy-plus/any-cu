@@ -64,6 +64,7 @@ impl DaemonClient for RecordingDaemonClient {
                 dirty_roi_norm: None,
                 screen_locked: false,
                 window_minimized: false,
+                wait_matched: None,
             })),
             _ => DaemonResponse::Action(ActionReceipt::success(ChannelKind::Adb, 4, true)),
         };

@@ -200,6 +200,9 @@ async fn missing_permission_triggers_hud_reminder_once() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await;
 
@@ -475,6 +478,9 @@ async fn observe_full_gracefully_degrades_to_ax_tree_when_screen_locked() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await;
     let DaemonResponse::Observed(obs) = resp else {
@@ -585,6 +591,9 @@ async fn semantic_locator_resolves_against_fresh_desktop_snapshot() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await;
 
@@ -851,6 +860,9 @@ async fn workspace_popup_actions(x: f64) -> Vec<DaemonResponse> {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -979,6 +991,9 @@ async fn workspace_window_observe_and_action_routes_end_to_end() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await;
     let DaemonResponse::Observed(obs) = obs_resp else {
@@ -1176,6 +1191,9 @@ async fn click_falls_back_to_bg_msg_when_ax_press_produces_no_visual_diff() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1355,6 +1373,9 @@ async fn click_routes_directly_to_bg_msg_after_two_ax_noops() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1521,6 +1542,9 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
             fast_jpeg: true,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1583,6 +1607,9 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1644,6 +1671,9 @@ async fn screenshot_coords_map_scaling_and_crop_across_click_scroll_drag_and_rej
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await
     else {
@@ -1932,6 +1962,9 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
         .await;
 
@@ -1950,6 +1983,9 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         }),
         engine.dispatch(DaemonRequest::Observe {
             target: target_b.clone(),
@@ -1963,6 +1999,9 @@ async fn concurrent_multi_app_observe_action_and_scripts_run_in_parallel() {
             fast_jpeg: false,
             include_ocr: None,
             som: false,
+            include_offscreen: None,
+            wait_for_ms: None,
+            wait_gone: false,
         })
     );
     let obs_parallel_ms = t_obs.elapsed().as_millis();

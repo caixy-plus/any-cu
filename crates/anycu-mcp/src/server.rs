@@ -122,6 +122,7 @@ impl AnyCuMcpServer {
         resp: DaemonResponse,
         observe_after: Option<bool>,
         wait: WaitOptions,
+        can_promote_verified: bool,
     ) -> Result<CallToolResult, McpError> {
         if observe_after != Some(true)
             || !matches!(&resp, DaemonResponse::Action(r) if r.ok || r.data.as_ref().is_some_and(
@@ -154,16 +155,46 @@ impl AnyCuMcpServer {
                 rect: None,
                 disable_diff: stable,
                 offset: 0,
-                limit: 300,
+                limit: if stable { 180 } else { 100 },
                 fast_jpeg: false,
                 include_ocr: None,
                 som: false,
+                include_offscreen: Some(false),
+                wait_for_ms: None,
+                wait_gone: false,
             })
             .await;
 
         let is_err = is_daemon_error(&resp);
         let mut action_val = serde_json::to_value(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let settle_changed = settle.as_ref().is_some_and(|s| {
+            s["changed"] == true || s["visual_changed"] == true || s["ax_changed"] == true
+        });
+        let obs_changed = matches!(
+            &after,
+            Ok(DaemonResponse::Observed(obs))
+                if obs.observation.as_ref().and_then(|o| o.diff.as_ref()).is_some_and(|d| !d.unchanged)
+        );
+        if can_promote_verified
+            && matches!(
+                &resp,
+                DaemonResponse::Action(r)
+                    if r.ok && !r.verified && r.data.as_ref().is_none_or(|d| d["pending"] != true)
+            )
+            && (settle_changed || obs_changed)
+        {
+            action_val["verified"] = serde_json::Value::Bool(true);
+            let updated_note = match action_val.get("delivery_note").and_then(|v| v.as_str()) {
+                Some(existing) if !existing.is_empty() => {
+                    format!("{existing}; confirmed by post-action settle/observe change")
+                }
+                _ => "confirmed by post-action settle/observe change".to_string(),
+            };
+            action_val["delivery_note"] = serde_json::Value::String(updated_note);
+        }
+
         action_val["after_observe"] = match after {
             Ok(DaemonResponse::Observed(obs)) => serde_json::json!({
                 "snapshot_id": obs.snapshot_id,
@@ -487,6 +518,12 @@ pub struct ObserveParams {
     pub include_ocr: Option<bool>,
     /// Annotate screenshot with numbered Set-of-Mark badges `[N]` matching node refs.
     pub som: Option<bool>,
+    /// Include nodes scrolled outside the viewport (default false when unfiltered, true when `filter` is set).
+    pub include_offscreen: Option<bool>,
+    /// Poll in tree mode up to `wait_for_ms` (max 30000) until `filter` matches (or disappears when `wait_gone: true`).
+    pub wait_for_ms: Option<u64>,
+    /// Invert `wait_for_ms` condition: wait until `filter` matches no nodes.
+    pub wait_gone: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -729,6 +766,9 @@ impl AnyCuMcpServer {
                 fast_jpeg: p.fast_jpeg.unwrap_or(false),
                 include_ocr: p.include_ocr,
                 som: p.som.unwrap_or(false),
+                include_offscreen: p.include_offscreen,
+                wait_for_ms: p.wait_for_ms,
+                wait_gone: p.wait_gone.unwrap_or(false),
             })
             .await?;
 
@@ -823,8 +863,14 @@ impl AnyCuMcpServer {
             }
         };
         let resp = self.call_daemon(request).await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
-            .await
+        self.finish_action_response(
+            target_for_obs,
+            resp,
+            p.observe_after,
+            p.wait,
+            p.checked.is_none(),
+        )
+        .await
     }
 
     #[tool(description = "Type text in the background into a grounded target or current target focus.")]
@@ -862,7 +908,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait, false)
             .await
     }
 
@@ -890,7 +936,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait, false)
             .await
     }
 
@@ -934,7 +980,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait, false)
             .await
     }
 
@@ -952,7 +998,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait, false)
             .await
     }
 
@@ -995,7 +1041,7 @@ impl AnyCuMcpServer {
                 },
             })
             .await?;
-        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait)
+        self.finish_action_response(target_for_obs, resp, p.observe_after, p.wait, false)
             .await
     }
 
@@ -1493,6 +1539,9 @@ mod tests {
                 fast_jpeg: None,
                 include_ocr: None,
                 som: None,
+                include_offscreen: None,
+                wait_for_ms: None,
+                wait_gone: None,
             }))
             .await
             .unwrap();
@@ -1593,6 +1642,7 @@ mod tests {
                 super::DaemonResponse::Action(uncertain),
                 Some(true),
                 Default::default(),
+                false,
             )
             .await
             .unwrap();
@@ -1629,6 +1679,121 @@ mod tests {
         assert!(obs_after_json["after_observe"]["snapshot_id"].as_str().is_some());
         assert!(obs_after_json["after_observe"]["observation"]["tree_text"].as_str().is_some());
         assert!(obs_after_json["after_observe"].get("tree").is_none());
+
+        // 4) Non-toggle click promotes verified=true when settle reports change; pending/text do not.
+        struct ChangedSettleClient;
+        #[async_trait::async_trait]
+        impl super::DaemonClient for ChangedSettleClient {
+            async fn send(&self, req: super::DaemonRequest) -> Result<super::DaemonResponse, String> {
+                match req {
+                    super::DaemonRequest::WaitSettled { .. } => {
+                        let mut r = anycu_core::ActionReceipt::success(anycu_core::ChannelKind::Ax, 105, true);
+                        r.data = Some(serde_json::json!({"settled": true, "changed": true, "visual_changed": true}));
+                        Ok(super::DaemonResponse::Action(r))
+                    }
+                    super::DaemonRequest::Observe { target, .. } => Ok(super::DaemonResponse::Observed(Box::new(
+                        anycu_core::ObserveResult {
+                            target,
+                            channel: anycu_core::ChannelKind::Ax,
+                            snapshot_id: Some(anycu_core::SnapshotId("snap_after".into())),
+                            screenshot_id: None,
+                            observation: Some(anycu_core::ObservationOutput {
+                                tree_text: "- Button \"Run\" [ref=e1]".into(),
+                                total_lines: 1,
+                                offset: 0,
+                                limit: 100,
+                                has_more: false,
+                                next_offset: None,
+                                truncated: false,
+                                diff: None,
+                            }),
+                            tree: None,
+                            image_png_base64: None,
+                            image_mime: None,
+                            image_width: None,
+                            image_height: None,
+                            screen_bounds: None,
+                            window_bounds: None,
+                            image_bounds: None,
+                            scale_factor: None,
+                            tree_space: Some("window_pt".into()),
+                            dirty_roi_norm: None,
+                            screen_locked: false,
+                            window_minimized: false,
+                            wait_matched: None,
+                        },
+                    ))),
+                    _ => Err("unexpected".into()),
+                }
+            }
+        }
+        let promo_server = super::AnyCuMcpServer::new(Arc::new(ChangedSettleClient));
+        let dummy_target = anycu_core::TargetId::DesktopWindow {
+            app_id: "xunpu.exe".into(),
+            pid: 1,
+            window_id: 2,
+        };
+        let mut unverified_click = anycu_core::ActionReceipt::success(anycu_core::ChannelKind::BgMsg, 221, false);
+        unverified_click.delivery_note = Some("delivered via PostMessageW".into());
+        let promoted_res = promo_server
+            .finish_action_response(
+                dummy_target.clone(),
+                super::DaemonResponse::Action(unverified_click.clone()),
+                Some(true),
+                Default::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let promoted: serde_json::Value =
+            serde_json::from_str(&promoted_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(promoted["verified"], true);
+        assert!(promoted["delivery_note"].as_str().unwrap().contains("confirmed by post-action settle/observe change"));
+
+        // Toggle / pending must NOT promote.
+        let mut pending_toggle = unverified_click.clone();
+        pending_toggle.data = Some(serde_json::json!({"pending": true}));
+        let not_promoted_pending = promo_server
+            .finish_action_response(
+                dummy_target.clone(),
+                super::DaemonResponse::Action(pending_toggle),
+                Some(true),
+                Default::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let not_promoted_pending: serde_json::Value =
+            serde_json::from_str(&not_promoted_pending.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(not_promoted_pending["verified"], false);
+
+        // Text actions (can_promote_verified=false) must NOT promote.
+        let not_promoted_text = promo_server
+            .finish_action_response(
+                dummy_target,
+                super::DaemonResponse::Action(unverified_click),
+                Some(true),
+                Default::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let not_promoted_text: serde_json::Value =
+            serde_json::from_str(&not_promoted_text.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(not_promoted_text["verified"], false);
+
+        // ObserveParams deserializes new optional fields cleanly.
+        let obs_params: super::ObserveParams = serde_json::from_value(serde_json::json!({
+            "target": { "kind": "desktop_window", "app_id": "a", "pid": 1, "window_id": 2 },
+            "filter": "Done",
+            "include_offscreen": true,
+            "wait_for_ms": 2000,
+            "wait_gone": true
+        }))
+        .unwrap();
+        assert_eq!(obs_params.include_offscreen, Some(true));
+        assert_eq!(obs_params.wait_for_ms, Some(2000));
+        assert_eq!(obs_params.wait_gone, Some(true));
     }
 
     #[test]

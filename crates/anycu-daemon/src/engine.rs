@@ -3,18 +3,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anycu_browser::{BrowserDiscovery, BrowserManager, LaunchMode, NativeDevToolsDiscovery};
+use anycu_browser::{
+    BrowserDiscovery, BrowserError, BrowserManager, LaunchMode, NativeDevToolsDiscovery,
+};
 use anycu_core::{
     ActionChannelPreference, ActionErrorCode, ActionReceipt, ActionRequest, AnchorCache,
     AppPolicyStore, BrowserTabAction, ChannelKind, DaemonRequest, DaemonResponse, EmulatorKind,
     GridSignature, HudEvent, HudStateKind, LinkedEmulatorWindow, MobileAction, MobileBatchStep,
     MobilePlatform, NodeQuery, ObservationMode, ObservationView, ObserveResult, PasteFormat,
     PermissionKind, PermissionReminderTracker, PermissionStatus, PlaybookSpec, Point,
-    PolicyDecision, Rect, ScreenshotId, SnapshotError, SnapshotStore, SystemPermissionsReport,
-    TargetId, TargetLocator, TargetSummary, UiTree, WorkspaceAction, compute_grid_signature,
-    default_playbooks_dir, diff_dirty_roi, find_nodes, load_playbook_from, normalize_scroll_axes,
-    rebase_point_for_window_move, rebase_rect_for_window_move, render_som_annotated_jpeg,
-    render_tree, save_playbook_to, substitute_playbook_params,
+    PolicyDecision, Rect, RenderTreeOptions, ScreenshotId, SnapshotError, SnapshotStore,
+    SystemPermissionsReport, TargetId, TargetLocator, TargetSummary, UiNode, UiTree,
+    WorkspaceAction, compute_grid_signature, default_playbooks_dir, diff_dirty_roi, find_nodes,
+    load_playbook_from, normalize_scroll_axes, rebase_point_for_window_move,
+    rebase_rect_for_window_move, render_som_annotated_jpeg, render_tree_lines_with_options,
+    render_tree_with_options, save_playbook_to, substitute_playbook_params,
 };
 use anycu_mobile::{
     DefaultMobileDriver, MobileError, MobileManager, classify_window_emulator_kind,
@@ -143,6 +146,7 @@ impl StallDetector {
             && entry.ok
             && entry.channel.as_deref() == Some("ax")
             && let Some(stats) = &entry.obs_stats
+            && stats.mode != "image"
             && stats.ax_nodes < 3
             && stats.ocr_nodes == 0
         {
@@ -922,6 +926,9 @@ impl AnyCuEngine {
                 fast_jpeg,
                 include_ocr,
                 som,
+                include_offscreen,
+                wait_for_ms,
+                wait_gone,
             } => {
                 self.handle_observe(
                     target,
@@ -935,6 +942,9 @@ impl AnyCuEngine {
                     fast_jpeg,
                     include_ocr,
                     som,
+                    include_offscreen,
+                    wait_for_ms,
+                    wait_gone,
                 )
                 .await
             }
@@ -992,15 +1002,20 @@ impl AnyCuEngine {
 
     async fn handle_list_targets(&self, running_only: bool) -> DaemonResponse {
         let t0 = Instant::now();
-        let (apps_res, windows_res, tabs, workspaces) = tokio::join!(
+        let (apps_res, windows_res, tabs, workspaces, raw_mobile_env) = tokio::join!(
             self.desktop.list_apps(running_only),
             self.desktop.list_windows(None),
             self.browser.list_tabs(),
             self.workspaces.list_workspaces(),
+            self.mobile
+                .probe_raw_environment(Some(Duration::from_millis(350))),
         );
         let apps = apps_res.unwrap_or_default();
         let windows = windows_res.unwrap_or_default();
-        let mobile_env = self.mobile.discover_environment(&windows).await;
+        let mobile_env = self
+            .mobile
+            .link_environment_windows(raw_mobile_env, &windows)
+            .await;
 
         let mut targets = Vec::with_capacity(
             windows.len() + tabs.len() + workspaces.len() + mobile_env.devices.len(),
@@ -1241,6 +1256,381 @@ impl AnyCuEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn fetch_observe_snapshot(
+        &self,
+        target: &TargetId,
+        mode: ObservationMode,
+        rect: Option<Rect>,
+        fast_jpeg: bool,
+        include_ocr: Option<bool>,
+        som: bool,
+        t0: Instant,
+    ) -> Result<RawObserveData, DaemonResponse> {
+        let mut capture = None;
+        let mut mobile_full_bounds: Option<Rect> = None;
+        let target_label = target.app_identifier().to_string();
+        let (
+            channel,
+            tree,
+            png_bytes,
+            image_mime,
+            rgba_bytes,
+            width,
+            height,
+            browser_view_bounds,
+            screen_locked,
+            window_minimized,
+            desktop_timings,
+        ) = match target {
+            TargetId::BrowserTab { browser_id, tab_id } => {
+                match self
+                    .browser
+                    .observe_tab(browser_id, tab_id, mode, fast_jpeg)
+                    .await
+                {
+                    Ok(data) => {
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        (
+                            ChannelKind::Dom,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            None,
+                            data.width.unwrap_or(0),
+                            data.height.unwrap_or(0),
+                            data.view_bounds,
+                            false,
+                            false,
+                            None,
+                        )
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let (code, missing_permission, suggested_action) = match e {
+                            BrowserError::NotFound(_) => (ActionErrorCode::TargetNotFound, None, None),
+                            BrowserError::StealthPolicyBlocked(_) => {
+                                (ActionErrorCode::StealthPolicyBlocked, None, None)
+                            }
+                            BrowserError::DisconnectedByUser => (
+                                ActionErrorCode::BrowserDisconnectedByUser,
+                                None,
+                                Some(
+                                    "switch_to_isolated_profile_or_ask_user_before_native_retry"
+                                        .into(),
+                                ),
+                            ),
+                            BrowserError::AwaitingUserApproval(_)
+                            | BrowserError::PermissionDenied { .. } => (
+                                ActionErrorCode::PermissionRequired,
+                                Some(PermissionKind::ChromeRemoteDebugging),
+                                Some(
+                                    "grant_anycu_full_disk_access_or_use_isolated_profile".into(),
+                                ),
+                            ),
+                            BrowserError::Timeout => (
+                                ActionErrorCode::InternalError,
+                                None,
+                                Some("retry_with_mode_tree_or_fast_jpeg".into()),
+                            ),
+                            _ => (ActionErrorCode::InternalError, None, None),
+                        };
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Dom),
+                            t0.elapsed().as_millis() as u64,
+                            code,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code,
+                            message: msg,
+                            missing_permission,
+                            suggested_action,
+                        });
+                    }
+                }
+            }
+            TargetId::DesktopWindow { pid, window_id, .. } => {
+                let want_rgba = matches!(mode, ObservationMode::Image | ObservationMode::Full);
+                let opts = DesktopObserveOptions {
+                    fast_jpeg: fast_jpeg || som,
+                    include_ocr,
+                };
+                match self
+                    .desktop
+                    .observe_window_with_options(*pid, *window_id, mode, rect, want_rgba, opts)
+                    .await
+                {
+                    Ok(data) => {
+                        capture = data.capture;
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        (
+                            ChannelKind::Ax,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            data.rgba_bytes,
+                            data.width,
+                            data.height,
+                            None,
+                            data.screen_locked,
+                            data.window_minimized,
+                            data.timings,
+                        )
+                    }
+                    Err(PlatformError::PermissionRequired(kind)) => {
+                        self.notify_missing_permission(kind, "观测桌面窗口").await;
+                        let msg = format!("缺少系统权限：{}", kind.display_name());
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::PermissionRequired,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::PermissionRequired,
+                            message: msg,
+                            missing_permission: Some(kind),
+                            suggested_action: Some("open_permission_guide".into()),
+                        });
+                    }
+                    Err(PlatformError::ScreenLocked) => {
+                        let msg = "屏幕处于锁定状态，仅图像模式无法截屏；请改用 mode='full'/'tree' 获取 AX 语义树、Stealth CDP 或 await anycu.waitUntilUnlocked()".to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::ScreenLocked,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::ScreenLocked,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: Some("wait_until_unlocked".into()),
+                        });
+                    }
+                    Err(PlatformError::WindowMinimized) => {
+                        let msg = "目标窗口处于最小化状态".to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::WindowMinimized,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::WindowMinimized,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        });
+                    }
+                    Err(PlatformError::NotFound(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::TargetNotFound,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: Some("list_targets".into()),
+                        });
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Ax),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::InternalError,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::InternalError,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        });
+                    }
+                }
+            }
+            TargetId::WorkspaceWindow {
+                workspace_id,
+                window_id,
+            } => {
+                match self
+                    .workspaces
+                    .observe_workspace_window(workspace_id, *window_id, mode, rect)
+                    .await
+                {
+                    Ok(data) => {
+                        capture = data.capture;
+                        let mime = data
+                            .image_mime
+                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
+                        (
+                            ChannelKind::Isolated,
+                            data.tree,
+                            data.png_bytes,
+                            mime,
+                            data.rgba_bytes,
+                            data.width,
+                            data.height,
+                            None,
+                            false,
+                            data.window_minimized,
+                            data.timings,
+                        )
+                    }
+                    Err(PlatformError::BackgroundDeliveryUnsupported(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::BackgroundDeliveryUnsupported,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::BackgroundDeliveryUnsupported,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        });
+                    }
+                    Err(PlatformError::NotFound(msg)) => {
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::TargetNotFound,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::TargetNotFound,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ChannelKind::Isolated),
+                            t0.elapsed().as_millis() as u64,
+                            ActionErrorCode::InternalError,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code: ActionErrorCode::InternalError,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: None,
+                        });
+                    }
+                }
+            }
+            TargetId::MobileDevice {
+                device_id,
+                platform,
+            } => {
+                self.cache_mobile_platform(device_id, *platform);
+                match self
+                    .observe_mobile_device(
+                        device_id,
+                        *platform,
+                        mode,
+                        rect,
+                        fast_jpeg,
+                        include_ocr,
+                        som,
+                    )
+                    .await
+                {
+                    Ok(obs) => {
+                        mobile_full_bounds = Some(obs.full_bounds);
+                        (
+                            obs.channel,
+                            obs.tree,
+                            obs.png_bytes,
+                            obs.image_mime,
+                            obs.rgba_bytes,
+                            obs.width,
+                            obs.height,
+                            None,
+                            false,
+                            false,
+                            obs.timings,
+                        )
+                    }
+                    Err((code, msg, suggested)) => {
+                        let ch = mobile_channel_for_platform(*platform);
+                        self.record_error_audit(
+                            "observe",
+                            Some(&target_label),
+                            Some(ch),
+                            t0.elapsed().as_millis() as u64,
+                            code,
+                            None,
+                            &msg,
+                        );
+                        return Err(DaemonResponse::Error {
+                            code,
+                            message: msg,
+                            missing_permission: None,
+                            suggested_action: suggested,
+                        });
+                    }
+                }
+            }
+        };
+
+        Ok(RawObserveData {
+            capture,
+            mobile_full_bounds,
+            channel,
+            tree,
+            png_bytes,
+            image_mime,
+            rgba_bytes,
+            width,
+            height,
+            browser_view_bounds,
+            screen_locked,
+            window_minimized,
+            desktop_timings,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_observe(
         &self,
@@ -1255,6 +1645,9 @@ impl AnyCuEngine {
         fast_jpeg: bool,
         include_ocr: Option<bool>,
         som: bool,
+        include_offscreen: Option<bool>,
+        wait_for_ms: Option<u64>,
+        wait_gone: bool,
     ) -> DaemonResponse {
         let t0 = Instant::now();
         self.refresh_active_wake_lease("anyCu observe");
@@ -1316,10 +1709,96 @@ impl AnyCuEngine {
             .await;
         }
 
-        let mut capture = None;
-        let mut mobile_full_bounds: Option<Rect> = None;
-        let target_label = target.app_identifier().to_string();
-        let (
+        let effective_include_offscreen = include_offscreen.unwrap_or(filter.is_some());
+        let wait_active = wait_for_ms.is_some_and(|ms| ms > 0)
+            && filter.as_deref().is_some_and(|f| !f.trim().is_empty())
+            && matches!(mode, ObservationMode::Tree | ObservationMode::Full);
+
+        let mut wait_matched: Option<bool> = None;
+        let raw = if wait_active {
+            let budget = Duration::from_millis(wait_for_ms.unwrap_or(0).min(30_000));
+            let deadline = tokio::time::Instant::now() + budget;
+            let mut matched = false;
+            let last_raw = loop {
+                let poll = match self
+                    .fetch_observe_snapshot(
+                        &target,
+                        ObservationMode::Tree,
+                        rect,
+                        fast_jpeg,
+                        include_ocr,
+                        false,
+                        t0,
+                    )
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(err_resp) => return err_resp,
+                };
+                if let Some(ref poll_tree) = poll.tree {
+                    let poll_base = match &target {
+                        TargetId::DesktopWindow { window_id, .. } => {
+                            self.desktop.window_bounds(*window_id)
+                        }
+                        TargetId::BrowserTab { .. } => poll.browser_view_bounds,
+                        TargetId::WorkspaceWindow { .. } => None,
+                        TargetId::MobileDevice { .. } => poll.mobile_full_bounds,
+                    };
+                    let poll_sb = if !matches!(target, TargetId::BrowserTab { .. }) {
+                        poll_base
+                    } else {
+                        None
+                    };
+                    let poll_vp = poll_sb.or(poll.browser_view_bounds).map(|r| Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: r.width,
+                        height: r.height,
+                    });
+                    let projected = project_tree(poll_tree, poll_sb, None);
+                    let opts = RenderTreeOptions {
+                        viewport: poll_vp,
+                        include_offscreen: effective_include_offscreen,
+                    };
+                    let hits =
+                        render_tree_lines_with_options(&projected, view, filter.as_deref(), opts);
+                    matched = if wait_gone {
+                        hits.is_empty()
+                    } else {
+                        !hits.is_empty()
+                    };
+                }
+                let now = tokio::time::Instant::now();
+                if matched || self.is_paused() || now >= deadline {
+                    break poll;
+                }
+                tokio::time::sleep(Duration::from_millis(180).min(deadline - now)).await;
+            };
+            wait_matched = Some(matched);
+            if mode == ObservationMode::Full {
+                match self
+                    .fetch_observe_snapshot(&target, mode, rect, fast_jpeg, include_ocr, som, t0)
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(err_resp) => return err_resp,
+                }
+            } else {
+                last_raw
+            }
+        } else {
+            match self
+                .fetch_observe_snapshot(&target, mode, rect, fast_jpeg, include_ocr, som, t0)
+                .await
+            {
+                Ok(d) => d,
+                Err(err_resp) => return err_resp,
+            }
+        };
+
+        let RawObserveData {
+            capture,
+            mobile_full_bounds,
             channel,
             tree,
             mut png_bytes,
@@ -1331,309 +1810,7 @@ impl AnyCuEngine {
             screen_locked,
             window_minimized,
             desktop_timings,
-        ) = match &target {
-            TargetId::BrowserTab { browser_id, tab_id } => {
-                match self
-                    .browser
-                    .observe_tab(browser_id, tab_id, mode, fast_jpeg)
-                    .await
-                {
-                    Ok(data) => {
-                        let mime = data
-                            .image_mime
-                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
-                        (
-                            ChannelKind::Dom,
-                            data.tree,
-                            data.png_bytes,
-                            mime,
-                            None,
-                            data.width.unwrap_or(0),
-                            data.height.unwrap_or(0),
-                            data.view_bounds,
-                            false,
-                            false,
-                            None,
-                        )
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Dom),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::TargetNotFound,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::TargetNotFound,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                }
-            }
-            TargetId::DesktopWindow { pid, window_id, .. } => {
-                let want_rgba = matches!(mode, ObservationMode::Image | ObservationMode::Full);
-                let opts = DesktopObserveOptions {
-                    fast_jpeg: fast_jpeg || som,
-                    include_ocr,
-                };
-                match self
-                    .desktop
-                    .observe_window_with_options(*pid, *window_id, mode, rect, want_rgba, opts)
-                    .await
-                {
-                    Ok(data) => {
-                        capture = data.capture;
-                        let mime = data
-                            .image_mime
-                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
-                        (
-                            ChannelKind::Ax,
-                            data.tree,
-                            data.png_bytes,
-                            mime,
-                            data.rgba_bytes,
-                            data.width,
-                            data.height,
-                            None,
-                            data.screen_locked,
-                            data.window_minimized,
-                            data.timings,
-                        )
-                    }
-                    Err(PlatformError::PermissionRequired(kind)) => {
-                        self.notify_missing_permission(kind, "观测桌面窗口").await;
-                        let msg = format!("缺少系统权限：{}", kind.display_name());
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Ax),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::PermissionRequired,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::PermissionRequired,
-                            message: msg,
-                            missing_permission: Some(kind),
-                            suggested_action: Some("open_permission_guide".into()),
-                        };
-                    }
-                    Err(PlatformError::ScreenLocked) => {
-                        let msg = "屏幕处于锁定状态，仅图像模式无法截屏；请改用 mode='full'/'tree' 获取 AX 语义树、Stealth CDP 或 await anycu.waitUntilUnlocked()".to_string();
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Ax),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::ScreenLocked,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::ScreenLocked,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: Some("wait_until_unlocked".into()),
-                        };
-                    }
-                    Err(PlatformError::WindowMinimized) => {
-                        let msg = "目标窗口处于最小化状态".to_string();
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Ax),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::WindowMinimized,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::WindowMinimized,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                    Err(PlatformError::NotFound(msg)) => {
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Ax),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::TargetNotFound,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::TargetNotFound,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: Some("list_targets".into()),
-                        };
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Ax),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::InternalError,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::InternalError,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                }
-            }
-            TargetId::WorkspaceWindow {
-                workspace_id,
-                window_id,
-            } => {
-                match self
-                    .workspaces
-                    .observe_workspace_window(workspace_id, *window_id, mode, rect)
-                    .await
-                {
-                    Ok(data) => {
-                        capture = data.capture;
-                        let mime = data
-                            .image_mime
-                            .or_else(|| data.png_bytes.as_ref().map(|_| "image/png".to_string()));
-                        (
-                            ChannelKind::Isolated,
-                            data.tree,
-                            data.png_bytes,
-                            mime,
-                            data.rgba_bytes,
-                            data.width,
-                            data.height,
-                            None,
-                            false,
-                            data.window_minimized,
-                            data.timings,
-                        )
-                    }
-                    Err(PlatformError::BackgroundDeliveryUnsupported(msg)) => {
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Isolated),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::BackgroundDeliveryUnsupported,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::BackgroundDeliveryUnsupported,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                    Err(PlatformError::NotFound(msg)) => {
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Isolated),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::TargetNotFound,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::TargetNotFound,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ChannelKind::Isolated),
-                            t0.elapsed().as_millis() as u64,
-                            ActionErrorCode::InternalError,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code: ActionErrorCode::InternalError,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: None,
-                        };
-                    }
-                }
-            }
-            TargetId::MobileDevice {
-                device_id,
-                platform,
-            } => {
-                self.cache_mobile_platform(device_id, *platform);
-                match self
-                    .observe_mobile_device(
-                        device_id,
-                        *platform,
-                        mode,
-                        rect,
-                        fast_jpeg,
-                        include_ocr,
-                        som,
-                    )
-                    .await
-                {
-                    Ok(obs) => {
-                        mobile_full_bounds = Some(obs.full_bounds);
-                        (
-                            obs.channel,
-                            obs.tree,
-                            obs.png_bytes,
-                            obs.image_mime,
-                            obs.rgba_bytes,
-                            obs.width,
-                            obs.height,
-                            None,
-                            false,
-                            false,
-                            obs.timings,
-                        )
-                    }
-                    Err((code, msg, suggested)) => {
-                        let ch = mobile_channel_for_platform(*platform);
-                        self.record_error_audit(
-                            "observe",
-                            Some(&target_label),
-                            Some(ch),
-                            t0.elapsed().as_millis() as u64,
-                            code,
-                            None,
-                            &msg,
-                        );
-                        return DaemonResponse::Error {
-                            code,
-                            message: msg,
-                            missing_permission: None,
-                            suggested_action: suggested,
-                        };
-                    }
-                }
-            }
-        };
+        } = raw;
 
         let dirty_roi_norm = if let Some(ref rgba) = rgba_bytes
             && let Some(sig) = compute_grid_signature(rgba, width, height)
@@ -1750,7 +1927,28 @@ impl AnyCuEngine {
         let display_geometry = Some(anycu_core::snapshot::DisplayGeometry {
             screen_bounds,
             image_bounds,
+            include_offscreen: effective_include_offscreen,
         });
+        let render_opts = RenderTreeOptions {
+            viewport: image_bounds
+                .or_else(|| {
+                    screen_bounds.map(|sb| Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: sb.width,
+                        height: sb.height,
+                    })
+                })
+                .or_else(|| {
+                    browser_view_bounds.map(|vb| Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: vb.width,
+                        height: vb.height,
+                    })
+                }),
+            include_offscreen: effective_include_offscreen,
+        };
         let mut snapshots = self.snapshots.lock().await;
         let mut observation = tree.as_ref().map(|t| {
             let base = if disable_diff {
@@ -1767,13 +1965,14 @@ impl AnyCuEngine {
                     })
             };
             let display = project_tree(t, screen_bounds, image_bounds);
-            render_tree(
+            render_tree_with_options(
                 &display,
                 view,
                 filter.as_deref(),
                 offset,
                 limit,
                 base.as_ref().map(|(id, tr)| (id, tr.as_ref())),
+                render_opts,
             )
         });
 
@@ -1913,6 +2112,7 @@ impl AnyCuEngine {
             dirty_roi_norm,
             screen_locked,
             window_minimized,
+            wait_matched,
         }))
     }
 
@@ -1988,7 +2188,7 @@ impl AnyCuEngine {
             let mut req = req;
             let (resolved_backend_node_id, resolved_rect) = if let Some(target) = upload_target {
                 match self.ground_action(&target, &mut req).await {
-                    Ok((backend_key, rect, _)) => (
+                    Ok((backend_key, rect, _, _)) => (
                         backend_key.as_deref().and_then(|k| k.parse::<i64>().ok()),
                         rect,
                     ),
@@ -2135,6 +2335,7 @@ impl AnyCuEngine {
                         node.backend_key.clone(),
                         node.bounds,
                         Some(node.role.clone()),
+                        Some(node.clone()),
                     ),
                     Some(toggle),
                 ));
@@ -2144,7 +2345,7 @@ impl AnyCuEngine {
                 .map(|ground| (ground, None))
         }
         .await;
-        let ((backend_key, resolved_rect, resolved_role), toggle) = match grounded {
+        let ((backend_key, resolved_rect, resolved_role, resolved_node), toggle) = match grounded {
             Ok(result) => result,
             Err(resp) => {
                 if let DaemonResponse::Error { code, message, .. } = &resp {
@@ -2228,7 +2429,12 @@ impl AnyCuEngine {
             }
             (TargetId::DesktopWindow { .. }, None) => {
                 self.desktop
-                    .execute_action(&req, backend_key.as_deref(), resolved_rect)
+                    .execute_action_with_node(
+                        &req,
+                        resolved_node.as_ref(),
+                        backend_key.as_deref(),
+                        resolved_rect,
+                    )
                     .await
             }
             (TargetId::WorkspaceWindow { workspace_id, .. }, _) => {
@@ -2575,8 +2781,10 @@ impl AnyCuEngine {
                     let curr_str = receipt
                         .data
                         .as_ref()
-                        .and_then(|d| d.get("result"))
-                        .and_then(|v| v.as_str())
+                        .and_then(|d| {
+                            d.as_str()
+                                .or_else(|| d.get("result").and_then(|v| v.as_str()))
+                        })
                         .map(ToString::to_string)
                         .unwrap_or_default();
                     let ready_complete = curr_str.contains("\"complete\"");
@@ -2653,7 +2861,7 @@ impl AnyCuEngine {
         &self,
         target: &TargetId,
         req: &mut ActionRequest,
-    ) -> Result<(Option<String>, Option<Rect>, Option<String>), DaemonResponse> {
+    ) -> Result<(Option<String>, Option<Rect>, Option<String>, Option<UiNode>), DaemonResponse> {
         let map_snap_err = |e: SnapshotError| -> DaemonResponse {
             let code = match e {
                 SnapshotError::StaleScreenshot(_) => ActionErrorCode::StaleScreenshot,
@@ -2692,7 +2900,7 @@ impl AnyCuEngine {
             };
             *from = rebase_point_for_window_move(start, rec.window_bounds, live);
             *to = rebase_point_for_window_move(end, rec.window_bounds, live);
-            return Ok((key, None, None));
+            return Ok((key, None, None, None));
         }
 
         let locator = match &*req {
@@ -2709,7 +2917,7 @@ impl AnyCuEngine {
         };
 
         let Some(loc) = locator else {
-            return Ok((None, None, None));
+            return Ok((None, None, None, None));
         };
 
         match loc {
@@ -2729,7 +2937,14 @@ impl AnyCuEngine {
                 let bounds = node
                     .bounds
                     .map(|b| rebase_rect_for_window_move(b, rec.window_bounds, live_wb));
-                Ok((node.backend_key.clone(), bounds, Some(node.role.clone())))
+                let mut rebased_node = node.clone();
+                rebased_node.bounds = bounds;
+                Ok((
+                    node.backend_key.clone(),
+                    bounds,
+                    Some(node.role.clone()),
+                    Some(rebased_node),
+                ))
             }
             TargetLocator::Coords {
                 x,
@@ -2756,6 +2971,7 @@ impl AnyCuEngine {
                         height: 0.0,
                     }),
                     None,
+                    None,
                 ))
             }
             TargetLocator::Semantic {
@@ -2780,7 +2996,7 @@ impl AnyCuEngine {
                                 suggested_action: Some("re_observe".into()),
                             });
                         }
-                        return Ok((None, None, None));
+                        return Ok((None, None, None, None));
                     }
                     let Some(rec) = snapshots.latest_snapshot(target) else {
                         return Err(DaemonResponse::Error {
@@ -2819,7 +3035,12 @@ impl AnyCuEngine {
                             suggested_action: Some("re_observe".into()),
                         });
                     };
-                    return Ok((node.backend_key.clone(), node.bounds, Some(node.role.clone())));
+                    return Ok((
+                        node.backend_key.clone(),
+                        node.bounds,
+                        Some(node.role.clone()),
+                        Some(node.clone()),
+                    ));
                 }
 
                 let q_key = format!(
@@ -2851,13 +3072,13 @@ impl AnyCuEngine {
                             .unwrap_or_else(|e| e.into_inner())
                             .resolve_verified(app_id, wb, &q_key, live_hash)
                         {
-                            return Ok((bkey, Some(rect), role.clone()));
+                            return Ok((bkey, Some(rect), role.clone(), None));
                         }
                     }
                 }
 
                 // L1 AX / L2 OCR snapshot fallback + auto-record into L0 cache
-                let (backend_key, bounds, resolved_role) = {
+                let (backend_key, bounds, resolved_role, resolved_node) = {
                     let snapshots = self.snapshots.lock().await;
                     let Some(rec) = snapshots.latest_snapshot(target) else {
                         return Err(DaemonResponse::Error {
@@ -2903,7 +3124,14 @@ impl AnyCuEngine {
                     let rebased_bounds = node
                         .bounds
                         .map(|b| rebase_rect_for_window_move(b, rec.window_bounds, live_wb));
-                    (node.backend_key.clone(), rebased_bounds, Some(node.role.clone()))
+                    let mut rebased_node = node.clone();
+                    rebased_node.bounds = rebased_bounds;
+                    (
+                        node.backend_key.clone(),
+                        rebased_bounds,
+                        Some(node.role.clone()),
+                        Some(rebased_node),
+                    )
                 };
 
                 if let (
@@ -2930,7 +3158,7 @@ impl AnyCuEngine {
                         .record(app_id, wb, &q_key, target_rect, patch_hash, backend_key.clone());
                 }
 
-                Ok((backend_key, bounds, resolved_role))
+                Ok((backend_key, bounds, resolved_role, resolved_node))
             }
         }
     }
@@ -4839,6 +5067,9 @@ impl AnyCuEngine {
                         true,
                         None,
                         false,
+                        None,
+                        None,
+                        false,
                     ))
                     .await
                     {
@@ -5227,6 +5458,12 @@ impl ScriptHost for EngineScriptHost {
                         .unwrap_or(false),
                     include_ocr: args.get("include_ocr").and_then(|v| v.as_bool()),
                     som: args.get("som").and_then(|v| v.as_bool()).unwrap_or(false),
+                    include_offscreen: args.get("include_offscreen").and_then(|v| v.as_bool()),
+                    wait_for_ms: args.get("wait_for_ms").and_then(|v| v.as_u64()),
+                    wait_gone: args
+                        .get("wait_gone")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 }
             }
             "check" => {
@@ -5516,6 +5753,22 @@ fn browser_tab_action_target(tab_action: &BrowserTabAction) -> Option<&TargetId>
         | BrowserTabAction::SetDownloadBehavior { target, .. }
         | BrowserTabAction::Cdp { target, .. } => Some(target),
     }
+}
+
+struct RawObserveData {
+    capture: Option<anycu_platform::CapturedFrame>,
+    mobile_full_bounds: Option<Rect>,
+    channel: ChannelKind,
+    tree: Option<UiTree>,
+    png_bytes: Option<Vec<u8>>,
+    image_mime: Option<String>,
+    rgba_bytes: Option<Vec<u8>>,
+    width: u32,
+    height: u32,
+    browser_view_bounds: Option<Rect>,
+    screen_locked: bool,
+    window_minimized: bool,
+    desktop_timings: Option<anycu_platform::DesktopObserveTimings>,
 }
 
 struct MobileObserveOutput {
@@ -5885,6 +6138,24 @@ mod tests {
             detector.classify_and_record(&sparse_obs),
             (Some("sparse_ax_no_ocr".into()), None)
         );
+
+        let image_only_obs = AuditEntry {
+            op: "observe".into(),
+            target: Some("xunpu.exe".into()),
+            channel: Some("ax".into()),
+            ok: true,
+            elapsed_ms: 65,
+            obs_stats: Some(ObserveStats {
+                mode: "image".into(),
+                ax_nodes: 0,
+                ocr_nodes: 0,
+                ocr_cached: false,
+                dirty_roi: true,
+                payload_bytes: 155376,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(detector.classify_and_record(&image_only_obs), (None, None));
     }
 
     struct DenyOwnerDesktopBackend;
@@ -5976,6 +6247,9 @@ mod tests {
                 fast_jpeg: false,
                 include_ocr: None,
                 som: false,
+                include_offscreen: None,
+                wait_for_ms: None,
+                wait_gone: false,
             })
             .await;
         assert!(matches!(
@@ -6021,6 +6295,9 @@ mod tests {
                 fast_jpeg: false,
                 include_ocr: None,
                 som: false,
+                include_offscreen: None,
+                wait_for_ms: None,
+                wait_gone: false,
             })
             .await;
         assert!(matches!(
@@ -6165,6 +6442,9 @@ mod tests {
                 fast_jpeg: false,
                 include_ocr: None,
                 som: false,
+                include_offscreen: None,
+                wait_for_ms: None,
+                wait_gone: false,
             })
             .await;
         assert!(matches!(
@@ -6322,5 +6602,177 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn observe_wait_for_ms_polls_until_match_and_wait_gone_and_timeout() {
+        struct DynamicDesktop {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl DesktopBackend for DynamicDesktop {
+            async fn list_apps(&self, _: bool) -> Result<Vec<anycu_core::AppInfo>, PlatformError> { Ok(vec![]) }
+            async fn list_windows(&self, _: Option<&str>) -> Result<Vec<anycu_core::WindowInfo>, PlatformError> { Ok(vec![]) }
+            async fn launch_app_background(&self, _: &str) -> Result<(), PlatformError> { Ok(()) }
+            async fn observe_window(
+                &self,
+                _: u32,
+                _: u64,
+                _: ObservationMode,
+                _: Option<Rect>,
+                _: bool,
+            ) -> Result<anycu_platform::DesktopObserveData, PlatformError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let label = match n {
+                    0 | 1 => "Running",
+                    _ => "Done",
+                };
+                Ok(anycu_platform::DesktopObserveData {
+                    capture: None,
+                    tree: Some(UiTree {
+                        title: "App".into(),
+                        url: None,
+                        roots: vec![UiNode {
+                            ref_id: "e1".into(),
+                            role: "Window".into(),
+                            name: Some("App".into()),
+                            value: None,
+                            description: None,
+                            url: None,
+                            identifier: None,
+                            placeholder: None,
+                            bounds: Some(Rect { x: 0.0, y: 0.0, width: 600.0, height: 400.0 }),
+                            enabled: true,
+                            focused: false,
+                            checked: None,
+                            actions: vec![],
+                            backend_key: None,
+                            children: vec![UiNode {
+                                ref_id: "e2".into(),
+                                role: "Text".into(),
+                                name: Some(label.into()),
+                                value: None,
+                                description: None,
+                                url: None,
+                                identifier: None,
+                                placeholder: None,
+                                bounds: Some(Rect { x: 10.0, y: 10.0, width: 80.0, height: 24.0 }),
+                                enabled: true,
+                                focused: false,
+                                checked: None,
+                                actions: vec![],
+                                backend_key: None,
+                                children: vec![],
+                            }],
+                        }],
+                    }),
+                    png_bytes: None,
+                    image_mime: None,
+                    rgba_bytes: None,
+                    width: 600,
+                    height: 400,
+                    screen_locked: false,
+                    window_minimized: false,
+                    timings: None,
+                })
+            }
+            async fn execute_action(&self, _: &ActionRequest, _: Option<&str>, _: Option<Rect>) -> ActionReceipt {
+                ActionReceipt::success(ChannelKind::Uia, 1, true)
+            }
+            fn check_permissions(&self) -> SystemPermissionsReport { SystemPermissionsReport::default() }
+            fn open_permission_settings(&self, _: PermissionKind) -> Result<(), PlatformError> { Ok(()) }
+            fn request_system_permission(&self, _: PermissionKind) -> bool { true }
+            fn is_system_settings_active(&self) -> bool { false }
+            fn is_screen_locked(&self) -> bool { false }
+            fn window_bounds(&self, _: u64) -> Option<Rect> {
+                Some(Rect { x: 0.0, y: 0.0, width: 600.0, height: 400.0 })
+            }
+        }
+
+        let engine = AnyCuEngine::new(
+            Arc::new(DynamicDesktop { calls: std::sync::atomic::AtomicUsize::new(0) }),
+            Arc::new(BrowserManager::new()),
+            Arc::from(anycu_platform::create_workspace_provider()),
+        );
+        let target = TargetId::DesktopWindow {
+            app_id: "dyn.exe".into(),
+            pid: 42,
+            window_id: 99,
+        };
+
+        // 1) Wait until "Done" appears (polls through 2 "Running" frames).
+        let DaemonResponse::Observed(obs) = engine
+            .dispatch(DaemonRequest::Observe {
+                target: target.clone(),
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: Some("Done".into()),
+                rect: None,
+                disable_diff: true,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+                include_offscreen: None,
+                wait_for_ms: Some(1500),
+                wait_gone: false,
+            })
+            .await
+        else {
+            panic!("expected Observed");
+        };
+        assert_eq!(obs.wait_matched, Some(true));
+        assert!(obs.snapshot_id.is_some());
+        let txt = obs.observation.unwrap().tree_text;
+        assert!(txt.starts_with("- Text \"Done\""), "expected flat line, got {txt:?}");
+
+        // 2) Wait until "Running" is gone (already gone).
+        let DaemonResponse::Observed(obs_gone) = engine
+            .dispatch(DaemonRequest::Observe {
+                target: target.clone(),
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: Some("Running".into()),
+                rect: None,
+                disable_diff: true,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+                include_offscreen: None,
+                wait_for_ms: Some(500),
+                wait_gone: true,
+            })
+            .await
+        else {
+            panic!("expected Observed");
+        };
+        assert_eq!(obs_gone.wait_matched, Some(true));
+
+        // 3) Wait for text that never appears -> wait_matched: Some(false).
+        let DaemonResponse::Observed(obs_to) = engine
+            .dispatch(DaemonRequest::Observe {
+                target,
+                mode: ObservationMode::Tree,
+                view: ObservationView::Compact,
+                filter: Some("NeverExists".into()),
+                rect: None,
+                disable_diff: true,
+                offset: 0,
+                limit: 50,
+                fast_jpeg: false,
+                include_ocr: None,
+                som: false,
+                include_offscreen: None,
+                wait_for_ms: Some(100),
+                wait_gone: false,
+            })
+            .await
+        else {
+            panic!("expected Observed");
+        };
+        assert_eq!(obs_to.wait_matched, Some(false));
     }
 }

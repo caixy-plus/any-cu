@@ -128,7 +128,22 @@ if (!globalThis.__anycu_sdk_installed) {
     const target = args.target;
     const settle = await invoke("wait_settled", { target, settle: args.settle,
       min_quiet_ms: stable ? 120 : 28, timeout_ms: args.timeout_ms ?? (stable ? 1500 : 220) });
-    const obs = await invoke("observe", { target, mode: "tree", disable_diff: stable });
+    const obs = await invoke("observe", {
+      target, mode: "tree", disable_diff: stable,
+      limit: stable ? 180 : 100, include_offscreen: false
+    });
+    if (
+      method === "click" &&
+      r.ok &&
+      !r.verified &&
+      r.data?.pending !== true &&
+      (settle?.changed || settle?.visual_changed || settle?.ax_changed || obs?.observation?.diff?.unchanged === false)
+    ) {
+      r.verified = true;
+      r.delivery_note = r.delivery_note
+        ? `${r.delivery_note}; confirmed by post-action settle/observe change`
+        : "confirmed by post-action settle/observe change";
+    }
     r.after_observe = { snapshot_id: obs.snapshot_id, observation: obs.observation,
       tree_space: obs.tree_space, settle, error: obs.message };
     return r;
